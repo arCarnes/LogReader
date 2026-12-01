@@ -77,18 +77,28 @@ public static class ConfiguredDatePathResolver
                 continue;
             }
 
-            if (basePath.IndexOf(pattern.FindPattern, StringComparison.OrdinalIgnoreCase) < 0)
-                continue;
-
-            if (!TryReplaceBounded(
-                    basePath,
-                    pattern.FindPattern,
-                    expandedReplacement,
-                    out var transformed))
+            string transformed;
+            if (pattern.IsRegex)
             {
-                firstError ??= "A configured date rolling pattern produced a path that is too long.";
-                continue;
+                if (!DateRollingRegex.TryReplace(
+                        basePath, pattern.FindPattern, expandedReplacement, out transformed, out var regexError))
+                {
+                    firstError ??= regexError;
+                    continue;
+                }
             }
+            else
+            {
+                if (basePath.IndexOf(pattern.FindPattern, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+
+                if (!TryReplaceBounded(basePath, pattern.FindPattern, expandedReplacement, out transformed))
+                {
+                    firstError ??= "A configured date rolling pattern produced a path that is too long.";
+                    continue;
+                }
+            }
+
             if (!TryNormalizePath(transformed, out var normalizedCandidate))
             {
                 firstError ??= "A configured date rolling pattern produced an invalid path.";

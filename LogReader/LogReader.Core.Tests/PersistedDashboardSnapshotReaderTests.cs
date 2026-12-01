@@ -95,26 +95,15 @@ public sealed class PersistedDashboardSnapshotReaderTests : IDisposable
     {
         WriteEnvelope("loggroups.json", new List<LogGroup>());
         WriteEnvelope("logfiles.json", new List<LogFileEntry>());
-        var settingsPath = WriteEnvelope("settings.json", new AppSettings());
+        var pattern = new ReplacementPattern { Id = "daily", Name = "Daily", FindPattern = "old", ReplacePattern = "{yyyyMMdd}" };
+        var settings = new AppSettings { DateRollingPatterns = [pattern] };
+        var settingsPath = WriteEnvelope("settings.json", settings);
         using var reader = CreateReader();
 
         var first = await reader.ReadAsync();
         var cached = await reader.ReadAsync();
-        WriteEnvelope(
-            "settings.json",
-            new AppSettings
-            {
-                DateRollingPatterns =
-                [
-                    new ReplacementPattern
-                    {
-                        Id = "new",
-                        Name = "New",
-                        FindPattern = "old",
-                        ReplacePattern = "{yyyyMMdd}"
-                    }
-                ]
-            });
+        pattern.IsRegex = true;
+        WriteEnvelope("settings.json", settings);
         File.SetLastWriteTimeUtc(settingsPath, DateTime.UtcNow.AddSeconds(2));
         var changed = await reader.ReadAsync();
 
@@ -123,6 +112,8 @@ public sealed class PersistedDashboardSnapshotReaderTests : IDisposable
         Assert.Equal(first.Snapshot!.Revision, cached.Snapshot!.Revision);
         Assert.False(changed.IsCacheHit);
         Assert.NotEqual(first.Snapshot.Revision, changed.Snapshot!.Revision);
+        Assert.False(Assert.Single(first.Snapshot.DatePathPatterns).IsRegex);
+        Assert.True(Assert.Single(changed.Snapshot.DatePathPatterns).IsRegex);
     }
 
     [Fact]

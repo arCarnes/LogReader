@@ -278,7 +278,7 @@
                 </DockPanel>
 
                 <TextBlock Grid.Row="1" FontSize="11" Foreground="{DynamicResource AppMutedTextBrush}" Margin="0,0,0,6" TextWrapping="Wrap">
-                    Replace must include a date placeholder such as {yyyyMMdd} or {yyyy-MM-dd_HHmmss}. Patterns are tried from top to bottom.
+                    Enable Regex to search the full path with a regular expression. Replace must include a date placeholder such as {yyyyMMdd}. Patterns are tried from top to bottom.
                 </TextBlock>
 
                 <Grid Grid.Row="2" Margin="0,0,0,4">
@@ -286,13 +286,15 @@
                         <ColumnDefinition Width="140"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="50"/>
                         <ColumnDefinition Width="70"/>
                         <ColumnDefinition Width="32"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0" Text="Name" Foreground="{DynamicResource AppMutedTextBrush}" FontSize="11" Margin="4,0,0,0"/>
                     <TextBlock Grid.Column="1" Text="Find" Foreground="{DynamicResource AppMutedTextBrush}" FontSize="11" Margin="4,0,0,0"/>
                     <TextBlock Grid.Column="2" Text="Replace" Foreground="{DynamicResource AppMutedTextBrush}" FontSize="11" Margin="4,0,0,0"/>
-                    <TextBlock Grid.Column="3" Text="Order" Foreground="{DynamicResource AppMutedTextBrush}" FontSize="11" Margin="4,0,0,0"/>
+                    <TextBlock Grid.Column="3" Text="Regex" Foreground="{DynamicResource AppMutedTextBrush}" FontSize="11" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Column="4" Text="Order" Foreground="{DynamicResource AppMutedTextBrush}" FontSize="11" Margin="4,0,0,0"/>
                 </Grid>
 
                 <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -305,6 +307,7 @@
                                             <ColumnDefinition Width="140"/>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="50"/>
                                             <ColumnDefinition Width="70"/>
                                             <ColumnDefinition Width="32"/>
                                         </Grid.ColumnDefinitions>
@@ -326,7 +329,17 @@
                                         <TextBox Grid.Column="1"
                                                  Text="{Binding FindPattern, UpdateSourceTrigger=PropertyChanged}"
                                                  Padding="4,2" Margin="0,0,4,0"
-                                                 FontFamily="Consolas"/>
+                                                 FontFamily="Consolas">
+                                            <TextBox.Style>
+                                                <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsFindPatternInvalid}" Value="True">
+                                                            <Setter Property="BorderBrush" Value="{DynamicResource AppErrorBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBox.Style>
+                                        </TextBox>
 
                                         <TextBox Grid.Column="2"
                                                  Text="{Binding ReplacePattern, UpdateSourceTrigger=PropertyChanged}"
@@ -343,7 +356,11 @@
                                             </TextBox.Style>
                                         </TextBox>
 
-                                        <StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Center">
+                                        <CheckBox Grid.Column="3" IsChecked="{Binding IsRegex}"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  AutomationProperties.Name="Regex" ToolTip="Match Find as a regular expression"/>
+
+                                        <StackPanel Grid.Column="4" Orientation="Horizontal" HorizontalAlignment="Center">
                                             <Button Content="&#x25B2;" Width="30" Padding="2,1" FontSize="10" Margin="0,0,4,0" ToolTip="Move pattern up"
                                                     Command="{Binding DataContext.MoveDateRollingPatternUpCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                     CommandParameter="{Binding}"/>
@@ -352,37 +369,26 @@
                                                     CommandParameter="{Binding}"/>
                                         </StackPanel>
 
-                                        <Button Grid.Column="4" Content="X" Padding="3,1" FontSize="11"
+                                        <Button Grid.Column="5" Content="X" Padding="3,1" FontSize="11"
                                                 Foreground="{DynamicResource AppErrorBrush}" VerticalAlignment="Center"
                                                 Command="{Binding DataContext.RemoveDateRollingPatternCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                 CommandParameter="{Binding}"/>
                                     </Grid>
 
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="140"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="70"/>
-                                            <ColumnDefinition Width="32"/>
-                                        </Grid.ColumnDefinitions>
-
-                                        <TextBlock Grid.Column="2"
-                                                   Text="{Binding ValidationError}"
-                                                   Foreground="{DynamicResource AppErrorBrush}" FontSize="10"
-                                                   Margin="4,0,4,0">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding HasErrors}" Value="True">
-                                                            <Setter Property="Visibility" Value="Visible"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </Grid>
+                                    <TextBlock Text="{Binding ValidationError}"
+                                               Foreground="{DynamicResource AppErrorBrush}" FontSize="10"
+                                               Margin="144,0,4,0">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasErrors}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
                                 </StackPanel>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>

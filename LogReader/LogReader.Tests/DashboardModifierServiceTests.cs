@@ -22,6 +22,47 @@ public sealed class DashboardModifierServiceTests : IDisposable
     }
 
     [Fact]
+    public void ResolveRefreshSnapshot_DateRollingRegexTriesLaterRulesForAnExistingFile()
+    {
+        var basePath = Path.Combine(_tempDirectory, "service.LOG");
+        var date = DateTime.Today.AddDays(-1).ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+        var firstCandidate = Path.Combine(_tempDirectory, $"service.LOG.{date}");
+        var regexCandidate = Path.Combine(_tempDirectory, $"service.$1.{date}");
+        var dashboard = new LogGroupViewModel(
+            new LogGroup
+            {
+                Id = "dashboard",
+                Kind = LogGroupKind.Dashboard,
+                FileIds = ["file"]
+            },
+            _ => Task.CompletedTask);
+        var service = new DashboardModifierService();
+        ReplacementPattern[] patterns =
+        [
+            new() { FindPattern = "[", IsRegex = true, ReplacePattern = "{yyyyMMdd}" },
+            new() { FindPattern = ".log", ReplacePattern = ".LOG.{yyyyMMdd}" },
+            new() { FindPattern = @"\.(log)$", IsRegex = true, ReplacePattern = ".$1.{yyyyMMdd}" }
+        ];
+        service.SetDashboardModifier(dashboard.Id, daysBack: 1, patterns);
+        service.SetAdHocModifier(daysBack: 1, patterns, [basePath]);
+        var filePaths = new Dictionary<string, string> { ["file"] = basePath };
+
+        var missing = service.ResolveRefreshSnapshot([dashboard], filePaths);
+        Assert.Equal(firstCandidate, Assert.Single(missing.DashboardMembers[dashboard.Id]).EffectivePath);
+        Assert.Equal(firstCandidate, Assert.Single(missing.AdHocMembers).EffectivePath);
+
+        File.WriteAllText(regexCandidate, "shifted");
+        var existing = service.ResolveRefreshSnapshot([dashboard], filePaths);
+        Assert.Equal(regexCandidate, Assert.Single(existing.DashboardMembers[dashboard.Id]).EffectivePath);
+        Assert.Equal(regexCandidate, Assert.Single(existing.AdHocMembers).EffectivePath);
+
+        File.WriteAllText(firstCandidate, "shifted");
+        var bothExist = service.ResolveRefreshSnapshot([dashboard], filePaths);
+        Assert.Equal(firstCandidate, Assert.Single(bothExist.DashboardMembers[dashboard.Id]).EffectivePath);
+        Assert.Equal(firstCandidate, Assert.Single(bothExist.AdHocMembers).EffectivePath);
+    }
+
+    [Fact]
     public void ResolveRefreshSnapshot_TracksEffectivePathsAndSyncsModifierLabels()
     {
         var basePath = Path.Combine(_tempDirectory, "service.log");

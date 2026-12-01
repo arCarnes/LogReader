@@ -345,13 +345,27 @@ internal sealed class DashboardModifierService
                 continue;
             }
 
-            if (basePath.IndexOf(pattern.FindPattern, StringComparison.OrdinalIgnoreCase) < 0)
+            string candidatePath;
+            if (pattern.IsRegex)
             {
-                firstError ??= "Pattern did not match path.";
-                continue;
+                if (!DateRollingRegex.TryReplace(
+                        basePath, pattern.FindPattern, expandedReplace, out candidatePath, out var regexError))
+                {
+                    firstError ??= regexError;
+                    continue;
+                }
+            }
+            else
+            {
+                if (basePath.IndexOf(pattern.FindPattern, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    firstError ??= "Pattern did not match path.";
+                    continue;
+                }
+
+                candidatePath = basePath.Replace(pattern.FindPattern, expandedReplace, StringComparison.OrdinalIgnoreCase);
             }
 
-            var candidatePath = basePath.Replace(pattern.FindPattern, expandedReplace, StringComparison.OrdinalIgnoreCase);
             firstTransformedPath ??= candidatePath;
 
             if (File.Exists(candidatePath))
@@ -380,6 +394,7 @@ internal sealed class DashboardModifierService
                 Id = pattern.Id,
                 Name = pattern.Name,
                 FindPattern = pattern.FindPattern,
+                IsRegex = pattern.IsRegex,
                 ReplacePattern = pattern.ReplacePattern
             })
             .ToList();

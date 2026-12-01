@@ -83,7 +83,8 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
                 new()
                 {
                     Name = "Log4Net",
-                    FindPattern = ".log",
+                    FindPattern = @"\.log$",
+                    IsRegex = true,
                     ReplacePattern = ".log{yyyyMMdd}"
                 }
             }
@@ -106,6 +107,7 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.Equal("ERROR", loaded.HighlightRules[0].Pattern);
         var savedPattern = Assert.Single(loaded.DateRollingPatterns);
         Assert.Equal("Log4Net", savedPattern.Name);
+        Assert.True(savedPattern.IsRegex);
         Assert.Equal(".log{yyyyMMdd}", savedPattern.ReplacePattern);
 
         using var document = await JsonRepositoryAssertions.LoadPersistedDocumentAsync(_testDir, "settings.json");
@@ -342,7 +344,7 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
             },
             DateRollingPatterns = new List<ReplacementPattern>
             {
-                new() { Name = "Daily", FindPattern = ".log", ReplacePattern = ".log{yyyyMMdd}" }
+                new() { Name = "Daily", FindPattern = @"\.log$", IsRegex = true, ReplacePattern = ".log{yyyyMMdd}" }
             }
         };
 
@@ -368,7 +370,23 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.False(rule.IsEnabled);
         var pattern = Assert.Single(loaded.DateRollingPatterns);
         Assert.Equal("Daily", pattern.Name);
+        Assert.True(pattern.IsRegex);
         Assert.Equal(".log{yyyyMMdd}", pattern.ReplacePattern);
+    }
+
+    [Fact]
+    public async Task LoadFromFileAsync_DateRollingPatternWithoutRegexFlagDefaultsToLiteral()
+    {
+        var importPath = Path.Combine(_testDir, "legacy-settings.json");
+        await File.WriteAllTextAsync(importPath, """
+            {"schemaVersion":1,"data":{"dateRollingPatterns":[
+                {"id":"daily","name":"Daily","findPattern":".log","replacePattern":".log{yyyyMMdd}"}
+            ]}}
+            """);
+
+        var loaded = await new JsonSettingsRepository().LoadFromFileAsync(importPath);
+
+        Assert.False(Assert.Single(loaded.DateRollingPatterns).IsRegex);
     }
 
     [Fact]

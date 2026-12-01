@@ -23,27 +23,44 @@ public partial class ReplacementPatternViewModel : ObservableObject
     private string _findPattern = string.Empty;
 
     [ObservableProperty]
+    private bool _isRegex;
+
+    [ObservableProperty]
     private string _replacePattern = string.Empty;
 
     [ObservableProperty]
     private string _nameError = string.Empty;
 
     [ObservableProperty]
+    private string _findPatternError = string.Empty;
+
+    [ObservableProperty]
     private string _replacePatternError = string.Empty;
 
-    public bool HasErrors => !string.IsNullOrEmpty(NameError) || !string.IsNullOrEmpty(ReplacePatternError);
+    public bool HasErrors => IsNameInvalid || IsFindPatternInvalid || IsReplacePatternInvalid;
 
     public bool IsNameInvalid => !string.IsNullOrEmpty(NameError);
 
+    public bool IsFindPatternInvalid => !string.IsNullOrEmpty(FindPatternError);
+
     public bool IsReplacePatternInvalid => !string.IsNullOrEmpty(ReplacePatternError);
 
-    public string ValidationError => !string.IsNullOrEmpty(NameError) ? NameError : ReplacePatternError;
+    public string ValidationError => IsFindPatternInvalid ? FindPatternError : IsNameInvalid ? NameError : ReplacePatternError;
 
     partial void OnNameChanged(string value)
     {
         NameError = string.IsNullOrWhiteSpace(value)
             ? "Name is required."
             : string.Empty;
+    }
+
+    partial void OnFindPatternChanged(string value) => ValidateFindPattern();
+
+    partial void OnIsRegexChanged(bool value) => ValidateFindPattern();
+
+    private void ValidateFindPattern()
+    {
+        FindPatternError = IsRegex ? DateRollingRegex.Validate(FindPattern) ?? string.Empty : string.Empty;
     }
 
     partial void OnReplacePatternChanged(string value)
@@ -55,6 +72,13 @@ public partial class ReplacementPatternViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(HasErrors));
         OnPropertyChanged(nameof(IsNameInvalid));
+        OnPropertyChanged(nameof(ValidationError));
+    }
+
+    partial void OnFindPatternErrorChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasErrors));
+        OnPropertyChanged(nameof(IsFindPatternInvalid));
         OnPropertyChanged(nameof(ValidationError));
     }
 
@@ -70,6 +94,7 @@ public partial class ReplacementPatternViewModel : ObservableObject
         Id = Id,
         Name = Name,
         FindPattern = FindPattern,
+        IsRegex = IsRegex,
         ReplacePattern = ReplacePattern
     };
 
@@ -78,6 +103,7 @@ public partial class ReplacementPatternViewModel : ObservableObject
         Id = model.Id,
         Name = model.Name,
         FindPattern = model.FindPattern,
+        IsRegex = model.IsRegex,
         ReplacePattern = model.ReplacePattern
     };
 }

@@ -117,6 +117,8 @@ public sealed record ConfiguredDatePathPattern(
     string FindPattern,
     string ReplacePattern)
 {
+    public bool IsRegex { get; init; }
+
     public static ConfiguredDatePathPattern FromModel(ReplacementPattern pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
@@ -124,7 +126,7 @@ public sealed record ConfiguredDatePathPattern(
             pattern.Id,
             pattern.Name,
             pattern.FindPattern,
-            pattern.ReplacePattern);
+            pattern.ReplacePattern) { IsRegex = pattern.IsRegex };
     }
 }
 

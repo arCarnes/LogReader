@@ -17,7 +17,9 @@ public static class ConfiguredLogCatalogRevision
         ImmutableArray<ConfiguredDatePathPattern> datePathPatterns)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        Append(hash, "weeztail-configured-log-catalog-v1");
+        // Preserve existing revisions when every rule still uses literal matching.
+        var hasRegex = datePathPatterns.Any(pattern => pattern.IsRegex);
+        Append(hash, hasRegex ? "weeztail-configured-log-catalog-v2" : "weeztail-configured-log-catalog-v1");
         Append(hash, sourceFormatVersion.ToString(CultureInfo.InvariantCulture));
 
         Append(hash, "groups");
@@ -57,6 +59,8 @@ public static class ConfiguredLogCatalogRevision
             Append(hash, pattern.Name);
             Append(hash, pattern.FindPattern);
             Append(hash, pattern.ReplacePattern);
+            if (hasRegex)
+                Append(hash, pattern.IsRegex ? "regex" : "literal");
         }
 
         return RevisionPrefix + Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();

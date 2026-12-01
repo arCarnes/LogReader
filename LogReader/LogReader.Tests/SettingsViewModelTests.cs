@@ -334,7 +334,7 @@ public class SettingsViewModelTests : IDisposable
                 DateRollingPatterns = new List<ReplacementPattern>
                 {
                     new() { Name = "First", FindPattern = ".log", ReplacePattern = ".log.{yyyy-MM-dd}" },
-                    new() { Name = "Second", FindPattern = ".log", ReplacePattern = ".log{yyyyMMdd}" }
+                    new() { Name = "Second", FindPattern = @"\.log$", IsRegex = true, ReplacePattern = ".log{yyyyMMdd}" }
                 }
             }
         };
@@ -343,6 +343,8 @@ public class SettingsViewModelTests : IDisposable
         await vm.LoadAsync();
 
         Assert.Equal(["First", "Second"], vm.DateRollingPatterns.Select(pattern => pattern.Name).ToArray());
+        Assert.False(vm.DateRollingPatterns[0].IsRegex);
+        Assert.True(vm.DateRollingPatterns[1].IsRegex);
     }
 
     [Fact]
@@ -402,6 +404,35 @@ public class SettingsViewModelTests : IDisposable
         });
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => vm.SaveAsync());
+    }
+
+    [Fact]
+    public async Task SaveAsync_ValidatesDateRollingRegexWhenFindOrModeChanges()
+    {
+        var repo = new StubSettingsRepository { Settings = new AppSettings() };
+        var vm = new SettingsViewModel(repo);
+        await vm.LoadAsync();
+        var pattern = new ReplacementPatternViewModel { Name = "Daily", ReplacePattern = "{yyyyMMdd}" };
+        vm.DateRollingPatterns.Add(pattern);
+
+        Assert.False(vm.HasValidationErrors);
+        pattern.IsRegex = true;
+        Assert.True(pattern.IsFindPatternInvalid);
+        Assert.Contains("required", pattern.ValidationError, StringComparison.OrdinalIgnoreCase);
+
+        pattern.FindPattern = "[";
+        Assert.True(vm.HasValidationErrors);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => vm.SaveAsync());
+
+        pattern.IsRegex = false;
+        Assert.False(vm.HasValidationErrors);
+        pattern.IsRegex = true;
+        Assert.True(vm.HasValidationErrors);
+
+        pattern.FindPattern = @"\.log$";
+        Assert.False(vm.HasValidationErrors);
+        await vm.SaveAsync();
+        Assert.True(Assert.Single(repo.Settings.DateRollingPatterns).IsRegex);
     }
 
     [Fact]
