@@ -266,10 +266,12 @@ Import loads the selected settings into the open Settings window. Click `OK` to 
 
 Open `Settings` and use the `Date Rolling Patterns` section.
 
-- Each pattern has a required `Name`, plus `Find` and `Replace` values.
+- Each pattern has a required `Name`, plus `Find` and `Replace` values. `Find` uses case-insensitive literal matching by default.
+
+- Check `Regex` to interpret `Find` as a .NET regular expression against the full path. For example, `\.log$` with `.log.{yyyyMMdd}` changes `service.LOG` to `service.log.20261201` for December 1, 2026. Every match is replaced with the date-expanded `Replace` text. Dollar signs are literal, so `$1` stays `$1`.
 - `Replace` must include at least one date placeholder such as `{yyyyMMdd}` or `{yyyy-MM-dd_HHmmss}`.
 - Placeholders use standard .NET / C# date format strings inside braces.
-- Invalid names or placeholder syntax are highlighted in the dialog and must be fixed before saving.
+- Invalid names, regular expressions, or placeholder syntax are highlighted in the dialog and must be fixed before saving.
 - Patterns are tried from top to bottom, so the list order defines fallback precedence.
 - Use the arrow buttons to reorder patterns.
 - These patterns power the dashboard and `Ad Hoc` `Date Shift` actions.

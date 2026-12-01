@@ -535,6 +535,52 @@ public sealed class DashboardSelectionResolverTests
     }
 
     [Fact]
+    public void Resolve_DateRollingRegexReplacesEveryMatchAndSkipsBadRules()
+    {
+        var basePath = Path.Combine(_rootPath, "ROLL-roll.log");
+        var snapshot = new ConfiguredLogCatalogSnapshot(
+            1,
+            [Group("dashboard", "Dashboard", LogGroupKind.Dashboard, fileIds: ["file"])],
+            [new ConfiguredLogFile("file", basePath)],
+            [
+                new("invalid", "Invalid regex", "[", "{yyyyMMdd}") { IsRegex = true },
+                new("oversized", "Oversized regex", ".", new string('b', 4_000) + "{yyyyMMdd}") { IsRegex = true },
+                new("literal", "Literal", "roll", "{yyyy-MM-dd}"),
+                new("regex", "Regex", "(roll)", "$1-{yyyyMMdd}") { IsRegex = true }
+            ]);
+        var result = _resolver.Resolve(snapshot, new ConfiguredLogSelectionRequest(
+            [new(ConfiguredLogTargetKind.Dashboard, "dashboard")], ReferenceDate, dateOffsetDays: 2));
+
+        Assert.Empty(result.FileErrors);
+        Assert.Equal<string>(
+            [
+                Path.GetFullPath(Path.Combine(_rootPath, "2026-08-02-2026-08-02.log")),
+                Path.GetFullPath(Path.Combine(_rootPath, "$1-20260802-$1-20260802.log"))
+            ],
+            Assert.Single(result.Files).OrderedPathCandidates);
+    }
+
+    [Fact]
+    public void Resolve_TimedOutDateRollingRegexFallsBackToNextRule()
+    {
+        var fileName = new string('a', 100) + "!app.log";
+        var basePath = Path.Combine(_rootPath, fileName);
+        ConfiguredDatePathPattern timedOutRule = new("timeout", "Timeout", "(a+)+$", "{yyyyMMdd}") { IsRegex = true };
+        ConfiguredDatePathPattern fallbackRule = new("fallback", "Fallback", fileName, "app.{yyyyMMdd}.log");
+
+        var timedOut = ConfiguredDatePathResolver.TryResolveCandidates(
+            basePath, [timedOutRule], ReferenceDate, 2, out _, out var errorCode, out var errorMessage);
+        var fellBack = ConfiguredDatePathResolver.TryResolveCandidates(
+            basePath, [timedOutRule, fallbackRule], ReferenceDate, 2, out var candidates, out _, out _);
+
+        Assert.False(timedOut);
+        Assert.Equal("date_pattern_no_match", errorCode);
+        Assert.Contains("timed out", errorMessage);
+        Assert.True(fellBack);
+        Assert.Equal(Path.Combine(_rootPath, "app.20260802.log"), Assert.Single(candidates));
+    }
+
+    [Fact]
     public void Resolve_DateOffsetDoesNotUseAmbientStateAndReportsPerFilePatternErrors()
     {
         var snapshot = new ConfiguredLogCatalogSnapshot(
