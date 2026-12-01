@@ -70,14 +70,26 @@ try {
             Assert-Rejected { & $validator -PublishDirectory $fixture -StorageMode $mode }
         }
     }
-    Write-Host "ZIP artifact validator fixtures passed for Portable and AppData."
 }
 finally {
     $resolvedFixture = [System.IO.Path]::GetFullPath($fixtureRoot)
     if (-not $resolvedFixture.StartsWith($validationRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Fixture cleanup must remain within '$validationRoot'."
     }
-    if (Test-Path -LiteralPath $resolvedFixture) {
-        Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+    # Windows can briefly hold fixture files open. Retry sharing, lock, and directory-not-empty errors.
+    $retryableCleanupErrors = @(0x80070020, 0x80070021, 0x80070091)
+    for ($attempt = 1; $attempt -le 4 -and (Test-Path -LiteralPath $resolvedFixture); $attempt++) {
+        try {
+            Remove-Item -LiteralPath $resolvedFixture -Recurse -Force -ErrorAction Stop
+            break
+        }
+        catch [System.IO.IOException] {
+            if ($attempt -eq 4 -or $_.Exception.HResult -notin $retryableCleanupErrors) {
+                throw
+            }
+            Start-Sleep -Milliseconds (100 * $attempt)
+        }
     }
 }
+
+Write-Host "ZIP artifact validator fixtures passed for Portable and AppData."
