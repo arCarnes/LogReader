@@ -52,6 +52,13 @@ internal sealed class TabMemberRefreshScheduler
         return completionTask;
     }
 
+    internal Task DrainQueuedRefreshesAsync()
+    {
+        lock (_gate)
+            return Task.WhenAll(_runningBatch?.CompletionTask ?? Task.CompletedTask,
+                _pendingBatch?.CompletionTask ?? Task.CompletedTask);
+    }
+
     internal Task ShutdownTask
     {
         get

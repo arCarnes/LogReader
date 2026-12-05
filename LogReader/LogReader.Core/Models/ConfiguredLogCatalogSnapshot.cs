@@ -103,11 +103,17 @@ public sealed record ConfiguredLogFile(
     [property: JsonIgnore] string PhysicalPath)
 {
     public string? DisplayName { get; init; }
+    [JsonIgnore]
+    public DailyFilename? DailyFilename { get; init; }
 
     public static ConfiguredLogFile FromModel(LogFileEntry file)
     {
         ArgumentNullException.ThrowIfNull(file);
-        return new ConfiguredLogFile(file.Id, file.FilePath) { DisplayName = LogFileDisplayName.Normalize(file.DisplayName) };
+        return new ConfiguredLogFile(file.Id, file.FilePath)
+        {
+            DisplayName = LogFileDisplayName.Normalize(file.DisplayName),
+            DailyFilename = file.DailyFilename
+        };
     }
 }
 

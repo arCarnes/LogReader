@@ -54,14 +54,25 @@ public sealed partial class DashboardLoadingResponsivenessTests
             var vm = fixture.ViewModel;
             var group = vm.Groups[0];
             var cycle = vm.HandleDashboardGroupInvokedAsync(group);
-            await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            var tab = Assert.Single(vm.Tabs);
-            await vm.OpenFilePathInScopeAsync(fixture.LargePath.ToUpperInvariant(), group.Id, activateTab: false);
-            Assert.Same(tab, Assert.Single(vm.Tabs));
-            fixture.Reader.Release();
-            await cycle.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(1, fixture.Reader.BuildCounts[fixture.LargePath]);
-            Assert.True(tab.IsIndexReady);
+            Task standaloneOpen = Task.CompletedTask;
+            try
+            {
+                await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var tab = Assert.Single(vm.Tabs);
+                standaloneOpen = vm.OpenFilePathInScopeAsync(fixture.LargePath.ToUpperInvariant(), group.Id, activateTab: false);
+                await standaloneOpen.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Same(tab, Assert.Single(vm.Tabs));
+                Assert.False(cycle.IsCompleted);
+                fixture.Reader.Release();
+                await cycle.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, fixture.Reader.BuildCounts[fixture.LargePath]);
+                Assert.True(tab.IsIndexReady);
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(standaloneOpen, cycle));
+            }
         });
     }
 

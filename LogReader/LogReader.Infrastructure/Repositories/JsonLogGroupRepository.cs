@@ -163,6 +163,10 @@ public class JsonLogGroupRepository : ILogGroupRepository
                 .Distinct(StringComparer.Ordinal)
                 .Select(id => filesById[id])
                 .ToDictionary(file => file.FilePath, file => file.DisplayName, StringComparer.OrdinalIgnoreCase),
+            DailyFilenames = allGroups.SelectMany(group => group.FileIds)
+                .Distinct(StringComparer.Ordinal)
+                .Select(id => filesById[id])
+                .ToDictionary(file => file.FilePath, file => file.DailyFilename, StringComparer.OrdinalIgnoreCase),
             ExportedAt = DateTime.UtcNow
         };
 
@@ -188,6 +192,14 @@ public class JsonLogGroupRepository : ILogGroupRepository
                     if (!paths.Add(property.Name))
                         throw new InvalidDataException("The imported view contains duplicate display-name paths.");
                 }
+            }
+            if (export?.SchemaVersion >= 3 && document.RootElement.TryGetProperty("dailyFilenames", out var dailyFilenames)
+                && dailyFilenames.ValueKind == JsonValueKind.Object)
+            {
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var property in dailyFilenames.EnumerateObject())
+                    if (!paths.Add(property.Name))
+                        throw new InvalidDataException("The imported view contains duplicate daily filename paths.");
             }
             if (export == null)
                 throw new JsonException("Import file did not contain a valid dashboard view export.");

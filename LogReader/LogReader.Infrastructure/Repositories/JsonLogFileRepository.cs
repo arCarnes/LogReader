@@ -232,6 +232,28 @@ public class JsonLogFileRepository : ILogFileRepository
         finally { _lock.Release(); }
     }
 
+    public async Task<IReadOnlyDictionary<string, DailyFilename?>> UpdateDailyFilenamesAsync(
+        IReadOnlyDictionary<string, DailyFilename?> definitions)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var (all, shouldRewrite) = await LoadEntriesCoreAsync().ConfigureAwait(false);
+            var entries = all.ToDictionary(entry => entry.Id, StringComparer.Ordinal);
+            var previous = definitions.Keys.ToDictionary(id => id, id => entries[id].DailyFilename, StringComparer.Ordinal);
+            foreach (var (id, definition) in definitions)
+                entries[id].DailyFilename = definition;
+
+            if (shouldRewrite || definitions.Any(pair => previous[pair.Key] != pair.Value))
+            {
+                ValidateEntries(all);
+                await SaveEntriesCoreAsync(all).ConfigureAwait(false);
+            }
+            return previous;
+        }
+        finally { _lock.Release(); }
+    }
+
     public async Task DeleteAsync(string id)
         => await DeleteByIdsAsync(new[] { id });
 
@@ -331,6 +353,9 @@ public class JsonLogFileRepository : ILogFileRepository
 
             if (string.IsNullOrWhiteSpace(entry.FilePath))
                 throw new InvalidDataException($"Saved log file entry '{entry.Id}' is missing its file path.");
+
+            if (entry.DailyFilename is { } daily && !DailyFilenameResolver.IsValid(entry.FilePath, daily))
+                throw new InvalidDataException("A saved daily filename definition is invalid.");
 
             if (!seenPaths.Add(entry.FilePath))
                 throw new InvalidDataException($"Duplicate saved log file path '{entry.FilePath}'.");

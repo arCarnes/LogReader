@@ -344,16 +344,16 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 : $"{TotalLines:N0} lines").ConfigureAwait(false);
     }
 
-    internal async Task AwaitDashboardLoadAsync(Task load, CancellationToken ct)
+    internal async Task AwaitDashboardLoadAsync(Task load, CancellationToken ct, Func<bool>? supersededByRollover = null)
     {
         ObserveBackgroundTask(load);
         using var cancellation = ct.Register(BeginShutdown);
         try { await load.WaitAsync(ct); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Another scope may still own the physical session. Otherwise drain the actual
-            // load before this scope can replace it, even if the reader ignores cancellation.
-            if (!_session.HasAttachedClients)
+            // Rollover opens a different path. The registry still owns cleanup of the old session.
+            // For transitions that may reopen this path, drain when no other scope owns the session.
+            if (supersededByRollover?.Invoke() != true && !_session.HasAttachedClients)
                 await load;
             throw;
         }

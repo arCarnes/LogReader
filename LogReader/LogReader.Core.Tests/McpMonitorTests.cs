@@ -51,6 +51,52 @@ public sealed partial class HeadlessLogQueryBackendTests
     }
 
     [Fact]
+    public async Task DailyFilename_NewQueriesAdvanceWhileContinuationsAndMonitorsStayOnTheirCapturedDate()
+    {
+        var first = await CreateFileAsync("one.20261202.log", "needle\n");
+        var second = await CreateFileAsync("two.20261202.log", "needle\n");
+        var nextFirst = await CreateFileAsync("one.20261203.log", "quiet\n");
+        await CreateFileAsync("two.20261203.log", "quiet\n");
+        var groups = new[] { new ConfiguredLogGroup("dashboard", "Dashboard", 0, null, LogGroupKind.Dashboard, ["one", "two"]) };
+        var snapshot = new ConfiguredLogCatalogSnapshot(1, groups,
+        [
+            new("one", first) { DailyFilename = new(4, 8, "yyyyMMdd") },
+            new("two", second) { DailyFilename = new(4, 8, "yyyyMMdd") }
+        ]);
+        var today = new DateOnly(2026, 12, 2);
+        using var backend = CreateBackend(snapshot, today: () => today);
+        var query = new LogSearchQuery
+        {
+            Targets = [new(ConfiguredLogTargetKind.Dashboard, "dashboard")],
+            Query = "needle",
+            ResultMode = "countsOnly",
+            MaxFiles = 1
+        };
+        var firstSearch = await backend.SearchLogsAsync(query);
+        var monitorStart = await backend.MonitorLogsAsync(MonitorStart("needle"));
+        Assert.Empty(firstSearch.Errors);
+        Assert.Empty(monitorStart.Errors);
+
+        today = today.AddDays(1);
+        await File.AppendAllTextAsync(first, "needle from old day\n");
+        await File.AppendAllTextAsync(nextFirst, "needle from new day\n");
+        var continued = await backend.SearchLogsAsync(new()
+        {
+            Targets = query.Targets,
+            Query = query.Query,
+            ResultMode = query.ResultMode,
+            MaxFiles = query.MaxFiles,
+            Cursor = firstSearch.Result!.NextCursor
+        });
+        var fresh = await backend.SearchLogsAsync(query);
+        var monitorPoll = await backend.MonitorLogsAsync(new() { Cursor = monitorStart.Result!.NextCursor });
+
+        Assert.Equal(2, continued.Result!.MatchingLineCount);
+        Assert.Equal(1, fresh.Result!.MatchingLineCount);
+        Assert.Equal("needle from old day", Assert.Single(monitorPoll.Result!.Files.SelectMany(file => file.Events)).Text);
+    }
+
+    [Fact]
     public async Task Monitor_InitializationRetainsAppendsToEarlierFileAndConcurrentPollReplays()
     {
         var first = await CreateFileAsync("monitor-init-a.log", "old\n");

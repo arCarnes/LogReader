@@ -151,23 +151,28 @@ internal sealed class TabWorkspaceService
 
     public IReadOnlyList<LogTabViewModel> OrderTabsForDashboardDisplay(
         IEnumerable<LogTabViewModel> scopedTabs,
-        IReadOnlyList<string> orderedFileIds)
+        IEnumerable<string> orderedMembers,
+        bool orderByPath = false)
     {
         var tabList = scopedTabs.ToList();
-        var fileOrderById = orderedFileIds
-            .Where(fileId => !string.IsNullOrWhiteSpace(fileId))
-            .Distinct(StringComparer.Ordinal)
-            .Select((fileId, index) => new { fileId, index })
-            .ToDictionary(item => item.fileId, item => item.index, StringComparer.Ordinal);
+        var comparer = orderByPath ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var memberOrder = orderedMembers
+            .Where(member => !string.IsNullOrWhiteSpace(member))
+            .Distinct(comparer)
+            .Select((member, index) => new { member, index })
+            .ToDictionary(item => item.member, item => item.index, comparer);
+
+        int GetMemberOrder(LogTabViewModel tab)
+            => memberOrder.GetValueOrDefault(orderByPath ? tab.FilePath : tab.FileId, int.MaxValue);
 
         var pinnedLane = tabList
             .Where(t => t.IsPinned)
-            .OrderBy(tab => GetDashboardSortKey(tab, fileOrderById))
+            .OrderBy(GetMemberOrder)
             .ThenBy(GetPinSortKey)
             .ThenBy(GetOpenSortKey);
         var unpinnedLane = tabList
             .Where(t => !t.IsPinned)
-            .OrderBy(tab => GetDashboardSortKey(tab, fileOrderById))
+            .OrderBy(GetMemberOrder)
             .ThenBy(GetOpenSortKey);
         return pinnedLane.Concat(unpinnedLane).ToList();
     }
@@ -179,7 +184,8 @@ internal sealed class TabWorkspaceService
         bool reloadIfLoadError = false,
         bool activateTab = true,
         bool deferVisibilityRefresh = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? supersededByRollover = null)
     {
         if (_host.IsShuttingDown)
             return;
@@ -194,7 +200,11 @@ internal sealed class TabWorkspaceService
             if (reloadIfLoadError && existing.HasLoadError)
             {
                 ct.ThrowIfCancellationRequested();
-                await existing.LoadAsync();
+                var load = existing.LoadAsync();
+                if (supersededByRollover == null)
+                    await load;
+                else
+                    await existing.AwaitDashboardLoadAsync(load, ct, supersededByRollover);
                 ct.ThrowIfCancellationRequested();
             }
 
@@ -208,7 +218,8 @@ internal sealed class TabWorkspaceService
             FileEncoding.Auto,
             activateTab: activateTab,
             updateVisibilityAfterAdd: !deferVisibilityRefresh,
-            ct: ct);
+            ct: ct,
+            supersededByRollover: supersededByRollover);
     }
 
     public async Task CloseTabAsync(LogTabViewModel? tab)
@@ -347,6 +358,12 @@ internal sealed class TabWorkspaceService
             _tabPinOrder.Remove(tab.TabInstanceId);
     }
 
+    internal void PreservePinOrder(LogTabViewModel source, LogTabViewModel replacement)
+    {
+        _tabPinOrder[replacement.TabInstanceId] = Math.Min(GetPinSortKey(source), GetPinSortKey(replacement));
+        replacement.IsPinned = true;
+    }
+
     public void UpdateTabVisibilityStates()
     {
         UpdateTabVisibilityStates(_host.GetFilteredTabsSnapshot());
@@ -407,9 +424,14 @@ internal sealed class TabWorkspaceService
 
     public async Task RebindOpenTabsAsync()
     {
-        foreach (var tab in _host.Tabs)
+        var tabs = _host.Tabs.ToArray();
+        var recoveredFiles = await _fileCatalogService.GetByIdsAsync(tabs.Where(tab => tab.ScopeDashboardId != null)
+            .Select(tab => tab.FileId));
+        foreach (var tab in tabs)
         {
             var previousFileId = tab.FileId;
+            if (tab.ScopeDashboardId != null && recoveredFiles.GetValueOrDefault(previousFileId)?.DailyFilename != null)
+                continue;
             var entry = await _fileCatalogService.RegisterOpenAsync(tab.FilePath, DateTime.UtcNow);
             if (string.Equals(previousFileId, entry.Id, StringComparison.Ordinal))
                 continue;
@@ -472,7 +494,8 @@ internal sealed class TabWorkspaceService
         bool isPinned = false,
         bool activateTab = true,
         bool updateVisibilityAfterAdd = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? supersededByRollover = null)
     {
         if (scopeDashboardId != null)
         {
@@ -482,7 +505,7 @@ internal sealed class TabWorkspaceService
             var tab = placeholder.Tab;
             try
             {
-                await tab.AwaitDashboardLoadAsync(placeholder.LoadAsync(), ct);
+                await tab.AwaitDashboardLoadAsync(placeholder.LoadAsync(), ct, supersededByRollover);
                 ct.ThrowIfCancellationRequested();
                 if (tab.HasLoadError)
                     await tab.SetDashboardLoadFailureAsync(tab.ActiveSession.LastErrorMessage ?? tab.DisplayStatusText);
@@ -566,13 +589,14 @@ internal sealed class TabWorkspaceService
             return null;
 
         ct.ThrowIfCancellationRequested();
-        var entry = await _fileCatalogService.RegisterOpenAsync(filePath, DateTime.UtcNow);
+        var followed = scopeDashboardId == null ? null : _host.FindFollowedDashboardMember(scopeDashboardId, filePath);
+        var entry = followed == null ? await _fileCatalogService.RegisterOpenAsync(filePath, DateTime.UtcNow) : null;
         var recentState = GetRecentTabState(filePath, scopeDashboardId);
         var initialEncoding = recentState?.RequestedEncoding ?? encoding;
         var shouldStartPinned = isPinned || recentState?.IsPinned == true;
 
         var tab = new LogTabViewModel(
-            entry.Id,
+            followed?.FileId ?? entry!.Id,
             filePath,
             _logReader,
             _tailService,
@@ -585,7 +609,7 @@ internal sealed class TabWorkspaceService
             _uiDispatcher,
             _viewportCapacity)
         {
-            CustomDisplayName = entry.DisplayName,
+            CustomDisplayName = followed?.CustomDisplayName ?? entry?.DisplayName,
             AutoScrollEnabled = _host.GlobalAutoScrollEnabled,
             IsPinned = shouldStartPinned
         };
@@ -714,13 +738,6 @@ internal sealed class TabWorkspaceService
         _tabPinOrder[tab.TabInstanceId] = assigned;
         return assigned;
     }
-
-    private static int GetDashboardSortKey(
-        LogTabViewModel tab,
-        IReadOnlyDictionary<string, int> fileOrderById)
-        => fileOrderById.TryGetValue(tab.FileId, out var order)
-            ? order
-            : int.MaxValue;
 
     private void RemoveTabOrdering(LogTabViewModel tab)
     {

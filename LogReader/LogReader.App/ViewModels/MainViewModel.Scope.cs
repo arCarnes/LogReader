@@ -133,7 +133,8 @@ public partial class MainViewModel
         return _tabMemberRefreshScheduler.Queue(request);
     }
 
-    internal Task DrainDashboardMemberRefreshAsync() => _dashboardActivation.DrainMembershipRefreshAsync();
+    internal Task DrainDashboardMemberRefreshAsync()
+        => Task.WhenAll(_dashboardActivation.DrainMembershipRefreshAsync(), _tabMemberRefreshScheduler.DrainQueuedRefreshesAsync());
 
     private Task RunTabMemberRefreshAsync(TabMemberRefreshRequest request, CancellationToken ct)
     {
@@ -566,8 +567,8 @@ public partial class MainViewModel
             var navigationRevision = _scopeNavigationRevision;
             var selectionRevision = _dashboardMemberSelectionRevision;
             await _dashboardActivation.OpenDashboardMemberAsync(scopeDashboardId, filePath,
-                scopeCt => _tabWorkspace.OpenFilePathAsync(filePath, scopeDashboardId, _settings,
-                    reloadIfLoadError, activateTab: false, deferVisibilityRefresh, scopeCt)).WaitAsync(ct);
+                (scopeCt, supersededByRollover) => _tabWorkspace.OpenFilePathAsync(filePath, scopeDashboardId, _settings,
+                    reloadIfLoadError, activateTab: false, deferVisibilityRefresh, scopeCt, supersededByRollover)).WaitAsync(ct);
             if (activateTab && !IsShuttingDown && navigationRevision == _scopeNavigationRevision &&
                 selectionRevision == _dashboardMemberSelectionRevision && FindTabInScope(filePath, scopeDashboardId) is { } tab)
                 SelectedTab = tab;
@@ -638,7 +639,8 @@ public partial class MainViewModel
             }
 
             if (!string.IsNullOrEmpty(fileId) &&
-                DashboardContainsFile(ActiveDashboardId, fileId))
+                DashboardContainsFile(ActiveDashboardId, fileId) &&
+                CanOpenPhysicalPathInDashboard(ActiveDashboardId, fileId, filePath))
             {
                 return ActiveDashboardId;
             }
@@ -660,7 +662,7 @@ public partial class MainViewModel
         if (!string.IsNullOrEmpty(fileId))
         {
             var containingGroup = FindContainingDashboard(fileId);
-            if (containingGroup != null)
+            if (containingGroup != null && CanOpenPhysicalPathInDashboard(containingGroup.Id, fileId, filePath))
                 return containingGroup.Id;
         }
 
@@ -671,6 +673,14 @@ public partial class MainViewModel
     {
         Open,
         Navigation
+    }
+
+    private bool CanOpenPhysicalPathInDashboard(string dashboardId, string fileId, string filePath)
+    {
+        var member = Groups.FirstOrDefault(group => group.Id == dashboardId)?.MemberFiles
+            .FirstOrDefault(row => row.FileId == fileId);
+        return member?.FollowsDailyFilename != true ||
+               string.Equals(member.FilePath, filePath, StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<string?> TryResolveFileIdByPathAsync(string filePath)

@@ -29,6 +29,9 @@ public partial class ReplacementPatternViewModel : ObservableObject
     private string _replacePattern = string.Empty;
 
     [ObservableProperty]
+    private string _dailyFilenameDateFormat = string.Empty;
+
+    [ObservableProperty]
     private string _nameError = string.Empty;
 
     [ObservableProperty]
@@ -58,9 +61,12 @@ public partial class ReplacementPatternViewModel : ObservableObject
 
     partial void OnIsRegexChanged(bool value) => ValidateFindPattern();
 
+    partial void OnDailyFilenameDateFormatChanged(string value) => ValidateFindPattern();
+
     private void ValidateFindPattern()
     {
-        FindPatternError = IsRegex ? DateRollingRegex.Validate(FindPattern) ?? string.Empty : string.Empty;
+        var regexError = IsRegex ? DateRollingRegex.Validate(FindPattern) : null;
+        FindPatternError = regexError ?? DailyFilenameResolver.ValidateRule(ToModel()) ?? string.Empty;
     }
 
     partial void OnReplacePatternChanged(string value)
@@ -95,6 +101,7 @@ public partial class ReplacementPatternViewModel : ObservableObject
         Name = Name,
         FindPattern = FindPattern,
         IsRegex = IsRegex,
+        DailyFilenameDateFormat = string.IsNullOrWhiteSpace(DailyFilenameDateFormat) ? null : DailyFilenameDateFormat.Trim(),
         ReplacePattern = ReplacePattern
     };
 
@@ -104,6 +111,7 @@ public partial class ReplacementPatternViewModel : ObservableObject
         Name = model.Name,
         FindPattern = model.FindPattern,
         IsRegex = model.IsRegex,
+        DailyFilenameDateFormat = model.DailyFilenameDateFormat ?? string.Empty,
         ReplacePattern = model.ReplacePattern
     };
 }

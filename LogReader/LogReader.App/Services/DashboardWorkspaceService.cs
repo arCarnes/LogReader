@@ -152,8 +152,11 @@ internal sealed class DashboardWorkspaceService
             if (_host.Groups.Count == 0)
                 return;
 
+            var recoveredFiles = await _fileCatalogService.GetByIdsAsync(_host.Groups.SelectMany(group => group.Model.FileIds));
+            var recoveredFollowedIds = recoveredFiles.Values.Where(entry => entry.DailyFilename != null)
+                .Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
             var registration = await _fileCatalogService.EnsureRegisteredWithChangesAsync(
-                knownPathsByOldId.Values.Distinct(StringComparer.OrdinalIgnoreCase));
+                knownPathsByOldId.Where(pair => !recoveredFollowedIds.Contains(pair.Key)).Select(pair => pair.Value));
             try
             {
                 var plannedGroups = _host.Groups.Select(group => CloneGroup(group.Model)).ToList();
@@ -167,14 +170,17 @@ internal sealed class DashboardWorkspaceService
                     var seenReplacementIds = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var fileId in group.FileIds)
                     {
-                        if (!knownPathsByOldId.TryGetValue(fileId, out var filePath) ||
-                            !registration.EntriesByPath.TryGetValue(filePath, out var entry) ||
-                            !seenReplacementIds.Add(entry.Id))
+                        var replacementId = fileId;
+                        if (!recoveredFollowedIds.Contains(fileId))
                         {
-                            continue;
+                            if (!knownPathsByOldId.TryGetValue(fileId, out var filePath) ||
+                                !registration.EntriesByPath.TryGetValue(filePath, out var entry))
+                                continue;
+                            replacementId = entry.Id;
                         }
 
-                        replacementIds.Add(entry.Id);
+                        if (seenReplacementIds.Add(replacementId))
+                            replacementIds.Add(replacementId);
                     }
 
                     if (group.FileIds.SequenceEqual(replacementIds))

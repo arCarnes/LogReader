@@ -19,7 +19,9 @@ public static class ConfiguredLogCatalogRevision
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         // Preserve existing revisions when every rule still uses literal matching.
         var hasRegex = datePathPatterns.Any(pattern => pattern.IsRegex);
-        Append(hash, hasRegex ? "weeztail-configured-log-catalog-v2" : "weeztail-configured-log-catalog-v1");
+        var hasDailyFilenames = files.Any(file => file.DailyFilename != null);
+        Append(hash, hasDailyFilenames ? "weeztail-configured-log-catalog-v3"
+            : hasRegex ? "weeztail-configured-log-catalog-v2" : "weeztail-configured-log-catalog-v1");
         Append(hash, sourceFormatVersion.ToString(CultureInfo.InvariantCulture));
 
         Append(hash, "groups");
@@ -49,6 +51,15 @@ public static class ConfiguredLogCatalogRevision
             Append(hash, file.Id);
             Append(hash, file.PhysicalPath);
             Append(hash, file.DisplayName);
+            if (hasDailyFilenames)
+            {
+                Append(hash, file.DailyFilename?.DateFormat);
+                if (file.DailyFilename is { } daily)
+                {
+                    Append(hash, daily.DateStart.ToString(CultureInfo.InvariantCulture));
+                    Append(hash, daily.DateLength.ToString(CultureInfo.InvariantCulture));
+                }
+            }
         }
 
         Append(hash, "date-path-patterns");

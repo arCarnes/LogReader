@@ -28,7 +28,7 @@ public class DashboardOpenCoordinatorTests
             var drain = coordinator.CancelDashboardLoadAndWaitAsync(group.Id);
             var click = coordinator.OpenGroupFilesAsync(group, modifierLabel: null);
             var openedMember = false;
-            var member = coordinator.OpenDashboardMemberAsync(group.Id, @"C:\fixture\member.log", _ =>
+            var member = coordinator.OpenDashboardMemberAsync(group.Id, @"C:\fixture\member.log", (_, _) =>
             {
                 openedMember = true;
                 return Task.CompletedTask;
@@ -75,7 +75,7 @@ public class DashboardOpenCoordinatorTests
                 openedMember = true;
                 return Task.CompletedTask;
             }
-            var member = coordinator.OpenDashboardMemberAsync("dashboard", @"C:\fixture\member.log", OpenMember);
+            var member = coordinator.OpenDashboardMemberAsync("dashboard", @"C:\fixture\member.log", (ct, _) => OpenMember(ct));
             var shutdown = coordinator.CancelAndDrainInteractiveLoadsAsync();
             try
             {
@@ -87,7 +87,7 @@ public class DashboardOpenCoordinatorTests
                 await Task.WhenAll(queued, member, shutdown).WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(queuedRan);
                 Assert.False(openedMember);
-                await coordinator.OpenDashboardMemberAsync("dashboard", @"C:\fixture\member.log", OpenMember);
+                await coordinator.OpenDashboardMemberAsync("dashboard", @"C:\fixture\member.log", (ct, _) => OpenMember(ct));
                 Assert.True(openedMember);
             }
             finally { release.TrySetResult(); }

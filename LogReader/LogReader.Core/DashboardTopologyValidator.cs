@@ -35,7 +35,7 @@ public static class DashboardTopologyValidator
     public static void ValidateImportedView(ViewExport export)
     {
         ArgumentNullException.ThrowIfNull(export);
-        if (export.SchemaVersion is not 1 && export.SchemaVersion != ViewExport.CurrentSchemaVersion)
+        if (export.SchemaVersion < 1 || export.SchemaVersion > ViewExport.CurrentSchemaVersion)
         {
             throw new InvalidDataException(
                 $"The imported dashboard view uses unsupported schema version {export.SchemaVersion}. " +
@@ -92,6 +92,21 @@ public static class DashboardTopologyValidator
                 {
                     throw new InvalidDataException("The imported view contains an invalid file display name.", ex);
                 }
+            }
+        }
+
+        if (export.SchemaVersion >= 3)
+        {
+            if (export.DailyFilenames == null)
+                throw new InvalidDataException("The imported view has a null daily filename map.");
+            var memberPaths = export.Groups.SelectMany(group => group.FilePaths)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var definedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, definition) in export.DailyFilenames)
+            {
+                if (!memberPaths.Contains(path) || !definedPaths.Add(path) ||
+                    (definition != null && !DailyFilenameResolver.IsValid(path, definition)))
+                    throw new InvalidDataException("The imported view contains an invalid daily filename definition.");
             }
         }
 

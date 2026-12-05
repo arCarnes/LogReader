@@ -15,6 +15,7 @@ internal sealed partial class DashboardActivationService
     private readonly object _refreshGenerationGate = new();
     private readonly Dictionary<string, long> _latestTargetedRefreshGenerationByFileId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _displayNamesById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _dailyFilenameEditGenerations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _displayNameEditGenerations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _adHocDisplayNameIdsByPath = new(StringComparer.OrdinalIgnoreCase);
     private long _displayNameGeneration;
@@ -42,15 +43,43 @@ internal sealed partial class DashboardActivationService
         IDashboardWorkspaceHost host,
         ILogFileRepository fileRepo,
         ILogGroupRepository groupRepo,
-        Func<IReadOnlyDictionary<string, string>, Task<Dictionary<string, DashboardFileProbeResult>>> buildFileProbeMapAsync)
+        Func<IReadOnlyDictionary<string, string>, Task<Dictionary<string, DashboardFileProbeResult>>> buildFileProbeMapAsync,
+        Func<string, CancellationToken, Task<DashboardFileProbeResult>>? probeFileAsync = null)
     {
         _host = host;
         _fileRepo = fileRepo;
         _groupRepo = groupRepo;
         _buildFileProbeMapAsync = buildFileProbeMapAsync;
-        _openCoordinator = new DashboardOpenCoordinator(host, ResolveOpenTargetsAsync);
+        ProbeFileAsync = probeFileAsync ?? DashboardFileProbe.ProbeOffUiAsync;
+        _openCoordinator = new DashboardOpenCoordinator(host, ResolveOpenTargetsAsync, ProbeFileAsync);
         _membershipRefreshScheduler = new TabMemberRefreshScheduler(RunMembershipRefreshAsync);
     }
+
+    internal Func<string, CancellationToken, Task<DashboardFileProbeResult>> ProbeFileAsync { get; }
+
+    internal Func<DateOnly> ReadLocalDate { get; set; } = () => DateOnly.FromDateTime(DateTime.Today);
+
+    internal void InvalidateDailyFilenameRows(string fileId)
+    {
+        lock (_refreshGenerationGate)
+        {
+            var generation = ++_nextRefreshGeneration;
+            _dailyFilenameEditGenerations[fileId] = generation;
+            _latestTargetedRefreshGenerationByFileId[fileId] = generation;
+        }
+    }
+
+    internal object? GetDashboardDateRevision(string id) => _modifierService.GetDashboardRevision(id);
+
+    internal GroupFileMemberViewModel? FindFollowedMember(string dashboardId, string path)
+        => _host.Groups.FirstOrDefault(group => group.Id == dashboardId)?.MemberFiles.FirstOrDefault(member =>
+            member.FollowsDailyFilename && !member.HasPathResolutionError &&
+            string.Equals(member.FilePath, path, StringComparison.OrdinalIgnoreCase));
+
+    internal static IReadOnlyDictionary<string, DailyFilename> GetDailyFilenames(
+        IReadOnlyDictionary<string, LogFileEntry> entries)
+        => entries.Values.Where(entry => entry.DailyFilename != null)
+            .ToDictionary(entry => entry.Id, entry => entry.DailyFilename!, StringComparer.Ordinal);
 
     public bool HasActiveModifiers => _modifierService.HasActiveModifiers;
 
@@ -67,7 +96,18 @@ internal sealed partial class DashboardActivationService
         => _modifierService.GetAdHocModifierLabel();
 
     public bool TryGetDashboardEffectivePaths(string dashboardId, out IReadOnlySet<string> effectivePaths)
-        => _modifierService.TryGetDashboardEffectivePaths(dashboardId, out effectivePaths);
+    {
+        if (_modifierService.TryGetDashboardEffectivePaths(dashboardId, out effectivePaths))
+            return true;
+
+        var members = _host.Groups.FirstOrDefault(group => group.Id == dashboardId)?.MemberFiles;
+        if (members?.Any(member => member.FollowsDailyFilename) != true)
+            return false;
+
+        effectivePaths = members.Where(member => !member.HasPathResolutionError)
+            .Select(member => member.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return true;
+    }
 
     public bool TryGetAdHocEffectivePaths(out IReadOnlySet<string> effectivePaths)
         => _modifierService.TryGetAdHocEffectivePaths(out effectivePaths);
@@ -76,7 +116,10 @@ internal sealed partial class DashboardActivationService
         => _modifierService.IsManagedByActiveModifier(filePath);
 
     public string? FindDashboardForModifierPath(string filePath)
-        => _modifierService.FindDashboardForModifierPath(filePath);
+        => _modifierService.FindDashboardForModifierPath(filePath) ??
+            _host.Groups.FirstOrDefault(group => group.MemberFiles.Any(member =>
+                member.FollowsDailyFilename && !member.HasPathResolutionError &&
+                string.Equals(member.FilePath, filePath, StringComparison.OrdinalIgnoreCase)))?.Id;
 
     public bool IsAdHocModifierPath(string filePath)
         => _modifierService.IsAdHocModifierPath(filePath);
@@ -128,6 +171,20 @@ internal sealed partial class DashboardActivationService
     public Task<long> RunDashboardTransitionAsync(string dashboardId, Func<Task> transitionAsync)
         => _openCoordinator.RunDashboardTransitionAsync(dashboardId, transitionAsync);
 
+    public Task RunDashboardRolloverAsync(LogGroupViewModel group, Func<Task> transitionAsync)
+    {
+        var currentPaths = group.MemberFiles.Where(member => !member.HasPathResolutionError)
+            .Select(member => NormalizeStatusPath(member.FilePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return _openCoordinator.RunDashboardTransitionAsync(group.Id, transitionAsync,
+            path => !currentPaths.Contains(NormalizeStatusPath(path)));
+    }
+
+    public void RefreshSettledLoadProgress(LogGroupViewModel group)
+        => _openCoordinator.RefreshSettledLoadProgress(group);
+
+    public bool IsOpeningDashboardMember(string dashboardId, string path)
+        => _openCoordinator.TryGetMemberOpenTask(dashboardId, path, out _);
+
     public bool IsCurrentDashboardTransition(string dashboardId, long revision)
         => _openCoordinator.IsCurrentDashboardTransition(dashboardId, revision);
 
@@ -136,7 +193,7 @@ internal sealed partial class DashboardActivationService
     public bool TryGetInteractiveDashboardLoadTask(string dashboardId, out Task task)
         => _openCoordinator.TryGetInteractiveDashboardLoadTask(dashboardId, out task);
 
-    public Task OpenDashboardMemberAsync(string dashboardId, string filePath, Func<CancellationToken, Task> openAsync)
+    public Task OpenDashboardMemberAsync(string dashboardId, string filePath, Func<CancellationToken, Func<bool>, Task> openAsync)
         => _openCoordinator.OpenDashboardMemberAsync(dashboardId, filePath, openAsync);
 
     public void LeaveActiveDashboardScope()
@@ -177,7 +234,7 @@ internal sealed partial class DashboardActivationService
     {
         var membershipSnapshots = _host.Groups.ToDictionary(group => group, group => group.Model.FileIds.ToArray());
         var modifierRevisions = _host.Groups.ToDictionary(group => group, group => _modifierService.GetDashboardRevision(group.Id));
-        var capturedModifiers = _modifierService.CaptureRefresh(_host.Groups, includeAdHoc: true);
+        var capturedModifiers = _modifierService.CaptureRefresh(_host.Groups, includeAdHoc: true, ReadLocalDate());
         var adHocRevision = _modifierService.GetAdHocRevision();
         var adHocBasePaths = _modifierService.GetAdHocBasePathsSnapshot().ToArray();
         long nameGeneration;
@@ -200,12 +257,13 @@ internal sealed partial class DashboardActivationService
         cancellationToken.ThrowIfCancellationRequested();
         var selectedTab = _host.SelectedTab;
         var openTabsByFileId = _host.Tabs
+            .Where(tab => !IsStaleDailyFilenameTab(tab, fileIdToPath))
             .GroupBy(tab => tab.FileId, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
         var openTabsByPath = _host.Tabs
             .GroupBy(tab => tab.FilePath, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
-        var modifierSnapshot = await Task.Run(() => capturedModifiers.Resolve(fileIdToPath), cancellationToken).WaitAsync(cancellationToken);
+        var modifierSnapshot = await Task.Run(() => capturedModifiers.Resolve(fileIdToPath, GetDailyFilenames(entriesById)), cancellationToken).WaitAsync(cancellationToken);
         lock (_refreshGenerationGate)
         {
             if (_membershipRefreshShuttingDown || _latestFullRefreshGeneration != refreshGeneration)
@@ -214,7 +272,15 @@ internal sealed partial class DashboardActivationService
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        var modifiedPathExistence = await BuildPathExistenceMapAsync(modifierSnapshot.ModifiedPaths, cancellationToken);
+        var basePathStatuses = new Dictionary<string, DashboardFileProbeResult>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, path) in fileIdToPath)
+            basePathStatuses[NormalizeStatusPath(path)] = fileStatusById[id];
+        var modifiedPathExistence = await BuildPathExistenceMapAsync(
+            modifierSnapshot.ModifiedPaths.Where(path => !basePathStatuses.ContainsKey(NormalizeStatusPath(path))),
+            cancellationToken);
+        foreach (var path in modifierSnapshot.ModifiedPaths)
+            if (basePathStatuses.TryGetValue(NormalizeStatusPath(path), out var status))
+                modifiedPathExistence[path] = status;
         cancellationToken.ThrowIfCancellationRequested();
 
         lock (_refreshGenerationGate)
@@ -254,6 +320,7 @@ internal sealed partial class DashboardActivationService
                     var currentMembers = group.MemberFiles.ToDictionary(member => member.FileId, StringComparer.Ordinal);
                     var refreshedMembers = DashboardModifierService.BuildModifierMemberViewModels(
                         resolvedMembers.Where(member => !preservedFileIds.Contains(member.BaseKey)).ToArray(),
+                        entriesById,
                         openTabsByPath,
                         modifiedPathExistence,
                         GetSelectedFilePathForGroup(group, selectedTab),
@@ -311,7 +378,8 @@ internal sealed partial class DashboardActivationService
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (HasActiveModifiers)
+        if (HasActiveModifiers || HasEditedDailyFilenames(changedFilePathsById.Keys) ||
+            _host.Groups.Any(group => group.MemberFiles.Any(member => member.FollowsDailyFilename)))
             return RefreshChangedModifierMembersAsync(changedFilePathsById, cancellationToken);
 
         var trackedFileIds = ResolveTrackedFileIdSnapshot();
@@ -427,7 +495,8 @@ internal sealed partial class DashboardActivationService
     {
         foreach (var group in _host.Groups)
         {
-            if (group.Kind == LogGroupKind.Dashboard && HasDashboardModifier(group.Id))
+            if (group.Kind == LogGroupKind.Dashboard && (HasDashboardModifier(group.Id) ||
+                group.MemberFiles.Any(member => member.FollowsDailyFilename)))
                 group.SetActiveDisplayedMemberFilePath(GetSelectedFilePathForGroup(group, _host.SelectedTab));
             else
                 group.SetActiveDisplayedMemberFile(GetSelectedFileIdForGroup(group, _host.SelectedTab));
@@ -436,16 +505,34 @@ internal sealed partial class DashboardActivationService
 
     private async Task<IReadOnlyList<string>> ResolveOpenTargetsAsync(LogGroupViewModel group)
     {
+        if (group.MemberFiles.Any(member => member.FollowsDailyFilename))
+        {
+            await PrepareMemberRowsAsync(new HashSet<string>(StringComparer.Ordinal) { group.Id },
+                resolveModifiers: true, CancellationToken.None);
+            return group.MemberFiles.Where(member => !member.HasPathResolutionError)
+                .Select(member => member.FilePath).Where(path => !string.IsNullOrWhiteSpace(path)).ToList();
+        }
+
         if (_modifierService.HasDashboardModifier(group.Id))
             return _modifierService.GetDashboardOpenTargets(group.Id);
 
         var fileIds = ResolveFileIdsInDisplayOrder(group);
         var entriesById = await _fileRepo.GetByIdsAsync(fileIds);
+        var today = ReadLocalDate();
         return fileIds
             .Where(entriesById.ContainsKey)
-            .Select(fileId => entriesById[fileId].FilePath)
+            .Select(fileId => entriesById[fileId])
+            .Select(entry => entry.DailyFilename is { } definition
+                ? ResolveDailyOpenPath(entry, definition, today)
+                : entry.FilePath)
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .ToList();
+    }
+
+    private static string ResolveDailyOpenPath(LogFileEntry entry, DailyFilename definition, DateOnly date)
+    {
+        var member = DashboardModifierService.ResolveDailyMember(entry.Id, entry.FilePath, definition, date);
+        return member.ErrorMessage == null ? member.EffectivePath : string.Empty;
     }
 
     private IReadOnlyList<string> ResolveCurrentAdHocBasePaths()
@@ -510,6 +597,20 @@ internal sealed partial class DashboardActivationService
 
             return refreshGeneration;
         }
+    }
+
+    private bool HasEditedDailyFilenames(IEnumerable<string> fileIds)
+    {
+        lock (_refreshGenerationGate)
+            return fileIds.Any(_dailyFilenameEditGenerations.ContainsKey);
+    }
+
+    private bool IsStaleDailyFilenameTab(LogTabViewModel tab, IReadOnlyDictionary<string, string> paths)
+    {
+        lock (_refreshGenerationGate)
+            return _dailyFilenameEditGenerations.ContainsKey(tab.FileId) &&
+                paths.TryGetValue(tab.FileId, out var savedPath) &&
+                !string.Equals(savedPath, tab.FilePath, StringComparison.OrdinalIgnoreCase);
     }
 
     private HashSet<string> ResolveTrackedFileIdSnapshot()
