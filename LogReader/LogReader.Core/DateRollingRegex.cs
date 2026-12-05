@@ -6,7 +6,7 @@ using LogReader.Core.Models;
 
 public static class DateRollingRegex
 {
-    private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    internal const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     private const string InvalidPattern = "Find must be a valid regular expression.";
     private const string PathTooLong = "A configured date rolling pattern produced a path that is too long.";
 

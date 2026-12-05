@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Threading;
 using LogReader.App.ViewModels;
 using LogReader.App.Views;
+using LogReader.Core.Models;
 using LogReader.Core.Interfaces;
 using Microsoft.Win32;
 
@@ -81,8 +82,12 @@ public interface IFolderDialogService
     FolderDialogResult ShowFolderDialog(FolderDialogRequest request);
 }
 
+internal sealed record DailyFilenameChoice(string Name, string TodayPath, string PreviousPath, DailyFilename Definition);
+
 public interface IMessageBoxService
 {
+    internal int? ChooseDailyFilename(IReadOnlyList<DailyFilenameChoice> choices) => null;
+
     MessageBoxResult Show(string message, string caption, MessageBoxButton buttons, MessageBoxImage image);
 
     MessageBoxResult Show(Window owner, string message, string caption, MessageBoxButton buttons, MessageBoxImage image);
@@ -211,6 +216,15 @@ internal sealed class FolderDialogService : IFolderDialogService
 
 internal sealed class MessageBoxService : IMessageBoxService
 {
+    int? IMessageBoxService.ChooseDailyFilename(IReadOnlyList<DailyFilenameChoice> choices)
+    {
+        var window = new DailyFilenameWindow(choices);
+        var owner = Application.Current?.MainWindow;
+        if (owner?.IsVisible == true)
+            window.Owner = owner;
+        return window.ShowDialog() == true ? window.SelectedIndex : null;
+    }
+
     public MessageBoxResult Show(string message, string caption, MessageBoxButton buttons, MessageBoxImage image)
         => MessageBox.Show(message, caption, buttons, image);
 

@@ -97,7 +97,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
     private Task _shutdownCleanupTask = Task.CompletedTask;
     private Task _disposeCleanupTask = Task.CompletedTask;
     internal Task ShutdownTask => Task.WhenAll(_workspaceServices.ShutdownTask, _tabMemberRefreshScheduler.ShutdownTask,
-        SearchPanel.ShutdownTask, _shutdownCleanupTask, _disposeCleanupTask);
+        SearchPanel.ShutdownTask, _shutdownCleanupTask, _disposeCleanupTask, DrainDailyFilenameRefreshForShutdownAsync());
     private bool _isDashboardTreeRenameCommitPending;
     private LogGroupViewModel? _pendingDashboardTreeRenameGroup;
 
@@ -365,10 +365,16 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         if (!string.IsNullOrEmpty(ActiveDashboardId) &&
             _dashboardActivation.TryGetDashboardEffectivePaths(ActiveDashboardId, out var dashboardEffectivePaths))
         {
-            return _tabWorkspace.OrderTabsForDisplay(
-                Tabs.Where(tab =>
-                    string.Equals(tab.ScopeDashboardId, ActiveDashboardId, StringComparison.Ordinal) &&
-                    dashboardEffectivePaths.Contains(tab.FilePath)));
+            var tabs = Tabs.Where(tab =>
+                string.Equals(tab.ScopeDashboardId, ActiveDashboardId, StringComparison.Ordinal) &&
+                dashboardEffectivePaths.Contains(tab.FilePath));
+            var dashboard = GetActiveDashboard();
+            if (dashboard == null || _dashboardActivation.HasDashboardModifier(dashboard.Id))
+                return _tabWorkspace.OrderTabsForDisplay(tabs);
+
+            return _tabWorkspace.OrderTabsForDashboardDisplay(tabs,
+                dashboard.MemberFiles.Where(member => !member.HasPathResolutionError).Select(member => member.FilePath),
+                orderByPath: true);
         }
 
         if (string.IsNullOrEmpty(ActiveDashboardId) &&
@@ -513,14 +519,46 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
     {
         var navigationRevision = _scopeNavigationRevision;
         var selectionRevision = _dashboardMemberSelectionRevision;
-        var targetScopeDashboardId = await ResolveTargetScopeDashboardIdForOpenAsync(filePath);
-        await OpenFilePathInScopeAsync(
-            filePath,
-            targetScopeDashboardId,
-            reloadIfLoadError,
-            activateTab: false,
-            deferVisibilityRefresh,
-            ct);
+        var activeDashboard = GetActiveDashboard();
+        var rolloverMember = FindDailyOpenMember(activeDashboard, filePath, includePreviousPath: true);
+        var targetScopeDashboardId = rolloverMember?.Group.Id ?? await ResolveTargetScopeDashboardIdForOpenAsync(filePath);
+        if (targetScopeDashboardId != null)
+            rolloverMember ??= FindDailyOpenMember(Groups.FirstOrDefault(group => group.Id == targetScopeDashboardId), filePath);
+        if (rolloverMember is { } member)
+        {
+            var currentPath = await ResolveRolloverMemberPathAsync(member.Group, member.FileId, ct);
+            if (member.Group != activeDashboard && (currentPath == null || !SamePath(filePath, currentPath)))
+            {
+                // A physical path selected outside this dashboard can be an archive.
+                targetScopeDashboardId = null;
+                rolloverMember = null;
+            }
+            else if (currentPath == null)
+                return null;
+            else
+                filePath = currentPath;
+        }
+
+        while (!IsShuttingDown)
+        {
+            await OpenFilePathInScopeAsync(
+                filePath,
+                targetScopeDashboardId,
+                reloadIfLoadError,
+                activateTab: false,
+                deferVisibilityRefresh,
+                ct);
+
+            // Rollover can remove the loading placeholder before taking its tab snapshot.
+            if (rolloverMember is not { } openedMember)
+                break;
+            var currentPath = await ResolveRolloverMemberPathAsync(openedMember.Group, openedMember.FileId, ct);
+            if (currentPath == null)
+                return null;
+            if (SamePath(filePath, currentPath))
+                break;
+            filePath = currentPath;
+        }
 
         if (!activateTab || IsShuttingDown || navigationRevision != _scopeNavigationRevision ||
             selectionRevision != _dashboardMemberSelectionRevision)
@@ -825,6 +863,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _shutdownCleanupTask = completion.Task;
         var errors = new List<Exception>();
+        CaptureCleanup(_dailyFilenameRetryCancellation.Cancel, errors);
         CaptureCleanup(_workspaceServices.BeginShutdown, errors);
         CaptureCleanup(_tabMemberRefreshScheduler.Shutdown, errors);
         CaptureCleanup(() => _tabLifecycleRegistration?.Dispose(), errors);
@@ -878,7 +917,11 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
 
     public void RunTabLifecycleMaintenance()
     {
-        if (IsShuttingDown || IsDashboardLoading)
+        if (IsShuttingDown)
+            return;
+
+        _ = RunViewActionAsync(() => RefreshDailyFilenamesIfNeededAsync());
+        if (IsDashboardLoading)
             return;
 
         BeginTabCollectionNotificationSuppression();
@@ -915,6 +958,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         }
 
         _dashboardWorkspace.ExpansionStateChanged -= DashboardExpansionStateChanged;
+        CaptureCleanup(_dailyFilenameRetryCancellation.Dispose, errors);
         CaptureCleanup(_uiStatePersistence.Dispose, errors);
         CaptureCleanup(_workspaceServices.Dispose, errors);
         CompleteCleanup(completion, errors);

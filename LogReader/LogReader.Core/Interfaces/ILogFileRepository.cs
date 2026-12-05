@@ -48,6 +48,22 @@ public interface ILogFileRepository
     /// <summary>Atomically updates custom names without replacing paths or last-opened timestamps.</summary>
     Task UpdateDisplayNamesAsync(IReadOnlyDictionary<string, string?> displayNamesById);
 
+    /// <summary>Updates daily filename definitions and returns the previous values.</summary>
+    async Task<IReadOnlyDictionary<string, DailyFilename?>> UpdateDailyFilenamesAsync(IReadOnlyDictionary<string, DailyFilename?> definitions)
+    {
+        var entries = await GetByIdsAsync(definitions.Keys);
+        var previous = definitions.Keys.ToDictionary(id => id, id => entries[id].DailyFilename, StringComparer.Ordinal);
+        foreach (var (id, definition) in definitions)
+        {
+            if (previous[id] == definition)
+                continue;
+            var entry = entries[id];
+            entry.DailyFilename = definition;
+            await UpdateAsync(entry);
+        }
+        return previous;
+    }
+
     /// <summary>Deletes a log file entry by ID.</summary>
     Task DeleteAsync(string id);
 

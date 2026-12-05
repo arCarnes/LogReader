@@ -30,7 +30,11 @@ public class DashboardPersistenceTests : IAsyncLifetime
         var fileRepo = new JsonLogFileRepository();
         var groupRepo = new JsonLogGroupRepository(fileRepo);
 
-        var file1 = new LogFileEntry { FilePath = @"C:\logs\app.log" };
+        var file1 = new LogFileEntry
+        {
+            FilePath = @"C:\logs\app.20261202.log",
+            DailyFilename = new(4, 8, "yyyyMMdd")
+        };
         var file2 = new LogFileEntry { FilePath = @"C:\logs\error.log" };
         var file3 = new LogFileEntry { FilePath = @"C:\logs\audit.log" };
         await fileRepo.AddAsync(file1);
@@ -88,7 +92,9 @@ public class DashboardPersistenceTests : IAsyncLifetime
         Assert.Equal(importedRoot.Id, importedDashboard.ParentGroupId);
         Assert.Equal(LogGroupKind.Dashboard, importedDashboard.Kind);
         Assert.Equal(2, importedDashboard.FilePaths.Count);
-        Assert.Contains(@"C:\logs\app.log", importedDashboard.FilePaths);
+        Assert.Contains(file1.FilePath, importedDashboard.FilePaths);
+        Assert.Equal(file1.DailyFilename, imported.DailyFilenames[file1.FilePath]);
+        Assert.Null(imported.DailyFilenames[file2.FilePath]);
         Assert.Contains(@"C:\logs\error.log", importedDashboard.FilePaths);
 
         var importedNestedDashboard = imported.Groups.Single(g => g.Name == "Worker Dashboard");
@@ -146,7 +152,7 @@ public class DashboardPersistenceTests : IAsyncLifetime
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]
-    [InlineData(3)]
+    [InlineData(4)]
     public async Task ImportView_UnsupportedSchemaVersion_ThrowsInvalidData(int schemaVersion)
     {
         var fileRepo = new JsonLogFileRepository();

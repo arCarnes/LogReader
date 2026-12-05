@@ -148,7 +148,7 @@ Use `Date Shift` from a dashboard row or the `Ad Hoc` row to apply one of the bu
 - `T-6`
 - `T-7`
 
-The modifier uses the ordered date rolling patterns from Settings. When a modifier is active, the dashboard or `Ad Hoc` label shows it until you clear the modifier from the same `Date Shift` menu. If no date rolling patterns are configured, the menu shows a setup message instead of the `T-1` to `T-7` actions.
+The modifier uses the ordered date rolling patterns from Settings for ordinary files. Files that follow a daily filename use their saved date format for the requested day. When a modifier is active, the dashboard or `Ad Hoc` label shows it until you clear the modifier from the same `Date Shift` menu. If the dashboard has no followed files and no date rolling patterns are configured, the menu shows a setup message instead of the `T-1` to `T-7` actions.
 
 ## Search and Filter
 
@@ -276,6 +276,14 @@ Open `Settings` and use the `Date Rolling Patterns` section.
 - Use the arrow buttons to reorder patterns.
 - These patterns power the dashboard and `Ad Hoc` `Date Shift` actions.
 
+### Follow a daily filename
+
+For logs whose active filename contains the date, enable **Regex** and set **Daily filename format** on a matching rule. For `file.20261202.log`, use `(?<=\.)(?<date>[0-9]{8})(?=\.log$)` in **Find**, `{yyyyMMdd}` in **Replace**, and `yyyyMMdd` as the format.
+
+When adding a single matching file to a dashboard, confirm the Today and T-1 previews. For an existing member, right-click it and select **Follow Daily Filename**. The setting applies to every dashboard using that saved file. **Stop Following Daily Filename** restores the saved path for Today.
+
+Open dashboard tabs switch to the new date on the next lifecycle check, typically within 30 seconds. If the writer has yet to create the file, the dashboard shows it as missing and an open tab retries. Ordinary files use their saved path for Today and any matching archive rules for historical dates.
+
 ## Import and Export
 
 Dashboard views can be exported and imported as JSON from the main toolbar.
@@ -286,7 +294,8 @@ Dashboard views can be exported and imported as JSON from the main toolbar.
   - MSI install: `<selected storage folder>\Data\Views`
 - Import can prompt you to export the current dashboard tree first.
 - Import replaces the current saved dashboard tree with the selected view.
-- Version 2 view exports include custom file display names, including explicit resets for unnamed files. Imported names replace local names for matching files; older version 1 views preserve local names. Older WeezTail versions cannot import version 2 exports.
+- Version 3 view exports include daily filename settings. Earlier view imports preserve locally configured daily following.
+- Version 2 and later view exports include custom file display names, including explicit resets for unnamed files. Imported names replace local names for matching files; older version 1 views preserve local names. Imports require a WeezTail version that supports the exported schema.
 - UNC paths in imported views are allowed.
 - Relative, drive-relative, and device-prefixed paths trigger a trust warning before import.
 - Malformed import files show an error dialog.

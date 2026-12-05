@@ -2184,6 +2184,149 @@ public class MainViewModelTests : IDisposable
         Assert.Equal(expectedPath, member.FilePath, ignoreCase: true);
     }
 
+    private sealed class GatedDailyRolloverReader(string rolloverPath) : StubLogReaderService, ILogReaderService
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<LineIndex> ILogReaderService.BuildIndexAsync(string filePath, FileEncoding encoding, CancellationToken ct)
+        {
+            if (string.Equals(filePath, rolloverPath, StringComparison.OrdinalIgnoreCase))
+            {
+                Started.TrySetResult();
+                await Release.Task.WaitAsync(ct);
+            }
+            return await base.BuildIndexAsync(filePath, encoding, ct);
+        }
+    }
+
+    [Fact]
+    public async Task DailyFilename_ShiftWinsWhileNextDayTabIsOpening()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            Directory.CreateDirectory(_testRoot);
+            var seedPath = Path.Combine(_testRoot, "file.20261202.log");
+            var nextPath = Path.Combine(_testRoot, "file.20261203.log");
+            await File.WriteAllTextAsync(seedPath, "old day");
+            await File.WriteAllTextAsync(nextPath, "new day");
+            var daily = new LogFileEntry { FilePath = seedPath, DailyFilename = new(5, 8, "yyyyMMdd") };
+            var fileRepo = new StubLogFileRepository();
+            await fileRepo.AddAsync(daily);
+            var groupRepo = new StubLogGroupRepository();
+            await groupRepo.AddAsync(new LogGroup { Id = "daily", Name = "Daily", FileIds = [daily.Id] });
+            var reader = new GatedDailyRolloverReader(nextPath);
+            var vm = CreateViewModel(fileRepo: fileRepo, groupRepo: groupRepo, logReader: reader);
+            Task shift = Task.CompletedTask;
+            try
+            {
+                var today = new DateOnly(2026, 12, 2);
+                vm.DailyFilenameDateProvider = () => today;
+                await vm.InitializeAsync();
+                var dashboard = vm.Groups.Single();
+                await vm.OpenDashboardMemberFileAsync(dashboard, Assert.Single(dashboard.MemberFiles));
+                Assert.Equal(seedPath, Assert.Single(vm.Tabs).FilePath);
+
+                today = today.AddDays(1);
+                vm.RunTabLifecycleMaintenance();
+                await reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                shift = vm.ApplyDashboardModifierAsync(dashboard, 1, Array.Empty<ReplacementPattern>());
+                Assert.True(vm.HasDashboardModifier(dashboard));
+                reader.Release.TrySetResult();
+                await Task.WhenAll(shift, vm.DrainDailyFilenameRefreshAsync()).WaitAsync(TimeSpan.FromSeconds(10));
+
+                Assert.Equal(seedPath, Assert.Single(dashboard.MemberFiles).FilePath);
+                Assert.Equal(seedPath, Assert.Single(vm.Tabs).FilePath);
+                Assert.Equal(dashboard.Id, vm.ActiveDashboardId);
+            }
+            finally
+            {
+                reader.Release.TrySetResult();
+                vm.BeginShutdown();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(shift, vm.ShutdownTask));
+                vm.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(vm.ShutdownTask);
+                _createdViewModels.Remove(vm);
+            }
+        });
+    }
+
+    [Fact]
+    public async Task DailyFilename_RolloverKeepsCatalogIdentityAndRecoversWhenNewFileAppears()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            Directory.CreateDirectory(_testRoot);
+            var seedPath = Path.Combine(_testRoot, "file.20261202.log");
+            var nextPath = Path.Combine(_testRoot, "file.20261203.log");
+            var ordinaryPath = Path.Combine(_testRoot, "ordinary.log");
+            await File.WriteAllTextAsync(seedPath, "old day");
+            await File.WriteAllTextAsync(ordinaryPath, "ordinary");
+            var daily = new LogFileEntry { FilePath = seedPath, DailyFilename = new(5, 8, "yyyyMMdd") };
+            var ordinary = new LogFileEntry { FilePath = ordinaryPath };
+            var fileRepo = new StubLogFileRepository();
+            await fileRepo.AddAsync(daily);
+            await fileRepo.AddAsync(ordinary);
+            var groupRepo = new StubLogGroupRepository();
+            await groupRepo.AddAsync(new LogGroup { Id = "daily", Name = "Daily", FileIds = [daily.Id, ordinary.Id] });
+            var vm = CreateViewModel(fileRepo: fileRepo, groupRepo: groupRepo,
+                logReader: new LogReader.Infrastructure.Services.ChunkedLogReaderService());
+            try
+            {
+                var today = new DateOnly(2026, 12, 2);
+                vm.DailyFilenameDateProvider = () => today;
+                await vm.InitializeAsync();
+                var dashboard = vm.Groups.Single();
+                await vm.OpenDashboardMemberFileAsync(dashboard, dashboard.MemberFiles.Single(member => member.FileId == daily.Id));
+                await vm.OpenGroupFilesAsync(dashboard);
+                var originalTab = FindScopedTab(vm, seedPath, dashboard.Id);
+                var ordinaryTab = FindScopedTab(vm, ordinaryPath, dashboard.Id);
+                vm.SelectedTab = originalTab;
+                Assert.Equal(DashboardLoadPhase.Ready, dashboard.LoadProgress.Phase);
+                Assert.Equal("2/2 files ready; 0 failed", dashboard.DashboardLoadStatus);
+
+                today = today.AddDays(1);
+                vm.RunTabLifecycleMaintenance();
+                await vm.DrainDailyFilenameRefreshAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var row = dashboard.MemberFiles.Single(member => member.FileId == daily.Id);
+                var rolledTab = FindScopedTab(vm, nextPath, dashboard.Id);
+                Assert.Equal(nextPath, row.FilePath);
+                Assert.True(rolledTab.HasLoadError);
+                Assert.Equal(DashboardLoadPhase.ReadyWithErrors, dashboard.LoadProgress.Phase);
+                Assert.Equal(1, dashboard.LoadProgress.Failed);
+                Assert.Equal("1/2 files ready; 1 failed", dashboard.DashboardLoadStatus);
+                Assert.Same(rolledTab, vm.SelectedTab);
+                Assert.Same(ordinaryTab, FindScopedTab(vm, ordinaryPath, dashboard.Id));
+                Assert.Equal(daily.Id, rolledTab.FileId);
+                Assert.DoesNotContain(originalTab, vm.Tabs);
+                Assert.Empty(await fileRepo.GetByPathsAsync([nextPath]));
+
+                await File.WriteAllTextAsync(nextPath, "new day");
+                vm.RunTabLifecycleMaintenance();
+                await vm.DrainDailyFilenameRefreshAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(rolledTab.HasLoadError);
+                Assert.True(rolledTab.IsIndexReady);
+                Assert.Equal(DashboardLoadPhase.Ready, dashboard.LoadProgress.Phase);
+                Assert.Equal(0, dashboard.LoadProgress.Failed);
+                Assert.Equal("2/2 files ready; 0 failed", dashboard.DashboardLoadStatus);
+
+                await vm.ApplyDashboardModifierAsync(dashboard, 1, Array.Empty<ReplacementPattern>());
+                Assert.Equal(seedPath, dashboard.MemberFiles.Single(member => member.FileId == daily.Id).FilePath);
+                await vm.ClearDashboardModifierAsync(dashboard);
+                Assert.Equal(nextPath, dashboard.MemberFiles.Single(member => member.FileId == daily.Id).FilePath);
+
+                await vm.SetDailyFilenameAsync(daily.Id, null);
+                Assert.Equal(seedPath, dashboard.MemberFiles.Single(member => member.FileId == daily.Id).FilePath);
+            }
+            finally
+            {
+                vm.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(vm.ShutdownTask);
+                _createdViewModels.Remove(vm);
+            }
+        });
+    }
+
     [Fact]
     public async Task ClearDashboardModifierAsync_RestoresBaseDisplayAndScope()
     {
@@ -2239,51 +2382,65 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task SearchPanel_AllOpenTabs_DashboardDateShiftSwitch_UsesOnlyActiveShiftedFiles()
-    {
-        Directory.CreateDirectory(_testRoot);
-        var basePath = Path.Combine(_testRoot, "switch.log");
-        var t1Path = $"{basePath}{DateTime.Today.AddDays(-1):yyyyMMdd}";
-        var t2Path = $"{basePath}{DateTime.Today.AddDays(-2):yyyyMMdd}";
-        await File.WriteAllTextAsync(basePath, "base");
-        await File.WriteAllTextAsync(t1Path, "t1");
-        await File.WriteAllTextAsync(t2Path, "t2");
-
-        var fileEntry = new LogFileEntry { FilePath = basePath };
-        var fileRepo = new StubLogFileRepository();
-        await fileRepo.AddAsync(fileEntry);
-        var groupRepo = new StubLogGroupRepository();
-        await groupRepo.AddAsync(new LogGroup
+    public Task SearchPanel_AllOpenTabs_DashboardDateShiftSwitch_UsesOnlyActiveShiftedFiles()
+        => WpfTestHost.RunAsync(async () =>
         {
-            Id = "dashboard-1",
-            Name = "Dashboard",
-            Kind = LogGroupKind.Dashboard,
-            FileIds = new List<string> { fileEntry.Id }
+            Directory.CreateDirectory(_testRoot);
+            var basePath = Path.Combine(_testRoot, "switch.log");
+            var today = new DateOnly(2026, 12, 2);
+            var t1Path = $"{basePath}{today.AddDays(-1):yyyyMMdd}";
+            var t2Path = $"{basePath}{today.AddDays(-2):yyyyMMdd}";
+            await File.WriteAllTextAsync(basePath, "base");
+            await File.WriteAllTextAsync(t1Path, "t1");
+            await File.WriteAllTextAsync(t2Path, "t2");
+
+            var fileEntry = new LogFileEntry { FilePath = basePath };
+            var fileRepo = new StubLogFileRepository();
+            await fileRepo.AddAsync(fileEntry);
+            var groupRepo = new StubLogGroupRepository();
+            await groupRepo.AddAsync(new LogGroup
+            {
+                Id = "dashboard-1",
+                Name = "Dashboard",
+                Kind = LogGroupKind.Dashboard,
+                FileIds = new List<string> { fileEntry.Id }
+            });
+            var search = new RecordingSearchService();
+            var vm = CreateViewModel(fileRepo: fileRepo, groupRepo: groupRepo, searchService: search);
+            try
+            {
+                vm.DailyFilenameDateProvider = () => today;
+                await vm.InitializeAsync();
+
+                var dashboard = vm.Groups.Single();
+                var pattern = new ReplacementPattern
+                {
+                    Id = "pattern-1",
+                    FindPattern = ".log",
+                    ReplacePattern = ".log{yyyyMMdd}"
+                };
+
+                await vm.ApplyDashboardModifierAsync(dashboard, daysBack: 1, pattern);
+                await vm.DrainDashboardMemberRefreshAsync();
+                await vm.ApplyDashboardModifierAsync(dashboard, daysBack: 2, pattern);
+                await vm.DrainDashboardMemberRefreshAsync();
+
+                vm.SearchPanel.TargetMode = SearchFilterTargetMode.AllOpenTabs;
+                vm.SearchPanel.Query = "scope";
+                await vm.SearchPanel.ExecuteSearchCommand.ExecuteAsync(null);
+
+                Assert.NotNull(search.LastSearchFilesRequest);
+                Assert.Equal(new[] { t2Path }, search.LastSearchFilesRequest!.FilePaths);
+                Assert.Contains(vm.Tabs, tab => string.Equals(tab.FilePath, t1Path, StringComparison.OrdinalIgnoreCase));
+                Assert.DoesNotContain(vm.FilteredTabs, tab => string.Equals(tab.FilePath, t1Path, StringComparison.OrdinalIgnoreCase));
+            }
+            finally
+            {
+                vm.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(vm.ShutdownTask);
+                _createdViewModels.Remove(vm);
+            }
         });
-        var search = new RecordingSearchService();
-        var vm = CreateViewModel(fileRepo: fileRepo, groupRepo: groupRepo, searchService: search);
-        await vm.InitializeAsync();
-
-        var dashboard = vm.Groups.Single();
-        var pattern = new ReplacementPattern
-        {
-            Id = "pattern-1",
-            FindPattern = ".log",
-            ReplacePattern = ".log{yyyyMMdd}"
-        };
-
-        await vm.ApplyDashboardModifierAsync(dashboard, daysBack: 1, pattern);
-        await vm.ApplyDashboardModifierAsync(dashboard, daysBack: 2, pattern);
-
-        vm.SearchPanel.TargetMode = SearchFilterTargetMode.AllOpenTabs;
-        vm.SearchPanel.Query = "scope";
-        await vm.SearchPanel.ExecuteSearchCommand.ExecuteAsync(null);
-
-        Assert.NotNull(search.LastSearchFilesRequest);
-        Assert.Equal(new[] { t2Path }, search.LastSearchFilesRequest!.FilePaths);
-        Assert.Contains(vm.Tabs, tab => string.Equals(tab.FilePath, t1Path, StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(vm.FilteredTabs, tab => string.Equals(tab.FilePath, t1Path, StringComparison.OrdinalIgnoreCase));
-    }
 
     [Fact]
     public async Task SearchPanel_AllOpenTabs_DashboardDateShiftClear_UsesBaseMemberFilesOnly()

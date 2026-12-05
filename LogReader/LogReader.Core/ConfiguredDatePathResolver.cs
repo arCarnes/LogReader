@@ -12,7 +12,8 @@ public static class ConfiguredDatePathResolver
         int dateOffsetDays,
         out ImmutableArray<string> candidates,
         out string? errorCode,
-        out string? errorMessage)
+        out string? errorMessage,
+        DailyFilename? dailyFilename = null)
     {
         candidates = ImmutableArray<string>.Empty;
         errorCode = null;
@@ -32,7 +33,7 @@ public static class ConfiguredDatePathResolver
             return false;
         }
 
-        if (dateOffsetDays == 0)
+        if (dateOffsetDays == 0 && dailyFilename == null)
         {
             candidates = [normalizedBasePath];
             return true;
@@ -48,6 +49,20 @@ public static class ConfiguredDatePathResolver
             errorCode = "invalid_date_offset";
             errorMessage = "dateOffsetDays is outside the supported calendar range.";
             return false;
+        }
+
+        if (dailyFilename != null)
+        {
+            if (!DailyFilenameResolver.TryResolve(basePath, dailyFilename, DateOnly.FromDateTime(targetDate), out var dailyPath) ||
+                !TryNormalizePath(dailyPath, out var normalizedDailyPath))
+            {
+                errorCode = "date_pattern_no_match";
+                errorMessage = "The saved daily filename could not be resolved for the selected date.";
+                return false;
+            }
+
+            candidates = [normalizedDailyPath];
+            return true;
         }
 
         if (patterns.IsDefaultOrEmpty)

@@ -7,6 +7,9 @@ public partial class MainViewModel
 {
     bool ITabWorkspaceHost.HasStoredFilterState(LogTabViewModel tab) => this.FilterPanel.HasStoredFilterState(tab);
 
+    GroupFileMemberViewModel? ITabWorkspaceHost.FindFollowedDashboardMember(string dashboardId, string path)
+        => _dashboardActivation.FindFollowedMember(dashboardId, path);
+
     bool ITabWorkspaceHost.IsShuttingDown => this.IsShuttingDown;
 
     bool ITabWorkspaceHost.GlobalAutoScrollEnabled => this.GlobalAutoScrollEnabled;

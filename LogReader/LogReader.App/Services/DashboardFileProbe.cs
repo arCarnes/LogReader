@@ -38,7 +38,22 @@ public readonly record struct DashboardFileProbeResult(DashboardFileProbeStatus 
 internal static class DashboardFileProbe
 {
     public static Task<DashboardFileProbeResult> ProbeOffUiAsync(string filePath, CancellationToken ct)
-        => Task.Run(() => Probe(filePath), ct).WaitAsync(ct);
+        => WaitForResultAsync(Task.Run(() => Probe(filePath), ct), ct);
+
+    internal static async Task<DashboardFileProbeResult> WaitForResultAsync(Task<DashboardFileProbeResult> probe, CancellationToken ct)
+    {
+        try
+        {
+            return await probe.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The filesystem can remain blocked after the caller stops waiting.
+            _ = probe.ContinueWith(static completed => _ = completed.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
+        }
+    }
 
     public static DashboardFileProbeResult Probe(string filePath)
     {

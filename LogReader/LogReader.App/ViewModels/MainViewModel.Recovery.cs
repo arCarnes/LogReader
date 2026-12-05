@@ -116,6 +116,21 @@ public partial class MainViewModel
         if (string.Equals(storeFileName, "logfiles.json", StringComparison.OrdinalIgnoreCase))
         {
             var knownPathsByOldId = CaptureKnownFilePathsById();
+            var followedFiles = Groups.SelectMany(group => group.MemberFiles)
+                .Where(member => member.FollowsDailyFilename).DistinctBy(member => member.FileId)
+                .Select(member =>
+                {
+                    var entry = member.FollowedFile!;
+                    return new LogFileEntry
+                    {
+                        Id = entry.Id,
+                        FilePath = entry.FilePath,
+                        DisplayName = member.CustomDisplayName,
+                        DailyFilename = entry.DailyFilename,
+                        LastOpenedAt = entry.LastOpenedAt
+                    };
+                }).ToArray();
+            await _fileCatalogService.RestoreFollowedFilesAsync(followedFiles);
             await _tabWorkspace.RebindOpenTabsAsync();
             await RepairDashboardFileIdsAsync(knownPathsByOldId);
             await _dashboardActivation.RefreshAllMemberFilesAsync();

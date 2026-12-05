@@ -721,11 +721,14 @@ public partial class GroupFileMemberViewModel : ObservableObject
         CustomDisplayName = next.CustomDisplayName;
         IsActiveDisplayed = next.IsActiveDisplayed;
         HasPathResolutionError = next.HasPathResolutionError;
+        FollowedFile = next.FollowedFile;
         RequiresPathResolution = next.RequiresPathResolution;
     }
 
     internal long PresentationRevision { get; set; }
     internal bool HasPathResolutionError { get; set; }
+    internal LogFileEntry? FollowedFile { get; set; }
+    internal bool FollowsDailyFilename => FollowedFile != null;
     internal bool RequiresPathResolution { get; set; }
 
     public static string? CreateFileSizeText(LogTabViewModel tab)

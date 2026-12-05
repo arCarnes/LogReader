@@ -375,6 +375,14 @@
                                                 CommandParameter="{Binding}"/>
                                     </Grid>
 
+                                    <StackPanel Orientation="Horizontal" Margin="144,3,4,0">
+                                        <TextBlock Text="Daily filename format" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBox Width="140" Padding="4,2"
+                                                 Text="{Binding DailyFilenameDateFormat, UpdateSourceTrigger=PropertyChanged}"
+                                                 AutomationProperties.Name="Daily filename format"
+                                                 ToolTip="Optional. Example: yyyyMMdd. Requires a named date capture in Find."/>
+                                    </StackPanel>
+
                                     <TextBlock Text="{Binding ValidationError}"
                                                Foreground="{DynamicResource AppErrorBrush}" FontSize="10"
                                                Margin="144,0,4,0">

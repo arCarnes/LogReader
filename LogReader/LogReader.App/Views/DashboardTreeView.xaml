@@ -583,6 +583,7 @@
                                                     </Border.Style>
                                                     <Border.ContextMenu>
                                                         <ContextMenu Opened="DashboardFileContextMenu_Opened" DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                                                            <MenuItem Header="Follow Daily Filename..." Click="ToggleDailyFilename_Click"/>
                                                             <MenuItem Header="Set Display Name..." Click="SetDisplayName_Click" IsEnabled="{Binding DataContext.AreLoadAffectingActionsEnabled, Source={x:Reference Root}}"/>
                                                             <MenuItem Header="Reset Display Name" Click="ResetDisplayName_Click">
                                                                 <MenuItem.Style>

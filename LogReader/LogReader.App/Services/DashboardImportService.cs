@@ -80,6 +80,7 @@ internal sealed class DashboardImportService
         var previousGroups = await _groupRepository.GetAllAsync();
         var previousNames = new Dictionary<string, string?>(StringComparer.Ordinal);
         var namesCommitted = false;
+        IReadOnlyDictionary<string, DailyFilename?>? previousDailyFilenames = null;
         var groupsCommitted = false;
         var registration = await _fileCatalogService.EnsureRegisteredWithChangesAsync(
             importedGroups
@@ -121,6 +122,12 @@ internal sealed class DashboardImportService
                 await _fileCatalogService.UpdateDisplayNamesAsync(importedNames);
                 namesCommitted = true;
             }
+            if (export.SchemaVersion >= 3 && export.DailyFilenames.Count > 0)
+            {
+                var definitions = export.DailyFilenames.ToDictionary(
+                    pair => registration.EntriesByPath[pair.Key].Id, pair => pair.Value, StringComparer.Ordinal);
+                previousDailyFilenames = await _fileCatalogService.UpdateDailyFilenamesAsync(definitions);
+            }
             await _groupRepository.ReplaceAllAsync(replacementGroups);
             groupsCommitted = true;
             await _fileCatalogService.CompleteRegistrationAsync(registration.CreatedEntries);
@@ -138,6 +145,11 @@ internal sealed class DashboardImportService
             if (namesCommitted)
             {
                 try { await _fileCatalogService.UpdateDisplayNamesAsync(previousNames); }
+                catch (Exception ex) { rollbackErrors.Add(ex); }
+            }
+            if (previousDailyFilenames != null)
+            {
+                try { await _fileCatalogService.UpdateDailyFilenamesAsync(previousDailyFilenames); }
                 catch (Exception ex) { rollbackErrors.Add(ex); }
             }
             try { await _cleanupCreatedEntriesAsync(registration.CreatedEntries); }

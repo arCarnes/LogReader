@@ -383,7 +383,8 @@ public sealed class DashboardSelectionResolver
                 request.DateOffsetDays,
                 out var candidates,
                 out var errorCode,
-                out var errorMessage))
+                out var errorMessage,
+                file.DailyFilename))
         {
             error = new ConfiguredLogFileError(
                 file.Id,
@@ -508,7 +509,8 @@ public sealed class DashboardSelectionResolver
                 request.DateOffsetDays,
                 out var candidates,
                 out var errorCode,
-                out var errorMessage))
+                out var errorMessage,
+                file.DailyFilename))
         {
             errorsByFileId.Add(
                 file.Id,

@@ -12,17 +12,24 @@ internal sealed partial class DashboardOpenCoordinator
         return _interactiveLoads.ContainsKey(dashboardId);
     }
 
-    public Task OpenDashboardMemberAsync(string dashboardId, string filePath, Func<CancellationToken, Task> openAsync)
+    public Task OpenDashboardMemberAsync(string dashboardId, string filePath, Func<CancellationToken, Func<bool>, Task> openAsync,
+        bool hasPreparedPlaceholder = false)
     {
-        if (_dashboardTransitions.TryGetValue(dashboardId, out var transition))
-            return transition.Completion.Task;
         var path = Path.GetFullPath(filePath);
+        if (_dashboardTransitions.TryGetValue(dashboardId, out var transition) &&
+            transition.SupersededPath?.Invoke(path) != false)
+            return transition.Completion.Task;
         if (!_memberOpens.TryGetValue(dashboardId, out var requests))
             _memberOpens.Add(dashboardId, requests = new(StringComparer.OrdinalIgnoreCase));
         if (requests.TryGetValue(path, out var existing))
-            return existing.Completion.Task;
+        {
+            // A standalone open can use a placeholder that the dashboard already published.
+            return !hasPreparedPlaceholder && existing.HasPreparedPlaceholder && _host.FindTabInScope(path, dashboardId) != null
+                ? Task.CompletedTask
+                : existing.Completion.Task;
+        }
 
-        var request = new DashboardMemberOpen();
+        var request = new DashboardMemberOpen(hasPreparedPlaceholder);
         requests.Add(path, request);
         _ = RunMemberOpenAsync();
         return request.Completion.Task;
@@ -32,7 +39,7 @@ internal sealed partial class DashboardOpenCoordinator
             Exception? error = null;
             try
             {
-                await openAsync(request.Cancellation.Token);
+                await openAsync(request.Cancellation.Token, () => request.SupersededByRollover);
             }
             catch (OperationCanceledException) when (request.Cancellation.IsCancellationRequested) { }
             catch (Exception ex) { error = ex; }
@@ -44,31 +51,44 @@ internal sealed partial class DashboardOpenCoordinator
                 request.Cancellation.Dispose();
             }
 
-            if (error != null) request.Completion.TrySetException(error);
+            if (error != null)
+            {
+                request.Completion.TrySetException(error);
+                // A canceled cycle can stop waiting before a preserved open settles.
+                _ = request.Completion.Task.Exception;
+            }
             else request.Completion.TrySetResult();
         }
     }
 
-    private bool TryGetMemberOpenTask(string dashboardId, string filePath, out Task task)
+    internal bool TryGetMemberOpenTask(string dashboardId, string filePath, out Task task)
     {
         var request = _memberOpens.GetValueOrDefault(dashboardId)?.GetValueOrDefault(Path.GetFullPath(filePath));
         task = request?.Completion.Task ?? Task.CompletedTask;
         return request != null;
     }
 
-    private IEnumerable<Task> GetMemberOpenTasks(string? dashboardId = null)
+    private IEnumerable<Task> GetMemberOpenTasks(string? dashboardId = null, Func<string, bool>? cancelMemberPath = null)
         => _memberOpens.Where(entry => dashboardId == null || entry.Key == dashboardId)
-            .SelectMany(entry => entry.Value.Values).Select(request => request.Completion.Task);
+            .SelectMany(entry => entry.Value)
+            .Where(entry => cancelMemberPath == null || cancelMemberPath(entry.Key))
+            .Select(entry => entry.Value.Completion.Task);
 
-    private void CancelMemberOpens(string dashboardId)
+    private void CancelMemberOpens(string dashboardId, Func<string, bool>? cancelMemberPath = null)
     {
         if (_memberOpens.TryGetValue(dashboardId, out var requests))
-            foreach (var request in requests.Values.ToArray())
-                request.Cancellation.Cancel();
+            foreach (var (path, request) in requests.ToArray())
+                if (cancelMemberPath == null || cancelMemberPath(path))
+                {
+                    request.SupersededByRollover |= cancelMemberPath != null;
+                    request.Cancellation.Cancel();
+                }
     }
 
-    private sealed class DashboardMemberOpen
+    private sealed class DashboardMemberOpen(bool hasPreparedPlaceholder)
     {
+        public bool HasPreparedPlaceholder { get; } = hasPreparedPlaceholder;
+        public volatile bool SupersededByRollover;
         public CancellationTokenSource Cancellation { get; } = new();
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

@@ -22,6 +22,7 @@ internal interface ITabWorkspaceHost
     Task MaterializeStoredFilterStateAsync(LogTabViewModel tab, CancellationToken ct = default);
 
     bool HasStoredFilterState(LogTabViewModel tab) => false;
+    GroupFileMemberViewModel? FindFollowedDashboardMember(string dashboardId, string path) => null;
 }
 
 internal interface IDashboardWorkspaceHost

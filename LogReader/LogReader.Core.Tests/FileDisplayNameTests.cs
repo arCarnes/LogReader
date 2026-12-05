@@ -174,7 +174,7 @@ public sealed class FileDisplayNameTests : IDisposable
         var path = Path.Combine(_root, "view.json");
         await groups.ExportViewAsync(path);
         var imported = (await groups.ImportViewAsync(path))!;
-        Assert.Equal(2, imported.SchemaVersion);
+        Assert.Equal(ViewExport.CurrentSchemaVersion, imported.SchemaVersion);
         Assert.Equal("API", imported.FileDisplayNames[named.FilePath]);
         Assert.Null(imported.FileDisplayNames[unnamed.FilePath]);
     }

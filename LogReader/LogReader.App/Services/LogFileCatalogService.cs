@@ -34,6 +34,35 @@ internal sealed class LogFileCatalogService
         }
     }
 
+    public async Task<IReadOnlyDictionary<string, DailyFilename?>> UpdateDailyFilenamesAsync(
+        IReadOnlyDictionary<string, DailyFilename?> definitions)
+    {
+        await _mutationGate.WaitAsync();
+        try { return await _fileRepository.UpdateDailyFilenamesAsync(definitions); }
+        finally { _mutationGate.Release(); }
+    }
+
+    public async Task RestoreFollowedFilesAsync(IReadOnlyList<LogFileEntry> files)
+    {
+        if (files.Count == 0)
+            return;
+
+        await _mutationGate.WaitAsync();
+        try
+        {
+            var recovered = await _fileRepository.GetAllAsync();
+            var ids = recovered.Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
+            var paths = recovered.Select(entry => entry.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files)
+                if (!ids.Contains(file.Id) && paths.Add(file.FilePath))
+                    await _fileRepository.AddAsync(file);
+        }
+        finally
+        {
+            _mutationGate.Release();
+        }
+    }
+
     public async Task<LogFileEntry> RegisterOpenAsync(string filePath, DateTime openedAtUtc)
     {
         await _mutationGate.WaitAsync();

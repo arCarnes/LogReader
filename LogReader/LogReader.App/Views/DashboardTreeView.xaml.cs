@@ -323,7 +323,9 @@ public partial class DashboardTreeView : UserControl
         menuItem.Items.Clear();
         var patterns = await ViewModel!.LoadReplacementPatternsAsync();
 
-        if (patterns.Count == 0)
+        if (patterns.Count == 0 &&
+            !(group?.MemberFiles.Any(member => member.FollowsDailyFilename) ?? false) &&
+            !(isAdHoc ? ViewModel.HasAdHocModifier() : group != null && ViewModel.HasDashboardModifier(group)))
         {
             menuItem.Items.Add(new MenuItem
             {
@@ -333,7 +335,8 @@ public partial class DashboardTreeView : UserControl
             return;
         }
 
-        for (var daysBack = 1; daysBack <= 7; daysBack++)
+        var canShift = patterns.Count > 0 || group?.MemberFiles.Any(member => member.FollowsDailyFilename) == true;
+        for (var daysBack = 1; canShift && daysBack <= 7; daysBack++)
         {
             menuItem.Items.Add(new MenuItem
             {
@@ -489,6 +492,16 @@ public partial class DashboardTreeView : UserControl
         ViewModel?.ClearDashboardMemberBatchSelection();
     }
 
+    private async void ToggleDailyFilename_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { DataContext: GroupFileMemberViewModel member } } } ||
+            ViewModel == null || ViewModel.IsLoadAffectingActionFrozen)
+            return;
+
+        await ViewModel.RunViewActionAsync(() => ViewModel.ToggleDailyFilenameAsync(member.FileId));
+        e.Handled = true;
+    }
+
     private async void SetDisplayName_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { DataContext: GroupFileMemberViewModel member } } } || ViewModel == null
@@ -550,6 +563,12 @@ public partial class DashboardTreeView : UserControl
         {
             if (string.Equals(menuItem.Header as string, "Open File Location", StringComparison.Ordinal))
                 menuItem.IsEnabled = canOpenFileLocation;
+            if (menuItem.Header is "Follow Daily Filename..." or "Stop Following Daily Filename")
+            {
+                var member = (contextMenu.PlacementTarget as FrameworkElement)?.DataContext as GroupFileMemberViewModel;
+                menuItem.Header = member?.FollowsDailyFilename == true ? "Stop Following Daily Filename" : "Follow Daily Filename...";
+                menuItem.IsEnabled = member != null && ViewModel?.AreLoadAffectingActionsEnabled == true;
+            }
         }
     }
 

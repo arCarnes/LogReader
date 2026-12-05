@@ -169,6 +169,12 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         }
     }
 
+    internal Task WaitForInteractiveLoadAsync(CancellationToken ct)
+    {
+        lock (_interactiveLoadGate)
+            return _interactiveLoadTask?.WaitAsync(ct) ?? Task.CompletedTask;
+    }
+
     private IReadOnlyList<string> GetDashboardScopes()
     {
         lock (_clientGate)
