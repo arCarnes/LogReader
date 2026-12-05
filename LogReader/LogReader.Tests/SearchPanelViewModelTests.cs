@@ -31,13 +31,10 @@ public partial class SearchPanelViewModelTests : IDisposable
             }
             finally
             {
-                for (var i = _createdViewModels.Count - 1; i >= 0; i--)
-                {
-                    var viewModel = _createdViewModels[i];
-                    _createdViewModels.RemoveAt(i);
+                foreach (var viewModel in _createdViewModels.AsEnumerable().Reverse())
                     viewModel.Dispose();
-                    await viewModel.ShutdownTask;
-                }
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(_createdViewModels.Select(vm => vm.ShutdownTask)));
+                _createdViewModels.Clear();
             }
         });
 
@@ -198,8 +195,8 @@ public partial class SearchPanelViewModelTests : IDisposable
 
         public async Task<SearchResult> SearchFileAsync(string filePath, SearchRequest request, FileEncoding encoding, CancellationToken ct = default)
         {
-            Interlocked.Increment(ref _searchFileCallCount);
             _searchFileRequests.Enqueue(CloneSearchRequest(request));
+            Interlocked.Increment(ref _searchFileCallCount);
             if (SearchFileAsyncHandler != null)
                 return CompleteRangeResult(
                     await SearchFileAsyncHandler(filePath, request, encoding, ct),
@@ -218,10 +215,10 @@ public partial class SearchPanelViewModelTests : IDisposable
             Func<int, int, FileEncoding, CancellationToken, Task<IReadOnlyList<string>>> readLinesAsync,
             CancellationToken ct = default)
         {
-            Interlocked.Increment(ref _searchFileRangeCallCount);
             _searchFileRangeRequests.Enqueue(CloneSearchRequest(request));
-            Interlocked.Increment(ref _searchFileCallCount);
+            Interlocked.Increment(ref _searchFileRangeCallCount);
             _searchFileRequests.Enqueue(CloneSearchRequest(request));
+            Interlocked.Increment(ref _searchFileCallCount);
             if (SearchFileRangeAsyncHandler != null)
                 return CompleteRangeResult(
                     await SearchFileRangeAsyncHandler(filePath, request, encoding, readLinesAsync, ct),
@@ -240,11 +237,12 @@ public partial class SearchPanelViewModelTests : IDisposable
 
         public Task<IReadOnlyList<SearchResult>> SearchFilesAsync(SearchRequest request, IDictionary<string, FileEncoding> fileEncodings, CancellationToken ct = default)
         {
-            Interlocked.Increment(ref _searchFilesCallCount);
             LastRequest = CloneSearchRequest(request);
-            LastEncodings = new Dictionary<string, FileEncoding>(fileEncodings, StringComparer.OrdinalIgnoreCase);
-            if (SearchFilesAsyncHandler != null)
-                return SearchFilesAsyncHandler(request, LastEncodings, ct);
+            var encodings = new Dictionary<string, FileEncoding>(fileEncodings, StringComparer.OrdinalIgnoreCase);
+            LastEncodings = encodings;
+            Interlocked.Increment(ref _searchFilesCallCount);
+            if (SearchFilesAsyncHandler is { } handler)
+                return handler(request, encodings, ct);
 
             return Task.FromResult(NextResults);
         }
@@ -560,7 +558,7 @@ public partial class SearchPanelViewModelTests : IDisposable
             _lines = lines.ToList();
         }
 
-        public List<(int StartLine, int Count)> ReadLinesRequests { get; } = new();
+        public ConcurrentQueue<(int StartLine, int Count)> ReadLinesRequests { get; } = new();
 
         public FileGenerationToken GenerationToken { get; set; } = FileGenerationToken.Unknown;
 
@@ -584,7 +582,7 @@ public partial class SearchPanelViewModelTests : IDisposable
 
         public Task<IReadOnlyList<string>> ReadLinesAsync(string filePath, LineIndex index, int startLine, int count, FileEncoding encoding, CancellationToken ct = default)
         {
-            ReadLinesRequests.Add((startLine, count));
+            ReadLinesRequests.Enqueue((startLine, count));
             var lines = _lines.Skip(Math.Max(0, startLine)).Take(Math.Max(0, count)).ToList();
             return Task.FromResult<IReadOnlyList<string>>(lines);
         }
@@ -2113,10 +2111,10 @@ public partial class SearchPanelViewModelTests : IDisposable
                 panel.Results[0].Hits[0].LineNumber == 11);
 
             var searchCallsAfterTabAHit = search.SearchFileCallCount;
-
+            var previousSearch = panel.ShutdownTask;
             mainVm.SelectedTab = tabB;
             tabA.TotalLines = 12;
-            await Task.Delay(500);
+            await WpfTestHost.DrainOwnedWorkAsync(previousSearch);
             Assert.Equal(searchCallsAfterTabAHit, search.SearchFileCallCount);
 
             mainVm.SelectedTab = tabA;
@@ -2127,7 +2125,7 @@ public partial class SearchPanelViewModelTests : IDisposable
             Assert.Empty(panel.Results);
 
             tabA.TotalLines = 13;
-            await Task.Delay(500);
+            await WpfTestHost.FlushAsync();
             Assert.Equal(searchCallsAfterTabAHit, search.SearchFileCallCount);
         });
     }
@@ -2662,11 +2660,12 @@ public partial class SearchPanelViewModelTests : IDisposable
                 panel.Results.Count == 1 &&
                 panel.Results[0].Hits[0].LineNumber == 11);
 
+            var previousSearch = panel.ShutdownTask;
             mainVm.ToggleGroupSelection(dashboard);
 
             var searchCallsAfterScopeExit = search.SearchFileCallCount;
             tabA.TotalLines = 12;
-            await Task.Delay(500);
+            await WpfTestHost.DrainOwnedWorkAsync(previousSearch);
 
             Assert.Equal(searchCallsAfterScopeExit, search.SearchFileCallCount);
 
@@ -3137,6 +3136,8 @@ public partial class SearchPanelViewModelTests : IDisposable
 
             var firstSearchStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseFirstSearch = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondSearchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSecondSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var selectedPath = mainVm.SelectedTab!.FilePath;
             var callCount = 0;
             search.SearchFilesAsyncHandler = async (request, _, _) =>
@@ -3159,6 +3160,8 @@ public partial class SearchPanelViewModelTests : IDisposable
                     };
                 }
 
+                secondSearchStarted.TrySetResult();
+                await releaseSecondSearch.Task;
                 return new[]
                 {
                     new SearchResult
@@ -3178,16 +3181,20 @@ public partial class SearchPanelViewModelTests : IDisposable
             };
 
             var firstTask = InvokeExecuteSearchAsync(panel);
+            Task secondTask = Task.CompletedTask;
             try
             {
                 await firstSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
                 panel.Query = "second";
-                var secondTask = InvokeExecuteSearchAsync(panel);
-                await secondTask;
+                secondTask = InvokeExecuteSearchAsync(panel);
+                await secondSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(firstTask.IsCompleted);
+                releaseSecondSearch.TrySetResult();
+                await secondTask.WaitAsync(TimeSpan.FromSeconds(5));
 
                 releaseFirstSearch.TrySetResult(true);
-                await firstTask;
+                await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
 
                 var fileResult = Assert.Single(panel.Results);
                 var hit = Assert.Single(fileResult.Hits);
@@ -3198,7 +3205,9 @@ public partial class SearchPanelViewModelTests : IDisposable
             finally
             {
                 releaseFirstSearch.TrySetResult(true);
-                await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+                releaseSecondSearch.TrySetResult();
+                panel.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(firstTask, secondTask, panel.ShutdownTask));
             }
         });
     }
@@ -3218,6 +3227,8 @@ public partial class SearchPanelViewModelTests : IDisposable
 
             var firstSearchStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseFirstSearch = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondSearchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSecondSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var selectedPath = mainVm.SelectedTab!.FilePath;
             var callCount = 0;
             search.SearchFilesAsyncHandler = async (_, _, _) =>
@@ -3239,6 +3250,8 @@ public partial class SearchPanelViewModelTests : IDisposable
                         .ToArray();
                 }
 
+                secondSearchStarted.TrySetResult();
+                await releaseSecondSearch.Task;
                 return new[]
                 {
                     new SearchResult
@@ -3259,14 +3272,21 @@ public partial class SearchPanelViewModelTests : IDisposable
             };
 
             var firstTask = InvokeExecuteSearchAsync(panel);
+            Task secondTask = Task.CompletedTask;
             try
             {
                 await firstSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                releaseFirstSearch.TrySetResult(true);
                 panel.Query = "second";
-                var secondTask = InvokeExecuteSearchAsync(panel);
-                await Task.WhenAll(firstTask, secondTask);
+                secondTask = InvokeExecuteSearchAsync(panel);
+                await secondSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(firstTask.IsCompleted);
+                releaseFirstSearch.TrySetResult(true);
+                await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Empty(panel.Results);
+
+                releaseSecondSearch.TrySetResult();
+                await secondTask.WaitAsync(TimeSpan.FromSeconds(5));
 
                 var fileResult = Assert.Single(panel.Results);
                 var hit = Assert.Single(fileResult.Hits);
@@ -3277,7 +3297,9 @@ public partial class SearchPanelViewModelTests : IDisposable
             finally
             {
                 releaseFirstSearch.TrySetResult(true);
-                await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+                releaseSecondSearch.TrySetResult();
+                panel.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(firstTask, secondTask, panel.ShutdownTask));
             }
         });
     }
@@ -3305,11 +3327,12 @@ public partial class SearchPanelViewModelTests : IDisposable
             await InvokeExecuteSearchAsync(panel);
             Assert.True(panel.IsSearching);
 
+            var previousSearch = panel.ShutdownTask;
             panel.Query = string.Empty;
             await InvokeExecuteSearchAsync(panel);
 
             selected.TotalLines = 12;
-            await Task.Delay(700);
+            await WpfTestHost.DrainOwnedWorkAsync(previousSearch);
 
             Assert.False(panel.IsSearching);
             Assert.Equal(0, search.SearchFileCallCount);
@@ -3333,7 +3356,9 @@ public partial class SearchPanelViewModelTests : IDisposable
             selected.TotalLines = 10;
             var firstTailSearchStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseFirstTailSearch = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var firstTailSearchReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondTailSearchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSecondTailSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var freshResultPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var searchCallCount = 0;
             search.SearchFileAsyncHandler = async (_, _, _, _) =>
             {
@@ -3342,7 +3367,6 @@ public partial class SearchPanelViewModelTests : IDisposable
                 {
                     firstTailSearchStarted.TrySetResult(true);
                     await releaseFirstTailSearch.Task;
-                    firstTailSearchReturned.TrySetResult();
                     return new SearchResult
                     {
                         FilePath = selected.FilePath,
@@ -3353,6 +3377,8 @@ public partial class SearchPanelViewModelTests : IDisposable
                     };
                 }
 
+                secondTailSearchStarted.TrySetResult();
+                await releaseSecondTailSearch.Task;
                 return new SearchResult
                 {
                     FilePath = selected.FilePath,
@@ -3369,24 +3395,31 @@ public partial class SearchPanelViewModelTests : IDisposable
                 IsTailMode = true
             };
 
-            await InvokeExecuteSearchAsync(panel);
+            void OnVisibleRowsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+            {
+                if (panel.Results.Count == 1 && panel.Results[0].Hits.Any(hit => hit.LineNumber == 12))
+                    freshResultPublished.TrySetResult();
+            }
 
+            panel.VisibleRows.CollectionChanged += OnVisibleRowsChanged;
             try
             {
+                await InvokeExecuteSearchAsync(panel);
                 selected.TotalLines = 11;
                 await firstTailSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var previousSearch = panel.ShutdownTask;
 
                 panel.Query = "second";
                 await InvokeExecuteSearchAsync(panel);
 
                 selected.TotalLines = 12;
-                await WaitForConditionAsync(() =>
-                    panel.Results.Count == 1 &&
-                    panel.Results[0].HitCount == 1 &&
-                    panel.Results[0].Hits[0].LineNumber == 12);
+                await secondTailSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(previousSearch.IsCompleted);
+                releaseSecondTailSearch.TrySetResult();
+                await freshResultPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
                 releaseFirstTailSearch.TrySetResult(true);
-                await Task.Delay(400);
+                await WpfTestHost.DrainOwnedWorkAsync(previousSearch);
 
                 var fileResult = Assert.Single(panel.Results);
                 Assert.Equal(new long[] { 12 }, fileResult.Hits.Select(hit => hit.LineNumber).ToArray());
@@ -3395,10 +3428,11 @@ public partial class SearchPanelViewModelTests : IDisposable
             }
             finally
             {
+                panel.VisibleRows.CollectionChanged -= OnVisibleRowsChanged;
                 releaseFirstTailSearch.TrySetResult(true);
-                panel.CancelSearchCommand.Execute(null);
-                if (firstTailSearchStarted.Task.IsCompleted)
-                    await firstTailSearchReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                releaseSecondTailSearch.TrySetResult();
+                panel.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
             }
         });
     }
@@ -3895,7 +3929,7 @@ public partial class SearchPanelViewModelTests : IDisposable
                 panel.Results[0].Error == "temporary tail failure");
 
             panel.CancelSearchCommand.Execute(null);
-            await Task.Delay(450);
+            await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
 
             Assert.Equal(1, search.SearchFileCallCount);
             Assert.False(panel.IsSearching);
@@ -3929,7 +3963,7 @@ public partial class SearchPanelViewModelTests : IDisposable
             panel.CancelSearchCommand.Execute(null);
 
             selected.TotalLines = 11;
-            await Task.Delay(150);
+            await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
 
             Assert.Equal(0, search.SearchFileCallCount);
             Assert.Empty(panel.Results);
@@ -3990,7 +4024,7 @@ public partial class SearchPanelViewModelTests : IDisposable
             Assert.Same(panel.ClearResultsCommand, panel.SearchActionButtonCommand);
 
             selected.TotalLines = 12;
-            await Task.Delay(150);
+            await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
 
             Assert.Equal(1, search.SearchFileCallCount);
             Assert.Empty(panel.Results);
@@ -4921,7 +4955,7 @@ public partial class SearchPanelViewModelTests : IDisposable
             Assert.True(panel.IsMonitorNewMatchesControlVisible);
 
             tab.TotalLines = 13;
-            await Task.Delay(250);
+            await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
             Assert.Equal(new long[] { 5, 11, 12 }, panel.Results[0].Hits.Select(hit => hit.LineNumber));
 
             panel.StartMonitoringNewMatchesCommand.Execute(null);

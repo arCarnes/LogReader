@@ -9,6 +9,7 @@ using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
 using LogReader.Testing;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public class FileSessionRegistryTests
 {
     [Fact]
@@ -505,11 +506,11 @@ public class FileSessionRegistryTests
     }
 
     [Fact]
-    public async Task SamePathDifferentEncodings_DisposingOneTab_KeepsVisibleTabTailing()
+    public Task SamePathDifferentEncodings_DisposingOneTab_KeepsVisibleTabTailing() => WpfTestHost.RunAsync(async () =>
     {
         var testRoot = Path.Combine(Path.GetTempPath(), "WeezTailSessionTailTests_" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(testRoot);
-        var appPathsScope = AppPaths.BeginTestScope(rootPath: testRoot);
+        using var appPathsScope = AppPaths.BeginTestScope(rootPath: testRoot);
         var path = Path.Combine(testRoot, "shared.log");
         await File.WriteAllTextAsync(path, "Line 1\n");
 
@@ -522,6 +523,19 @@ public class FileSessionRegistryTests
         };
         var visibleTab = CreateTab(reader, tailService, detection, registry, FileEncoding.Utf8, path);
         var closingTab = CreateTab(reader, tailService, detection, registry, FileEncoding.Ansi, path);
+        var visibleSession = visibleTab.ActiveSession;
+        var closingSession = closingTab.ActiveSession;
+        var appendedLinePublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void CheckPublication()
+        {
+            if (visibleTab.TotalLines == 2 && visibleTab.VisibleLines.LastOrDefault()?.LineNumber == 2 && visibleTab.StatusText == "2 lines")
+                appendedLinePublished.TrySetResult();
+        }
+
+        void OnTabChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => CheckPublication();
+        void OnViewportChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e) => CheckPublication();
+        visibleTab.PropertyChanged += OnTabChanged;
+        visibleTab.VisibleLines.CollectionChanged += OnViewportChanged;
 
         try
         {
@@ -531,24 +545,24 @@ public class FileSessionRegistryTests
             Assert.NotSame(visibleTab.ActiveSession, closingTab.ActiveSession);
 
             closingTab.Dispose();
-            await Task.Delay(300);
+            await WpfTestHost.DrainOwnedWorkAsync(closingSession.ShutdownTask);
             await File.AppendAllTextAsync(path, "Line 2\n");
 
-            await WaitForAsync(() =>
-                visibleTab.TotalLines == 2 &&
-                visibleTab.VisibleLines.LastOrDefault()?.LineNumber == 2 &&
-                visibleTab.StatusText == "2 lines");
+            await appendedLinePublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
         finally
         {
+            visibleTab.PropertyChanged -= OnTabChanged;
+            visibleTab.VisibleLines.CollectionChanged -= OnViewportChanged;
             visibleTab.Dispose();
             closingTab.Dispose();
             registry.Dispose();
-            appPathsScope.Dispose();
+            tailService.Dispose();
+            await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(visibleSession.ShutdownTask, closingSession.ShutdownTask, registry.ShutdownTask));
             if (Directory.Exists(testRoot))
                 Directory.Delete(testRoot, recursive: true);
         }
-    }
+    });
 
     private static FileSessionRegistry CreateRegistry()
         => new(new StubLogReaderService(), new StubFileTailService(), new StubEncodingDetectionService());

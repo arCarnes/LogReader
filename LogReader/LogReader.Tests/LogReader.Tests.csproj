@@ -26,6 +26,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <Using Include="LogReader.Testing" />
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

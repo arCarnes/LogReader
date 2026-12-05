@@ -6,6 +6,7 @@ using LogReader.Core.Models;
 using LogReader.Core.Tests.UncPerformance;
 using LogReader.Tests.UncPerformance;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public sealed class UncPerformanceDesktopTests
 {
     [Theory]

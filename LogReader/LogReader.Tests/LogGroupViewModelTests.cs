@@ -9,6 +9,7 @@ using LogReader.Testing;
 
 namespace LogReader.Tests;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public class LogGroupViewModelTests
 {
     [Fact]

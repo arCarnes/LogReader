@@ -6,6 +6,7 @@ using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public class LogTabViewModelFilterTests
 {
     private sealed class RecordingAppendableFilterLogReaderStub : ILogReaderService

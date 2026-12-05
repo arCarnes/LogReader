@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Interop;
 using LogReader.App.Services;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public sealed class TaskbarRelaunchTests
 {
     [Theory]

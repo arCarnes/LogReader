@@ -2,6 +2,7 @@ namespace LogReader.Tests;
 
 using System.Windows.Threading;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public class WpfTestHostIsolationTests
 {
     [Fact]
