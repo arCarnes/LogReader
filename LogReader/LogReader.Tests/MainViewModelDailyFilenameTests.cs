@@ -888,6 +888,86 @@ public sealed class MainViewModelDailyFilenameTests
             }
         });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DateShift_LocalFileLoadsWhileUncReplacementIsPending(bool clear)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var remote = Follow(@"\\example.invalid\logs\file.20261202.log");
+            var remoteArchive = @"\\example.invalid\logs\file.20261201.log";
+            var local = Follow(workspace.WriteLog("file.20261202.log"));
+            var localArchive = workspace.WriteLog("file.20261201.log");
+            var files = new StubLogFileRepository();
+            await files.AddAsync(remote);
+            await files.AddAsync(local);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("Mixed", remote, local));
+            var reader = new GatedReader();
+            var vm = workspace.Create(files, groups, reader: reader, encodingService: new StubEncodingDetectionService(),
+                probeMembers: paths => Task.FromResult(paths.ToDictionary(pair => pair.Key, _ => DashboardFileProbeResult.Found)),
+                probeFile: (_, _) => Task.FromResult(DashboardFileProbeResult.Found));
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var dashboard = Assert.Single(vm.Groups);
+            if (clear)
+                await vm.ApplyDashboardTreeModifierAsync(dashboard, 1, [], isAdHoc: false).WaitAsync(WaitLimit);
+            else
+                await vm.HandleDashboardGroupInvokedAsync(dashboard).WaitAsync(WaitLimit);
+
+            var oldLocal = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == (clear ? localArchive : local.FilePath));
+            vm.SelectedTab = oldLocal;
+            var localReplaced = NewSignal();
+            void OnTabsChanged(object? sender, NotifyCollectionChangedEventArgs args)
+            {
+                if (args.OldItems?.Contains(oldLocal) == true)
+                    localReplaced.TrySetResult();
+            }
+            vm.Tabs.CollectionChanged += OnTabsChanged;
+            var remoteTarget = clear ? remote.FilePath : remoteArchive;
+            var gate = reader.AddGate(remoteTarget);
+            Task change = Task.CompletedTask;
+            Task supersedingChange = Task.CompletedTask;
+            Task staleWorker = Task.CompletedTask;
+            try
+            {
+                change = clear
+                    ? vm.ClearDashboardTreeModifierAsync(dashboard, isAdHoc: false)
+                    : vm.ApplyDashboardTreeModifierAsync(dashboard, 1, [], isAdHoc: false);
+                await Task.WhenAll(gate.Started.Task, localReplaced.Task).WaitAsync(WaitLimit);
+                Assert.False(gate.Release.Task.IsCompleted);
+                Assert.False(change.IsCompleted);
+                Assert.Equal(!clear, vm.HasDashboardModifier(dashboard));
+                var localTab = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == (clear ? local.FilePath : localArchive));
+                Assert.True(localTab.IsIndexReady);
+                Assert.Same(localTab, vm.SelectedTab);
+                var remoteTab = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == remoteTarget);
+                Assert.False(remoteTab.IsIndexReady);
+
+                if (!clear)
+                {
+                    staleWorker = remoteTab.ActiveSession.ShutdownTask;
+                    supersedingChange = vm.ClearDashboardTreeModifierAsync(dashboard, isAdHoc: false);
+                    await gate.Canceled.Task.WaitAsync(WaitLimit);
+                    await Task.WhenAll(change, supersedingChange).WaitAsync(WaitLimit);
+                    Assert.False(staleWorker.IsCompleted);
+                    Assert.False(vm.HasDashboardModifier(dashboard));
+                }
+
+                gate.Release.TrySetResult();
+                await Task.WhenAll(change, supersedingChange, staleWorker).WaitAsync(WaitLimit);
+                Assert.Equal(new[] { remote.FilePath, local.FilePath }, vm.FilteredTabs.Select(tab => tab.FilePath));
+                Assert.All(vm.FilteredTabs, tab => Assert.True(tab.IsIndexReady));
+                Assert.Equal(local.FilePath, vm.SelectedTab?.FilePath);
+            }
+            finally
+            {
+                vm.Tabs.CollectionChanged -= OnTabsChanged;
+                gate.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(change, supersedingChange, staleWorker, vm.DrainDailyFilenameRefreshAsync()));
+            }
+        });
+
     [Fact]
     public Task Rollover_DateShiftPreservesPinOrderWhenLocalReplacementFinishesFirst()
         => WpfTestHost.RunAsync(async () =>

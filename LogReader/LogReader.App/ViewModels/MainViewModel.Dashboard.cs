@@ -786,7 +786,7 @@ public partial class MainViewModel
         IReadOnlyList<ReplacementPattern> patterns,
         bool isAdHoc)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || (isAdHoc && IsLoadAffectingActionFrozen))
             return Task.CompletedTask;
 
         return RunViewActionAsync(async () =>
@@ -800,7 +800,7 @@ public partial class MainViewModel
 
     internal Task ClearDashboardTreeModifierAsync(LogGroupViewModel? group, bool isAdHoc)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || (isAdHoc && IsLoadAffectingActionFrozen))
             return Task.CompletedTask;
 
         return RunViewActionAsync(async () =>
@@ -838,7 +838,8 @@ public partial class MainViewModel
                 load = RunViewActionAsync(() => OpenGroupFilesAsync(groupVm));
             }
             var navigationRevision = _scopeNavigationRevision;
-            await RefreshDailyFilenamesForNavigationAsync(groupVm);
+            if (!await RefreshDailyFilenamesForNavigationAsync(groupVm))
+                return;
             while (IsCurrentNavigation() && CurrentPath() is { } path)
             {
                 if (FindTabInScope(path, groupVm.Id) == null)
@@ -850,7 +851,8 @@ public partial class MainViewModel
                             reloadIfLoadError: true, activateTab: false);
                 }
 
-                await RefreshDailyFilenamesForNavigationAsync(groupVm);
+                if (!await RefreshDailyFilenamesForNavigationAsync(groupVm))
+                    return;
                 if (CurrentPath() is { } currentPath && !SamePath(path, currentPath))
                 {
                     load = null;
@@ -1157,8 +1159,8 @@ public partial class MainViewModel
 
         await ExecuteRecoverableCommandAsync(async () =>
         {
-            await RefreshDailyFilenamesForNavigationAsync(group);
-            await _dashboardActivation.OpenGroupFilesAsync(group);
+            if (await RefreshDailyFilenamesForNavigationAsync(group) && !IsShuttingDown && Groups.Contains(group))
+                await _dashboardActivation.OpenGroupFilesAsync(group);
         });
     }
 
@@ -1177,39 +1179,29 @@ public partial class MainViewModel
 
     public async Task ApplyDashboardModifierAsync(LogGroupViewModel group, int daysBack, IReadOnlyList<ReplacementPattern> patterns)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || group.Kind != LogGroupKind.Dashboard || !Groups.Contains(group))
             return;
 
         SelectDashboard(group);
         ActiveDashboardId = group.Id;
-        await ExecuteRecoverableCommandAsync(async () =>
+        await ExecuteRecoverableCommandAsync(() =>
         {
-            var selection = CaptureDailyTabSelection();
-            var previousPaths = CaptureFollowedPaths(group);
-            await _dashboardActivation.SetDashboardModifierAsync(group, daysBack, patterns);
-            await RebindDashboardDateTabsAsync(group, selection, previousPaths);
-            ClearDashboardMemberBatchSelection();
-            NotifyFilteredTabsChanged();
-            await OpenGroupFilesAsync(group);
+            _dashboardActivation.SetDashboardModifier(group, daysBack, patterns);
+            return QueueDailyFilenameRefresh(group, DailyFilenameDateProvider(), modifierChanged: true, openDashboard: true);
         });
     }
 
     public async Task ClearDashboardModifierAsync(LogGroupViewModel group)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || group.Kind != LogGroupKind.Dashboard || !Groups.Contains(group))
             return;
 
         var wasActiveScope = string.Equals(ActiveDashboardId, group.Id, StringComparison.Ordinal);
-        await ExecuteRecoverableCommandAsync(async () =>
+        ClearDashboardMemberBatchSelection();
+        await ExecuteRecoverableCommandAsync(() =>
         {
-            var selection = CaptureDailyTabSelection();
-            var previousPaths = CaptureFollowedPaths(group);
-            await _dashboardActivation.ClearDashboardModifierAsync(group);
-            await RebindDashboardDateTabsAsync(group, selection, previousPaths);
-            ClearDashboardMemberBatchSelection();
-            NotifyFilteredTabsChanged();
-            if (wasActiveScope)
-                await OpenGroupFilesAsync(group);
+            _dashboardActivation.ClearDashboardModifier(group);
+            return QueueDailyFilenameRefresh(group, DailyFilenameDateProvider(), modifierChanged: true, openDashboard: wasActiveScope);
         });
     }
 

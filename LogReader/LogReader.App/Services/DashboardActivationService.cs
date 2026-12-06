@@ -129,15 +129,21 @@ internal sealed partial class DashboardActivationService
 
     public async Task SetDashboardModifierAsync(LogGroupViewModel group, int daysBack, IReadOnlyList<ReplacementPattern> patterns)
     {
-        _modifierService.SetDashboardModifier(group.Id, daysBack, patterns);
+        SetDashboardModifier(group, daysBack, patterns);
         await RefreshDashboardModifierRowsAsync(group.Id);
     }
 
     public async Task ClearDashboardModifierAsync(LogGroupViewModel group)
     {
-        if (_modifierService.ClearDashboardModifier(group.Id))
+        if (ClearDashboardModifier(group))
             await RefreshDashboardModifierRowsAsync(group.Id);
     }
+
+    public void SetDashboardModifier(LogGroupViewModel group, int daysBack, IReadOnlyList<ReplacementPattern> patterns)
+        => _modifierService.SetDashboardModifier(group.Id, daysBack, patterns);
+
+    public bool ClearDashboardModifier(LogGroupViewModel group)
+        => _modifierService.ClearDashboardModifier(group.Id);
 
     public async Task SetAdHocModifierAsync(int daysBack, IReadOnlyList<ReplacementPattern> patterns)
     {

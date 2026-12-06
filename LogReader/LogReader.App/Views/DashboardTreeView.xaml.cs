@@ -394,7 +394,7 @@ public partial class DashboardTreeView : UserControl
             return;
         }
 
-        if (ViewModel.IsLoadAffectingActionFrozen)
+        if (request.IsAdHoc && ViewModel.IsLoadAffectingActionFrozen)
             return;
 
         await ViewModel.RunViewActionAsync(() => ViewModel.ApplyDashboardTreeModifierAsync(
@@ -406,9 +406,6 @@ public partial class DashboardTreeView : UserControl
 
     private async void ClearDashboardModifierMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel?.IsLoadAffectingActionFrozen == true)
-            return;
-
         if (sender is MenuItem { Tag: LogGroupViewModel group } && ViewModel != null)
             await ViewModel.RunViewActionAsync(() => ViewModel.ClearDashboardTreeModifierAsync(group, isAdHoc: false));
     }
