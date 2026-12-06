@@ -1,6 +1,8 @@
 namespace LogReader.Tests;
 
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Windows;
 using System.Windows.Threading;
 using LogReader.App.Services;
@@ -19,6 +21,37 @@ public sealed class SingleInstanceCoordinatorTests
         }
 
         Assert.True(duplicate.TryAcquire());
+    }
+
+    [Fact]
+    public void TryAcquire_UsesAUserOwnedMutexInTheLocalSession()
+    {
+        var prefix = NewMutexName();
+        using var identity = WindowsIdentity.GetCurrent();
+        using var primary = new SingleInstanceCoordinator(() => true, prefix);
+
+        Assert.True(primary.TryAcquire());
+        using var scoped = MutexAcl.OpenExisting($"{prefix}.{identity.User}", MutexRights.ReadPermissions);
+        Assert.Equal(identity.User, scoped.GetAccessControl().GetOwner(typeof(SecurityIdentifier)));
+    }
+
+    [Fact]
+    public void TryAcquire_RecognizesTheSameUsersLegacyMutex()
+    {
+        var prefix = NewMutexName();
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = Assert.IsType<SecurityIdentifier>(identity.User);
+        var security = new MutexSecurity();
+        security.SetOwner(user);
+        security.AddAccessRule(new MutexAccessRule(user, MutexRights.FullControl, AccessControlType.Allow));
+        using var coordinator = new SingleInstanceCoordinator(() => true, prefix);
+        using (MutexAcl.Create(initiallyOwned: false, prefix, out var createdNew, security))
+        {
+            Assert.True(createdNew);
+            Assert.False(coordinator.TryAcquire());
+        }
+
+        Assert.True(coordinator.TryAcquire());
     }
 
     [Fact]
