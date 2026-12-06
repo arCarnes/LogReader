@@ -265,7 +265,8 @@ internal sealed partial class DashboardOpenCoordinator
                 return;
             if (succeeded) cycle.ReadyCount++; else cycle.FailedCount++;
             cycle.SettledCount++;
-            PublishCycle(cycle);
+            // A first completed file may be the only progress while another location is stalled.
+            PublishCycle(cycle, force: cycle.SettledCount == 1);
         }
 
         async Task FinishFileAsync(TabWorkspaceService.PreparedTabOpen prepared, CancellationToken memberCt, Func<bool> supersededByRollover)

@@ -629,8 +629,8 @@ public partial class DashboardTreeView : UserControl
         }
 
         ViewModel.PrepareDashboardMemberNormalSelection(groupVm, fileVm);
-        await ViewModel.RunViewActionAsync(() => ViewModel.OpenDashboardMemberFileAsync(groupVm, fileVm));
         e.Handled = true;
+        await ViewModel.RunViewActionAsync(() => ViewModel.OpenDashboardMemberFileAsync(groupVm, fileVm));
     }
 
     private async void RemoveDashboardFile_Click(object sender, RoutedEventArgs e)

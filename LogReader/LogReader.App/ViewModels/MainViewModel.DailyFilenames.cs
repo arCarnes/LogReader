@@ -9,7 +9,6 @@ using LogReader.Core.Models;
 public partial class MainViewModel
 {
     private readonly Dictionary<LogGroupViewModel, DailyFilenameRefresh> _dailyFilenameRefreshes = new();
-    private readonly Dictionary<LogGroupViewModel, IReadOnlyDictionary<string, string>> _preRolloverPaths = new();
     private readonly CancellationTokenSource _dailyFilenameRetryCancellation = new();
     private readonly Dictionary<RecentTabStateKey, Task> _dailyFilenameRetries = new();
     private readonly Dictionary<string, Task<DashboardFileProbeResult>> _dailyFilenameRetryProbes = new(StringComparer.OrdinalIgnoreCase);
@@ -84,11 +83,19 @@ public partial class MainViewModel
                 .Select(group => QueueDailyFilenameRefresh(group, DailyFilenameDateProvider(), force: true)));
     }
 
-    private Task RefreshDailyFilenamesForNavigationAsync(LogGroupViewModel group)
-        => !IsShuttingDown && (group.MemberFiles.Any(member => member.FollowsDailyFilename) ||
-            _dailyFilenameRefreshes.GetValueOrDefault(group)?.Task.IsCompleted == false)
-            ? QueueDailyFilenameRefresh(group, DailyFilenameDateProvider())
-            : Task.CompletedTask;
+    private async Task RefreshDailyFilenamesForNavigationAsync(LogGroupViewModel group)
+    {
+        if (!IsShuttingDown && (group.MemberFiles.Any(member => member.FollowsDailyFilename) ||
+            _dailyFilenameRefreshes.GetValueOrDefault(group)?.Task.IsCompleted == false))
+        {
+            var previous = _dailyFilenameRefreshes.GetValueOrDefault(group);
+            var refresh = QueueDailyFilenameRefresh(group, DailyFilenameDateProvider());
+            if (refresh != previous?.Task)
+                _ = RunViewActionAsync(() => refresh);
+        }
+
+        await WaitForDashboardDatePathsAsync(group, CancellationToken.None);
+    }
 
     private Task RefreshDailyFilenamesIfNeededAsync()
     {
@@ -114,47 +121,63 @@ public partial class MainViewModel
         if (!force && previous?.Date == today && !previous.Task.IsFaulted && !previous.Task.IsCanceled)
             return previous.Task;
 
-        var memberOpensReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var task = RefreshDashboardDailyFilenamesAsync(group, today, previous?.Task ?? Task.CompletedTask, memberOpensReady);
-        _dailyFilenameRefreshes[group] = new(today, task, memberOpensReady.Task);
-        return task;
+        var refresh = new DailyFilenameRefresh(today);
+        _dailyFilenameRefreshes[group] = refresh;
+        refresh.Task = RefreshDashboardDailyFilenamesAsync(group, refresh, previous);
+        return refresh.Task;
     }
 
     private async Task RefreshDashboardDailyFilenamesAsync(
-        LogGroupViewModel group, DateOnly today, Task previous, TaskCompletionSource memberOpensReady)
+        LogGroupViewModel group, DailyFilenameRefresh refresh, DailyFilenameRefresh? previous)
     {
         // Register the task before row or tab changes can trigger another navigation.
         await Task.Yield();
-        await previous.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
-        if (IsShuttingDown || !Groups.Contains(group) || today != DailyFilenameDateProvider())
-            return;
-
-        var selection = CaptureDailyTabSelection();
-        var previousPaths = group.MemberFiles.ToDictionary(member => member.FileId, member => member.FilePath, StringComparer.Ordinal);
-        _preRolloverPaths.Add(group, previousPaths);
         try
         {
-            await _dashboardActivation.RefreshDashboardDateRowsAsync(new HashSet<string>(StringComparer.Ordinal) { group.Id }, today);
-            if (IsShuttingDown || !Groups.Contains(group) || today != DailyFilenameDateProvider())
+            // Serialize row publication, while the previous date's reads remain cancelable.
+            if (previous != null)
+                await previous.MemberOpensReady.Task;
+            if (!IsCurrentDailyFilenameRefresh(group, refresh))
+                return;
+
+            var selection = CaptureDailyTabSelection();
+            var previousPaths = group.MemberFiles.Select(member => (Path: member.FilePath, Id: member.FileId));
+            if (previous?.PreviousMembers is { } previousMembers)
+                previousPaths = previousPaths.Concat(previousMembers.SelectMany(paths => paths.Select(id => (paths.Key, id))));
+            refresh.PreviousMembers = previousPaths.ToLookup(member => member.Path, member => member.Id, StringComparer.OrdinalIgnoreCase);
+            await _dashboardActivation.RefreshDashboardDateRowsAsync(new HashSet<string>(StringComparer.Ordinal) { group.Id }, refresh.Date);
+            if (!IsCurrentDailyFilenameRefresh(group, refresh))
                 return;
 
             var wasOpening = _dashboardActivation.TryGetInteractiveDashboardLoadTask(group.Id, out _);
-            await RebindDashboardDateTabsAsync(group, selection, previousPaths, memberOpensReady, restartLoad: wasOpening);
-            if (IsShuttingDown || !Groups.Contains(group))
+            await RebindDashboardDateTabsAsync(group, selection, refresh.PreviousMembers, refresh, restartLoad: wasOpening);
+            if (!IsCurrentDailyFilenameRefresh(group, refresh))
                 return;
-            if (wasOpening)
-            {
-                // The coordinator owns the restarted load, so a later date change can reuse pending opens too.
-                _ = RunViewActionAsync(() => _dashboardActivation.OpenGroupFilesAsync(group));
-            }
-            else
+            if (!wasOpening)
                 _dashboardActivation.RefreshSettledLoadProgress(group);
             NotifyFilteredTabsChanged();
+            refresh.PreviousMembers = null;
         }
-        finally { _preRolloverPaths.Remove(group); }
+        finally
+        {
+            refresh.MemberOpensReady.TrySetResult();
+            // Shutdown and callers draining the latest request also own superseded work.
+            if (previous != null)
+                await previous.Task.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+        }
     }
 
-    private sealed record DailyFilenameRefresh(DateOnly Date, Task Task, Task MemberOpensReady);
+    private bool IsCurrentDailyFilenameRefresh(LogGroupViewModel group, DailyFilenameRefresh refresh)
+        => !IsShuttingDown && Groups.Contains(group) && refresh.Date == DailyFilenameDateProvider() &&
+            ReferenceEquals(_dailyFilenameRefreshes.GetValueOrDefault(group), refresh);
+
+    private sealed class DailyFilenameRefresh(DateOnly date)
+    {
+        public DateOnly Date { get; } = date;
+        public Task Task { get; set; } = Task.CompletedTask;
+        public TaskCompletionSource MemberOpensReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ILookup<string, string>? PreviousMembers { get; set; }
+    }
 
     private (LogGroupViewModel Group, string FileId)? FindDailyOpenMember(
         LogGroupViewModel? group, string path, bool includePreviousPath = false)
@@ -166,63 +189,71 @@ public partial class MainViewModel
             group.MemberFiles.FirstOrDefault(row => !row.HasPathResolutionError && SamePath(row.FilePath, path)) is { } member)
             return (group, member.FileId);
 
-        if (includePreviousPath && _preRolloverPaths.TryGetValue(group, out var previousPaths))
-            foreach (var (fileId, previousPath) in previousPaths)
-                if (SamePath(previousPath, path))
-                    return (group, fileId);
+        if (includePreviousPath &&
+            _dailyFilenameRefreshes.GetValueOrDefault(group)?.PreviousMembers?[path].FirstOrDefault() is { } fileId)
+            return (group, fileId);
 
         return null;
     }
 
     private async Task<string?> ResolveRolloverMemberPathAsync(LogGroupViewModel group, string fileId, CancellationToken ct)
     {
-        while (_dailyFilenameRefreshes.GetValueOrDefault(group) is { Task.IsCompleted: false, MemberOpensReady.IsCompleted: false } refresh)
-        {
-            var completed = await Task.WhenAny(refresh.MemberOpensReady, refresh.Task).WaitAsync(ct);
-            await completed;
-        }
-
+        await WaitForDashboardDatePathsAsync(group, ct);
         if (IsShuttingDown || !Groups.Contains(group))
             return null;
         return group.MemberFiles.FirstOrDefault(row => row.FileId == fileId && !row.HasPathResolutionError)?.FilePath;
     }
 
+    private async Task WaitForDashboardDatePathsAsync(LogGroupViewModel group, CancellationToken ct)
+    {
+        while (_dailyFilenameRefreshes.GetValueOrDefault(group) is { MemberOpensReady.Task.IsCompleted: false } refresh)
+            await refresh.MemberOpensReady.Task.WaitAsync(ct);
+    }
+
     private DailyTabSelection CaptureDailyTabSelection()
         => new(SelectedTab, _scopeNavigationRevision, _dashboardMemberSelectionRevision);
 
-    private static Dictionary<string, string> CaptureFollowedPaths(LogGroupViewModel group)
+    private static ILookup<string, string> CaptureFollowedPaths(LogGroupViewModel group)
         => group.MemberFiles.Where(member => member.FollowsDailyFilename)
-            .ToDictionary(member => member.FileId, member => member.FilePath, StringComparer.Ordinal);
+            .ToLookup(member => member.FilePath, member => member.FileId, StringComparer.OrdinalIgnoreCase);
 
-    private Task RebindDashboardDateTabsAsync(
-        LogGroupViewModel group, DailyTabSelection selection, IReadOnlyDictionary<string, string> previousPaths,
-        TaskCompletionSource? rolloverMemberOpensReady = null, bool restartLoad = false)
+    private async Task RebindDashboardDateTabsAsync(
+        LogGroupViewModel group, DailyTabSelection selection, ILookup<string, string> previousMembers,
+        DailyFilenameRefresh? refresh = null, bool restartLoad = false)
     {
-        var rollover = rolloverMemberOpensReady != null;
+        var rollover = refresh != null;
         var followedIds = group.MemberFiles.Where(member => member.FollowsDailyFilename)
             .Select(member => member.FileId).ToHashSet(StringComparer.Ordinal);
-        if (followedIds.Count == 0 && previousPaths.Count == 0)
-            return Task.CompletedTask;
-
-        return rollover
-            ? _dashboardActivation.RunDashboardRolloverAsync(group, RebindForRolloverAsync)
-            : _dashboardActivation.RunDashboardTransitionAsync(group.Id, RebindAsync);
-
-        async Task RebindForRolloverAsync()
+        if (followedIds.Count == 0 && previousMembers.Count == 0)
+            return;
+        if (refresh == null)
         {
-            var rebind = RebindAsync();
-            // The row paths are published and current-path opens can join the replacement reads.
-            rolloverMemberOpensReady!.TrySetResult();
-            await rebind;
-            if (!restartLoad || IsShuttingDown || !Groups.Contains(group))
+            await _dashboardActivation.RunDashboardTransitionAsync(group.Id, RebindAsync);
+            return;
+        }
+
+        Task rebind = Task.CompletedTask;
+        await _dashboardActivation.RunDashboardRolloverAsync(group, () =>
+        {
+            if (IsCurrentDailyFilenameRefresh(group, refresh))
+                rebind = RebindAsync();
+            return Task.CompletedTask;
+        });
+        refresh.MemberOpensReady.TrySetResult();
+        try
+        {
+            if (!restartLoad || !IsCurrentDailyFilenameRefresh(group, refresh))
                 return;
 
-            // A restarted cycle can reuse settled tabs and independently opening members.
+            // The restarted cycle can reuse settled tabs and all current-path opens.
             foreach (var tab in Tabs.Where(tab => tab.ScopeDashboardId == group.Id &&
                 (tab.IsShutdownOrDisposed || !tab.IsIndexReady && !tab.HasLoadError) &&
-                !_dashboardActivation.IsOpeningDashboardMember(group.Id, tab.FilePath)).ToArray())
+                !_dashboardActivation.IsOpeningDashboardMember(group.Id, tab.FilePath) &&
+                group.MemberFiles.Any(member => SamePath(member.FilePath, tab.FilePath))).ToArray())
                 await _tabWorkspace.CloseTabAsync(tab);
+            _ = RunViewActionAsync(() => _dashboardActivation.OpenGroupFilesAsync(group));
         }
+        finally { await rebind; }
 
         async Task RebindAsync()
         {
@@ -231,10 +262,9 @@ public partial class MainViewModel
             var currentMembers = group.MemberFiles.Where(row => !row.HasPathResolutionError).ToArray();
             var rebinds = Tabs.Where(tab => tab.ScopeDashboardId == group.Id).Select(tab =>
             {
-                var matchingIds = previousPaths.Where(pair => SamePath(pair.Value, tab.FilePath))
-                    .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
+                var matchingIds = previousMembers[tab.FilePath].ToHashSet(StringComparer.Ordinal);
                 // During rollover, ordinary tabs must have belonged to the previous effective view.
-                if (followedIds.Contains(tab.FileId) || (!rollover && previousPaths.ContainsKey(tab.FileId)))
+                if (followedIds.Contains(tab.FileId) || (!rollover && previousMembers.Any(paths => paths.Contains(tab.FileId))))
                     matchingIds.Add(tab.FileId);
 
                 var paths = currentMembers.Where(row => matchingIds.Contains(row.FileId) && !SamePath(row.FilePath, tab.FilePath))
@@ -312,7 +342,7 @@ public partial class MainViewModel
                     await OpenFilePathInScopeAsync(path, group.Id, activateTab: false);
                 else
                     await _tabWorkspace.OpenFilePathAsync(path, group.Id, _settings, activateTab: false);
-                if (IsShuttingDown)
+                if (!IsCurrent())
                     return null;
 
                 var nextTab = FindTabInScope(path, group.Id);
@@ -325,7 +355,8 @@ public partial class MainViewModel
             }
 
             bool IsCurrent() => !IsShuttingDown && Groups.Contains(group) &&
-                ReferenceEquals(revision, _dashboardActivation.GetDashboardDateRevision(group.Id));
+                ReferenceEquals(revision, _dashboardActivation.GetDashboardDateRevision(group.Id)) &&
+                (refresh == null || IsCurrentDailyFilenameRefresh(group, refresh));
         }
     }
 

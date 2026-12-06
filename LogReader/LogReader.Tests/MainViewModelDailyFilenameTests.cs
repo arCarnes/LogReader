@@ -4,8 +4,11 @@ using System.Collections.Concurrent;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using LogReader.App.Models;
 using LogReader.App.Services;
 using LogReader.App.ViewModels;
@@ -481,6 +484,87 @@ public sealed class MainViewModelDailyFilenameTests
                 ? DashboardFileProbeResult.Missing : DashboardFileProbe.Probe(path);
         });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Rollover_TreeMemberNavigationWorksWhileUncReadIsPending(bool navigateAway)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var remote = Follow(@"\\example.invalid\logs\file.20261202.log");
+            var remoteNext = @"\\example.invalid\logs\file.20261203.log";
+            var local = new LogFileEntry { FilePath = workspace.WriteLog("local.log") };
+            var other = new LogFileEntry { FilePath = workspace.WriteLog("other.log") };
+            var files = new StubLogFileRepository();
+            foreach (var file in new[] { remote, local, other })
+                await files.AddAsync(file);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("Mixed", remote, local));
+            await groups.AddAsync(Dashboard("Other", other));
+            var reader = new GatedReader();
+            var gate = reader.AddGate(remoteNext);
+            var localGate = navigateAway ? reader.AddGate(local.FilePath) : null;
+            var vm = workspace.Create(files, groups, reader: reader, encodingService: new StubEncodingDetectionService(),
+                probeMembers: paths => Task.FromResult(paths.ToDictionary(pair => pair.Key, _ => DashboardFileProbeResult.Found)),
+                probeFile: (_, _) => Task.FromResult(DashboardFileProbeResult.Found));
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var mixed = vm.Groups.Single(group => group.Id == "Mixed");
+            var otherDashboard = vm.Groups.Single(group => group.Id == "Other");
+            vm.ToggleGroupSelection(mixed);
+            await vm.OpenDashboardMemberFileAsync(mixed, Member(mixed, remote)).WaitAsync(WaitLimit);
+            var localSelected = NewSignal();
+            void OnSelectionChanged(object? sender, PropertyChangedEventArgs args)
+            {
+                if (args.PropertyName == nameof(MainViewModel.SelectedTab) && vm.SelectedTab?.FilePath == local.FilePath)
+                    localSelected.TrySetResult();
+            }
+            vm.PropertyChanged += OnSelectionChanged;
+            Task earlierNavigation = Task.CompletedTask;
+            Task laterNavigation = Task.CompletedTask;
+            try
+            {
+                workspace.AdvanceDate();
+                await gate.Started.Task.WaitAsync(WaitLimit);
+                if (localGate != null)
+                {
+                    earlierNavigation = vm.OpenDashboardMemberFileAsync(mixed, Member(mixed, local));
+                    await localGate.Started.Task.WaitAsync(WaitLimit);
+                    Assert.False(earlierNavigation.IsCompleted);
+                    laterNavigation = vm.HandleDashboardGroupInvokedAsync(otherDashboard);
+                    await laterNavigation.WaitAsync(WaitLimit);
+
+                    localGate.Release.TrySetResult();
+                    await earlierNavigation.WaitAsync(WaitLimit);
+                    Assert.Equal(otherDashboard.Id, vm.ActiveDashboardId);
+                    Assert.Equal(other.FilePath, vm.SelectedTab?.FilePath);
+                    Assert.False(gate.Release.Task.IsCompleted);
+                    return;
+                }
+
+                var view = new DashboardTreeView { DataContext = vm };
+                var row = new Border { DataContext = Member(mixed, local), Tag = mixed };
+                var handler = typeof(DashboardTreeView).GetMethod("OpenMemberFile_Click", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                row.MouseLeftButtonUp += handler.CreateDelegate<MouseButtonEventHandler>(view);
+                var click = new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                    { RoutedEvent = UIElement.MouseLeftButtonUpEvent };
+                row.RaiseEvent(click);
+                Assert.True(click.Handled);
+                await localSelected.Task.WaitAsync(WaitLimit);
+                Assert.Equal(mixed.Id, vm.ActiveDashboardId);
+                Assert.True(vm.SelectedTab!.IsIndexReady);
+                Assert.False(vm.FindTabInScope(remoteNext, mixed.Id)!.IsIndexReady);
+                Assert.False(gate.Release.Task.IsCompleted);
+
+            }
+            finally
+            {
+                vm.PropertyChanged -= OnSelectionChanged;
+                localGate?.Release.TrySetResult();
+                gate.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(earlierNavigation, laterNavigation, vm.DrainDailyFilenameRefreshAsync()));
+            }
+        });
+
     [Fact]
     public Task Rollover_ReplacesLocalTabInSameDashboardWhileFirstUncTabIsPending()
         => WpfTestHost.RunAsync(async () =>
@@ -543,6 +627,68 @@ public sealed class MainViewModelDailyFilenameTests
                 vm.Tabs.CollectionChanged -= OnTabsChanged;
                 gate.Release.TrySetResult();
                 await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDailyFilenameRefreshAsync());
+            }
+        });
+
+    [Fact]
+    public Task Rollover_SecondDateSupersedesAnUncReadThatHasNotReturned()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var remote = Follow(@"\\example.invalid\logs\file.20261201.log");
+            var remoteMiddle = @"\\example.invalid\logs\file.20261202.log";
+            var remoteLast = @"\\example.invalid\logs\file.20261203.log";
+            var local = new LogFileEntry { FilePath = workspace.WriteLog("archive.log") };
+            workspace.WriteLog("archive.20261201.log");
+            workspace.WriteLog("archive.20261202.log");
+            var localLast = workspace.WriteLog("archive.20261203.log");
+            var files = new StubLogFileRepository();
+            await files.AddAsync(remote);
+            await files.AddAsync(local);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("Mixed", remote, local));
+            var reader = new GatedReader();
+            var gate = reader.AddGate(remoteMiddle);
+            var vm = workspace.Create(files, groups, reader: reader, encodingService: new StubEncodingDetectionService(),
+                probeMembers: paths => Task.FromResult(paths.ToDictionary(pair => pair.Key, _ => DashboardFileProbeResult.Found)),
+                probeFile: (_, _) => Task.FromResult(DashboardFileProbeResult.Found));
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var dashboard = Assert.Single(vm.Groups);
+            await vm.ApplyDashboardModifierAsync(dashboard, 1,
+                new ReplacementPattern { FindPattern = ".log", ReplacePattern = ".{yyyyMMdd}.log" }).WaitAsync(WaitLimit);
+            var originalRemote = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == remote.FilePath);
+            vm.TogglePinTab(originalRemote);
+            var staleWorker = Task.CompletedTask;
+            try
+            {
+                workspace.AdvanceDate();
+                await gate.Started.Task.WaitAsync(WaitLimit);
+                staleWorker = Assert.Single(vm.Tabs, tab => tab.FilePath == remoteMiddle).ActiveSession.ShutdownTask;
+
+                workspace.AdvanceDate();
+                await gate.Canceled.Task.WaitAsync(WaitLimit);
+                await vm.DrainDailyFilenameRefreshAsync().WaitAsync(WaitLimit);
+
+                Assert.False(gate.Release.Task.IsCompleted);
+                Assert.False(staleWorker.IsCompleted);
+                Assert.Equal(remoteLast, Member(dashboard, remote).FilePath);
+                Assert.Equal(localLast, Member(dashboard, local).FilePath);
+                var newestTabs = vm.FilteredTabs.ToArray();
+                Assert.Equal(new[] { remoteLast, localLast }, newestTabs.Select(tab => tab.FilePath));
+                Assert.All(newestTabs, tab => Assert.True(tab.IsIndexReady));
+                Assert.True(newestTabs[0].IsPinned);
+                Assert.Equal(newestTabs.Length, vm.Tabs.Count);
+                var selected = vm.SelectedTab;
+
+                gate.Release.TrySetResult();
+                await staleWorker.WaitAsync(WaitLimit);
+                Assert.Equal(newestTabs, vm.FilteredTabs.ToArray());
+                Assert.Same(selected, vm.SelectedTab);
+            }
+            finally
+            {
+                gate.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(staleWorker, vm.DrainDailyFilenameRefreshAsync()));
             }
         });
 

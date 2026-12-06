@@ -825,14 +825,7 @@ public partial class MainViewModel
                 return;
             }
 
-            var openingDate = DailyFilenameDateProvider();
-            await RefreshDailyFilenamesForNavigationAsync(groupVm);
-            fileVm = groupVm.MemberFiles.FirstOrDefault(member => member.FileId == fileVm.FileId) ?? fileVm;
-            var shiftsWithDailyMembers = _dashboardActivation.HasDashboardModifier(groupVm.Id) &&
-                groupVm.MemberFiles.Any(member => member.FollowsDailyFilename);
-            if (fileVm.FollowsDailyFilename && fileVm.HasPathResolutionError)
-                return;
-
+            var fileId = fileVm.FileId;
             var selectionRevision = ++_dashboardMemberSelectionRevision;
             Task? load = null;
             if (ActiveDashboardId != groupVm.Id)
@@ -845,42 +838,36 @@ public partial class MainViewModel
                 load = RunViewActionAsync(() => OpenGroupFilesAsync(groupVm));
             }
             var navigationRevision = _scopeNavigationRevision;
-            while (!IsShuttingDown && Groups.Contains(groupVm))
+            await RefreshDailyFilenamesForNavigationAsync(groupVm);
+            while (IsCurrentNavigation() && CurrentPath() is { } path)
             {
-                var tab = FindTabInScope(fileVm.FilePath, groupVm.Id);
-                if (tab == null)
+                if (FindTabInScope(path, groupVm.Id) == null)
                 {
                     if (load != null || _dashboardActivation.TryGetInteractiveDashboardLoadTask(groupVm.Id, out load))
-                        tab = await WaitForDashboardMemberPlaceholderAsync(groupVm, fileVm.FilePath, load);
+                        await WaitForDashboardMemberPlaceholderAsync(groupVm, path, load);
                     else
-                    {
-                        await OpenFilePathInScopeAsync(fileVm.FilePath, groupVm.Id,
+                        await OpenFilePathInScopeAsync(path, groupVm.Id,
                             reloadIfLoadError: true, activateTab: false);
-                        tab = FindTabInScope(fileVm.FilePath, groupVm.Id);
-                    }
                 }
 
-                var currentDate = DailyFilenameDateProvider();
-                if (fileVm.FollowsDailyFilename || (shiftsWithDailyMembers && openingDate != currentDate))
+                await RefreshDailyFilenamesForNavigationAsync(groupVm);
+                if (CurrentPath() is { } currentPath && !SamePath(path, currentPath))
                 {
-                    await RefreshDailyFilenamesForNavigationAsync(groupVm);
-                    var current = groupVm.MemberFiles.FirstOrDefault(member => member.FileId == fileVm.FileId);
-                    if (current == null || current.HasPathResolutionError)
-                        return;
-                    if (!SamePath(current.FilePath, fileVm.FilePath))
-                    {
-                        fileVm = current;
-                        openingDate = currentDate;
-                        load = null;
-                        continue;
-                    }
+                    load = null;
+                    continue;
                 }
 
-                if (tab != null && Tabs.Contains(tab) && selectionRevision == _dashboardMemberSelectionRevision &&
-                    navigationRevision == _scopeNavigationRevision && ActiveDashboardId == groupVm.Id && !IsShuttingDown)
+                if (IsCurrentNavigation() && CurrentPath() != null && FindTabInScope(path, groupVm.Id) is { } tab)
                     SelectedTab = tab;
                 return;
             }
+
+            string? CurrentPath() => groupVm.MemberFiles.FirstOrDefault(member =>
+                member.FileId == fileId && !member.HasPathResolutionError)?.FilePath;
+
+            bool IsCurrentNavigation() => selectionRevision == _dashboardMemberSelectionRevision &&
+                navigationRevision == _scopeNavigationRevision && ActiveDashboardId == groupVm.Id &&
+                !IsShuttingDown && Groups.Contains(groupVm);
         });
     }
 
