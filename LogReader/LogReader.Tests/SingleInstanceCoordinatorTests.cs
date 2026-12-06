@@ -1,5 +1,6 @@
 namespace LogReader.Tests;
 
+using System.IO.Pipes;
 using System.Windows;
 using System.Windows.Threading;
 using LogReader.App.Services;
@@ -51,6 +52,29 @@ public sealed class SingleInstanceCoordinatorTests
             await Dispatcher.Yield(DispatcherPriority.Background);
             Assert.Equal(new[] { mainWindow, mainWindow }, activations);
         });
+
+    [Fact]
+    public async Task Listener_AcknowledgesNextClientAfterAClientClosesBeforeAccept()
+    {
+        using var activation = new InstanceActivationPipe($"WeezTail.Tests.{Guid.NewGuid():N}");
+        using var server = activation.CreateServer();
+        using (var earlyClient = new NamedPipeClientStream(".", activation.PipeName, PipeDirection.InOut))
+            await earlyClient.ConnectAsync(10_000);
+
+        var requests = 0;
+        using var stop = new CancellationTokenSource();
+        var listener = activation.ListenAsync(server, () => Interlocked.Increment(ref requests), stop.Token);
+        try
+        {
+            Assert.True(await activation.RequestActivationAsync());
+            Assert.Equal(1, Volatile.Read(ref requests));
+        }
+        finally
+        {
+            stop.Cancel();
+            await listener.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
 
     [Fact]
     public async Task RequestWithoutAcknowledgement_ExpiresAtTheTwoSecondDeadline()

@@ -31,6 +31,8 @@ internal sealed class InstanceActivationPipe : IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
+    internal string PipeName => _pipeName;
+
     public void StartListening(Action requestActivation)
         => _listener = ListenAsync(CreateServer(), requestActivation, _stop.Token);
 
@@ -88,52 +90,65 @@ internal sealed class InstanceActivationPipe : IDisposable
             message[0] == Acknowledged;
     }
 
-    private async Task ListenAsync(NamedPipeServerStream server, Action requestActivation, CancellationToken stopToken)
+    internal async Task ListenAsync(NamedPipeServerStream server, Action requestActivation, CancellationToken stopToken)
     {
-        using (server)
+        const int clientClosedBeforeAccept = unchecked((int)0x800700E8); // ERROR_NO_DATA
+        try
         {
-            try
+            var message = new byte[1];
+            while (!stopToken.IsCancellationRequested)
             {
-                var message = new byte[1];
-                while (!stopToken.IsCancellationRequested)
+                try
                 {
                     await server.WaitForConnectionAsync(stopToken).ConfigureAwait(false);
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
-                    deadline.CancelAfter(AcknowledgementTimeout);
-                    try
+                }
+                catch (IOException ex) when (ex.HResult == clientClosedBeforeAccept)
+                {
+                    // The stream never reached Connected, so Disconnect() is unavailable.
+                    server.Dispose();
+                    server = CreateServer();
+                    continue;
+                }
+
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
+                deadline.CancelAfter(AcknowledgementTimeout);
+                try
+                {
+                    if (GetNamedPipeClientSessionId(server.SafePipeHandle, out var sessionId) &&
+                        sessionId == _sessionId &&
+                        await server.ReadAsync(message, deadline.Token).ConfigureAwait(false) == 1 &&
+                        message[0] == Activate)
                     {
-                        if (GetNamedPipeClientSessionId(server.SafePipeHandle, out var sessionId) &&
-                            sessionId == _sessionId &&
-                            await server.ReadAsync(message, deadline.Token).ConfigureAwait(false) == 1 &&
-                            message[0] == Activate)
-                        {
-                            requestActivation();
-                            message[0] = Acknowledged;
-                            await server.WriteAsync(message, deadline.Token).ConfigureAwait(false);
-                            // Disconnecting first can discard the acknowledgement. Let the client close.
-                            await server.ReadAsync(message, deadline.Token).ConfigureAwait(false);
-                        }
-                    }
-                    catch (IOException)
-                    {
-                        // The client disconnected before completing the exchange.
-                    }
-                    catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-                    {
-                    }
-                    finally
-                    {
-                        server.Disconnect();
+                        requestActivation();
+                        message[0] = Acknowledged;
+                        await server.WriteAsync(message, deadline.Token).ConfigureAwait(false);
+                        // Disconnecting first can discard the acknowledgement. Let the client close.
+                        await server.ReadAsync(message, deadline.Token).ConfigureAwait(false);
                     }
                 }
+                catch (IOException)
+                {
+                    // The client disconnected before completing the exchange.
+                }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+                {
+                }
+                finally
+                {
+                    server.Disconnect();
+                }
             }
-            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
-            {
-            }
-            catch (IOException ex)
-            {
-                Trace.TraceWarning("The WeezTail activation listener stopped (HRESULT 0x{0:X8}).", ex.HResult);
-            }
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+        {
+        }
+        catch (IOException ex)
+        {
+            Trace.TraceWarning("The WeezTail activation listener stopped (HRESULT 0x{0:X8}).", ex.HResult);
+        }
+        finally
+        {
+            server.Dispose();
         }
     }
 
