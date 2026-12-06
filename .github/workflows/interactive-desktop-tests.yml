@@ -22,7 +22,7 @@ jobs:
           global-json-file: global.json
       - name: Build solution
         run: dotnet build LogReader/LogReader.sln -c Release -m:1
-      - name: Verify real desktop dialogs
+      - name: Run interactive desktop smoke tests
         shell: pwsh
         run: ./.github/scripts/Invoke-InteractiveDesktopTests.ps1
       - name: Upload interactive test results

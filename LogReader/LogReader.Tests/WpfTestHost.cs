@@ -20,6 +20,7 @@ internal static class WpfTestHost
     {
         public StartupStorageResult EnsureStorageReady() => StartupStorageResult.Canceled;
         public bool TryAcquire() => true;
+        public Task<bool> TryActivateExistingAsync() => throw new InvalidOperationException("Test startup owns its instance.");
     }
 
     private static Task<Dispatcher> StartDispatcher()

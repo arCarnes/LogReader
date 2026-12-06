@@ -31,7 +31,7 @@ jobs:
       - name: Report desktop coverage excluded from this lane
         shell: pwsh
         run: |
-          $coverageNote = 'Service-safe lane excludes Category=InteractiveDesktop. Launcher dialogs, native window icons, taskbar relaunch properties, and UNC desktop workflows run in the manually dispatched Interactive desktop smoke tests workflow.'
+          $coverageNote = 'Service-safe lane excludes Category=InteractiveDesktop. Repeat-launch activation and restoration, launcher dialogs, native window icons, taskbar relaunch properties, and UNC desktop workflows run in the manually dispatched Interactive desktop smoke tests workflow.'
           Write-Output $coverageNote
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $coverageNote
       - name: Test solution without interactive desktop requirements

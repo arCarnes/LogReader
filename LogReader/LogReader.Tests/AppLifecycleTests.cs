@@ -27,7 +27,6 @@ public class AppLifecycleTests : IDisposable
 
     public void Dispose()
     {
-        SingleInstanceCoordinator.ReleaseForTests();
         _appPathsScope.Dispose();
 
         if (Directory.Exists(_testRoot))
@@ -57,12 +56,14 @@ public class AppLifecycleTests : IDisposable
     private sealed class StubStartupStorageCoordinator : IStartupStorageCoordinator
     {
         public StartupStorageResult Result { get; set; } = StartupStorageResult.Ready;
+        public Action? OnEnsureStorageReady { get; set; }
 
         public int CallCount { get; private set; }
 
         public StartupStorageResult EnsureStorageReady()
         {
             CallCount++;
+            OnEnsureStorageReady?.Invoke();
             return Result;
         }
     }
@@ -105,6 +106,9 @@ public class AppLifecycleTests : IDisposable
     private sealed class StubAppInstanceCoordinator : IAppInstanceCoordinator
     {
         public bool TryAcquireResult { get; set; } = true;
+        public bool ActivationAcknowledged { get; set; }
+
+        public Task<bool> TryActivateExistingAsync() => Task.FromResult(ActivationAcknowledged);
 
         public int CallCount { get; private set; }
 
@@ -268,15 +272,19 @@ public class AppLifecycleTests : IDisposable
         Assert.Null(result.MainViewModel);
     }
 
-    [Fact]
-    public async Task StartupRunner_WhenAnotherInstanceIsRunning_ShowsMessageAndReturnsCanceled()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartupRunner_WhenAnotherInstanceIsRunning_ShowsMessageOnlyWithoutAcknowledgement(
+        bool activationAcknowledged)
     {
         var storageCoordinator = new StubStartupStorageCoordinator();
         var bootstrapper = new StubBootstrapper();
         var messageBoxService = new StubMessageBoxService();
         var appInstanceCoordinator = new StubAppInstanceCoordinator
         {
-            TryAcquireResult = false
+            TryAcquireResult = false,
+            ActivationAcknowledged = activationAcknowledged
         };
 
         var result = await new AppStartupRunner(
@@ -291,8 +299,42 @@ public class AppLifecycleTests : IDisposable
         Assert.Equal(1, appInstanceCoordinator.CallCount);
         Assert.Equal(0, storageCoordinator.CallCount);
         Assert.Equal(0, bootstrapper.CallCount);
-        Assert.Equal("WeezTail Already Running", messageBoxService.LastCaption);
-        Assert.Contains("already running", messageBoxService.LastMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(activationAcknowledged ? null : "WeezTail Already Running", messageBoxService.LastCaption);
+    }
+
+    [Fact]
+    public async Task StartupRunner_AcknowledgesRepeatLaunchDuringStorageSetup()
+    {
+        var mutexName = $@"Local\LogReader.SingleInstance.Tests.{Guid.NewGuid():N}";
+        var requests = 0;
+        using var primary = new SingleInstanceCoordinator(() =>
+        {
+            Interlocked.Increment(ref requests);
+            return true;
+        }, mutexName);
+        using var duplicate = new SingleInstanceCoordinator(() => true, mutexName);
+        var storage = new StubStartupStorageCoordinator
+        {
+            Result = StartupStorageResult.Canceled,
+            OnEnsureStorageReady = () =>
+            {
+                Assert.False(duplicate.TryAcquire());
+                Assert.True(duplicate.TryActivateExistingAsync().GetAwaiter().GetResult());
+            }
+        };
+
+        var messages = new StubMessageBoxService();
+        var result = await new AppStartupRunner(
+            storage,
+            new StubBootstrapper(),
+            messages,
+            () => throw new InvalidOperationException("Cleanup should not run."),
+            App.BuildStartupFailureMessage,
+            primary).RunAsync();
+
+        Assert.Null(messages.LastMessage);
+        Assert.Equal(AppStartupStatus.Canceled, result.Status);
+        Assert.Equal(1, Volatile.Read(ref requests));
     }
 
     [Fact]
@@ -361,8 +403,8 @@ public class AppLifecycleTests : IDisposable
             messageBoxService,
             () => cleanupCallCount++,
             App.BuildStartupFailureMessage,
-            recoveryCoordinator,
-            appInstanceCoordinator).RunAsync();
+            appInstanceCoordinator,
+            recoveryCoordinator).RunAsync();
 
         Assert.Equal(AppStartupStatus.Started, result.Status);
         Assert.Equal(1, appInstanceCoordinator.CallCount);
