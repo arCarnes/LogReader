@@ -8,6 +8,8 @@ using LogReader.Core.Models;
 
 public sealed class McpHelpTests
 {
+    private readonly string _testRoot = Path.Combine(Path.GetTempPath(), $"WeezTail Help Tests {Guid.NewGuid():N}");
+
     [Theory]
     [InlineData(@"C:\Shared Apps\WeezTail", true)]
     [InlineData(@"C:\Shared Apps\WeezTail", false)]
@@ -38,7 +40,7 @@ public sealed class McpHelpTests
     [InlineData("other", "1.2.3", true)]
     public void ServerLocationResolver_NonSharedLayoutKeepsSiblingExecutable(string parent, string leaf, bool hasPointer)
     {
-        var directory = Path.Combine(Path.GetTempPath(), "WeezTail Help Tests", parent, leaf);
+        var directory = Path.Combine(_testRoot, parent, leaf);
         var location = McpServerLocationResolver.ResolvePackaged(directory, _ => hasPointer);
         Assert.Equal(Path.Combine(directory, "WeezTail.Mcp.exe"), location.ExecutablePath);
         Assert.Equal("Available beside WeezTail", location.AvailableStatusText);
@@ -48,7 +50,7 @@ public sealed class McpHelpTests
     [Fact]
     public void PresentationBuilder_ResolvesSiblingExecutableAndAvailableState()
     {
-        var baseDirectory = Path.Combine(Path.GetTempPath(), "WeezTail Help Tests", "app");
+        var baseDirectory = Path.Combine(_testRoot, "app");
         var expectedPath = Path.GetFullPath(Path.Combine(baseDirectory, "WeezTail.Mcp.exe"));
         var serverLocation = McpServerLocationResolver.ResolvePackaged(baseDirectory);
 
@@ -68,8 +70,7 @@ public sealed class McpHelpTests
     public void ServerLocationResolver_ResolvesMcpProjectDebugOutput()
     {
         var appBaseDirectory = Path.Combine(
-            Path.GetTempPath(),
-            "WeezTail Help Tests",
+            _testRoot,
             "LogReader.App",
             "bin",
             "Debug",
@@ -97,8 +98,7 @@ public sealed class McpHelpTests
     public void ServerLocationResolver_UsesConfigurationAppropriateLocation()
     {
         var appBaseDirectory = Path.Combine(
-            Path.GetTempPath(),
-            "WeezTail Help Tests",
+            _testRoot,
             "LogReader.App",
             "bin",
             "Debug",

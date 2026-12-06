@@ -2,6 +2,7 @@ namespace LogReader.Tests;
 
 using LogReader.App.Services;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public sealed class SingleInstanceCoordinatorTests : IDisposable
 {
     public void Dispose()

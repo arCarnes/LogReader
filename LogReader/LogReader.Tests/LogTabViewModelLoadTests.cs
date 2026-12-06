@@ -13,6 +13,7 @@ using LogReader.Infrastructure.Services;
 /// <summary>
 /// Tests for LoadAsync cancellation/restart race (#1) and encoding change during load (#2).
 /// </summary>
+[Collection(nameof(ExclusiveTestCollection))]
 public class LogTabViewModelLoadTests : IDisposable
 {
     private readonly string _testRoot = Path.Combine(
@@ -35,75 +36,39 @@ public class LogTabViewModelLoadTests : IDisposable
 
     // ─── Stub ─────────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// BuildIndexAsync blocks for <paramref name="delayMs"/> ms (cancellation-aware).
-    /// Signals <see cref="FirstBuildStarted"/> as soon as the first call enters BuildIndexAsync.
-    /// </summary>
-    private class DelayedBuildStub : ILogReaderService
+    private sealed class GatedBuildStub : ILogReaderService
     {
-        private readonly int _delayMs;
         private int _callCount;
-        private readonly TaskCompletionSource<bool> _firstBuildStarted = new();
+        private int _lastEncoding = (int)FileEncoding.Utf8;
 
-        public int CallCount => _callCount;
-        public FileEncoding LastEncoding { get; private set; } = FileEncoding.Utf8;
-        public Task FirstBuildStarted => _firstBuildStarted.Task;
-
-        public DelayedBuildStub(int delayMs = 50) => _delayMs = delayMs;
+        public int CallCount => Volatile.Read(ref _callCount);
+        public FileEncoding LastEncoding => (FileEncoding)Volatile.Read(ref _lastEncoding);
+        public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FirstCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseSecond { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task<LineIndex> BuildIndexAsync(string filePath, FileEncoding encoding, CancellationToken ct = default)
         {
-            Interlocked.Increment(ref _callCount);
-            LastEncoding = encoding;
-            _firstBuildStarted.TrySetResult(true); // fires on first call; no-op on subsequent
-
-            await Task.Delay(_delayMs, ct); // throws OperationCanceledException if ct is cancelled
-
-            var index = new LineIndex { FilePath = filePath, FileSize = 100 };
-            index.LineOffsets.Add(0L);
-            return index;
-        }
-
-        public Task<LineIndex> UpdateIndexAsync(string filePath, LineIndex existingIndex, FileEncoding encoding, CancellationToken ct = default)
-            => Task.FromResult(existingIndex);
-
-        public Task<IReadOnlyList<string>> ReadLinesAsync(string filePath, LineIndex index, int startLine, int count, FileEncoding encoding, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<string>>(new List<string> { "line 1" });
-
-        public Task<string> ReadLineAsync(string filePath, LineIndex index, int lineNumber, FileEncoding encoding, CancellationToken ct = default)
-            => Task.FromResult("line 1");
-    }
-
-    private sealed class RestartingEncodingBuildStub : ILogReaderService
-    {
-        private int _callCount;
-        private readonly TaskCompletionSource<bool> _firstBuildStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource<bool> _secondBuildCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public int CallCount => _callCount;
-
-        public FileEncoding LastEncoding { get; private set; } = FileEncoding.Utf8;
-
-        public Task FirstBuildStarted => _firstBuildStarted.Task;
-
-        public Task SecondBuildCompleted => _secondBuildCompleted.Task;
-
-        public async Task<LineIndex> BuildIndexAsync(string filePath, FileEncoding encoding, CancellationToken ct = default)
-        {
-            var callNumber = Interlocked.Increment(ref _callCount);
-            LastEncoding = encoding;
-
-            if (callNumber == 1)
+            var call = Interlocked.Increment(ref _callCount);
+            Volatile.Write(ref _lastEncoding, (int)encoding);
+            if (call == 1)
             {
-                _firstBuildStarted.TrySetResult(true);
-                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                using var registration = ct.Register(() => FirstCancelled.TrySetResult());
+                FirstStarted.TrySetResult();
+                // Model a reader that finishes an obsolete build even after cancellation.
+                await ReleaseFirst.Task;
+            }
+            else
+            {
+                SecondStarted.TrySetResult();
+                await ReleaseSecond.Task.WaitAsync(ct);
             }
 
-            var index = new LineIndex { FilePath = filePath, FileSize = 100 };
-            index.LineOffsets.Add(0L);
-            if (callNumber >= 2)
-                _secondBuildCompleted.TrySetResult(true);
-
+            var index = new LineIndex { FilePath = filePath, FileSize = call * 100 };
+            for (var line = 0; line < call; line++)
+                index.LineOffsets.Add(line * 100L);
             return index;
         }
 
@@ -111,10 +76,11 @@ public class LogTabViewModelLoadTests : IDisposable
             => Task.FromResult(existingIndex);
 
         public Task<IReadOnlyList<string>> ReadLinesAsync(string filePath, LineIndex index, int startLine, int count, FileEncoding encoding, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<string>>(new List<string> { "line 1" });
+            => Task.FromResult<IReadOnlyList<string>>(Enumerable.Range(startLine, Math.Min(count, index.LineCount - startLine))
+                .Select(line => $"build {index.LineCount}, line {line + 1}").ToArray());
 
         public Task<string> ReadLineAsync(string filePath, LineIndex index, int lineNumber, FileEncoding encoding, CancellationToken ct = default)
-            => Task.FromResult("line 1");
+            => Task.FromResult($"build {index.LineCount}, line {lineNumber + 1}");
     }
 
     private sealed class BlockingViewportReadStub : ILogReaderService
@@ -236,101 +202,129 @@ public class LogTabViewModelLoadTests : IDisposable
             => Task.FromResult("line 1");
     }
 
-    private static LogTabViewModel CreateTab(ILogReaderService stub) =>
-        new("test-id", @"C:\test\file.log", stub, new StubFileTailService(), new FileEncodingDetectionService(), new AppSettings());
+    private LogTabViewModel CreateTab(ILogReaderService stub) =>
+        new("test-id", Path.Combine(_testRoot, "file.log"), stub, new StubFileTailService(), new FileEncodingDetectionService(), new AppSettings());
 
     // ─── #1 Load cancellation race ────────────────────────────────────────────
 
     [Fact]
-    public async Task LoadAsync_CalledTwice_SecondCancelsFirst_NoErrorStatus()
-    {
-        var stub = new DelayedBuildStub(delayMs: 50);
-        var tab = CreateTab(stub);
-
-        var t1 = tab.LoadAsync();
-        await stub.FirstBuildStarted;
-        var t2 = tab.LoadAsync(); // cancels t1
-        await Task.WhenAll(t1, t2);
-
-        Assert.DoesNotContain("Error", tab.StatusText);
-        Assert.True(tab.TotalLines > 0);
-        Assert.Equal(2, stub.CallCount); // both build attempts were made
-    }
-
-    [Fact]
-    public async Task LoadAsync_CalledTwice_IsLoadingFalseAfterCompletion()
-    {
-        var stub = new DelayedBuildStub(delayMs: 50);
-        var tab = CreateTab(stub);
-
-        var t1 = tab.LoadAsync();
-        var t2 = tab.LoadAsync();
-        await Task.WhenAll(t1, t2);
-
-        Assert.False(tab.IsLoading);
-    }
-
-    [Fact]
-    public async Task LoadAsync_CalledTwice_OnlyFinalResultKept()
-    {
-        await WpfTestHost.RunAsync(async () =>
+    public Task LoadAsync_CalledTwice_SecondCancelsFirst_NoErrorStatus()
+        => RunOverlappingLoadsAsync(completeSupersededFirst: false, tab =>
         {
-            // Both builds return identical data in the stub, so we verify
-            // that the tab ended up in a consistent loaded state — not a half-built one.
-            var stub = new DelayedBuildStub(delayMs: 50);
-            var tab = CreateTab(stub);
-
-            var t1 = tab.LoadAsync();
-            var t2 = tab.LoadAsync();
-            await Task.WhenAll(t1, t2);
-            Assert.True(tab.VisibleLines.Count > 0, $"Calls={stub.CallCount}, Lines={tab.TotalLines}, Loading={tab.IsLoading}, Error={tab.HasLoadError}, Status={tab.StatusText}, Index={tab.ActiveSession.DebugLineIndex?.LineCount}, Visible={tab.VisibleLines.Count}");
-
-            Assert.False(tab.IsLoading);
+            Assert.DoesNotContain("Error", tab.StatusText);
             Assert.True(tab.TotalLines > 0);
-            Assert.NotNull(tab.VisibleLines); // collection exists and was populated
-            Assert.NotEmpty(tab.VisibleLines);
         });
-    }
+
+    [Fact]
+    public Task LoadAsync_CalledTwice_IsLoadingFalseAfterCompletion()
+        => RunOverlappingLoadsAsync(completeSupersededFirst: true, tab => Assert.False(tab.IsLoading));
+
+    [Fact]
+    public Task LoadAsync_CalledTwice_OnlyFinalResultKept()
+        => RunOverlappingLoadsAsync(completeSupersededFirst: false, tab =>
+        {
+            Assert.False(tab.IsLoading);
+            Assert.Equal(2, tab.TotalLines);
+            Assert.Equal(new[] { "build 2, line 1", "build 2, line 2" }, tab.VisibleLines.Select(line => line.Text));
+        });
+
+    private Task RunOverlappingLoadsAsync(bool completeSupersededFirst, Action<LogTabViewModel> verify)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var stub = new GatedBuildStub();
+            var tab = CreateTab(stub);
+            var session = tab.ActiveSession;
+            Task first = Task.CompletedTask, second = Task.CompletedTask;
+            try
+            {
+                first = tab.LoadAsync();
+                await stub.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                second = tab.LoadAsync();
+                await stub.SecondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await stub.FirstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(first.IsCompleted);
+                if (completeSupersededFirst)
+                {
+                    stub.ReleaseFirst.TrySetResult();
+                    await first.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.True(tab.IsLoading);
+                }
+
+                stub.ReleaseSecond.TrySetResult();
+                await second.WaitAsync(TimeSpan.FromSeconds(5));
+                stub.ReleaseFirst.TrySetResult();
+                await first.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(2, stub.CallCount);
+                verify(tab);
+            }
+            finally
+            {
+                stub.ReleaseFirst.TrySetResult();
+                stub.ReleaseSecond.TrySetResult();
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(first, second, session.ShutdownTask));
+            }
+        });
 
     // ─── #2 Encoding change during initial load ───────────────────────────────
 
     [Fact]
-    public async Task OnEncodingChanged_WhileLoading_RestartsWithNewEncoding()
-    {
-        var stub = new RestartingEncodingBuildStub();
-        var tab = CreateTab(stub);
+    public Task OnEncodingChanged_WhileLoading_RestartsWithNewEncoding()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var stub = new GatedBuildStub();
+            var tab = CreateTab(stub);
+            var initialSession = tab.ActiveSession;
+            var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnViewportChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+            {
+                if (tab.VisibleLines.Count == 2)
+                    published.TrySetResult();
+            }
 
-        // Watch for IsLoading transitioning to false — this fires when the second load finishes.
-        var t1 = tab.LoadAsync();
-        await stub.FirstBuildStarted; // first BuildIndexAsync is definitely running
+            tab.VisibleLines.CollectionChanged += OnViewportChanged;
+            Task initial = Task.CompletedTask;
+            try
+            {
+                initial = tab.LoadAsync();
+                await stub.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                tab.Encoding = FileEncoding.Utf16;
+                await stub.SecondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await stub.FirstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                stub.ReleaseSecond.TrySetResult();
+                await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                stub.ReleaseFirst.TrySetResult();
+                await initial.WaitAsync(TimeSpan.FromSeconds(5));
 
-        tab.Encoding = FileEncoding.Utf16; // OnEncodingChanged → cancels t1, starts second load
-
-        await t1; // t1 completes quickly (first build cancelled)
-        await stub.SecondBuildCompleted.WaitAsync(TimeSpan.FromSeconds(5));
-        await WaitForAsync(() => stub.CallCount >= 2 && stub.LastEncoding == FileEncoding.Utf16 && tab.TotalLines > 0);
-
-        Assert.DoesNotContain("Error", tab.StatusText);
-        Assert.Equal(FileEncoding.Utf16, stub.LastEncoding); // index rebuilt with the new encoding
-        Assert.True(tab.TotalLines > 0);
-    }
+                Assert.DoesNotContain("Error", tab.StatusText);
+                Assert.Equal(2, stub.CallCount);
+                Assert.Equal(FileEncoding.Utf16, stub.LastEncoding);
+                Assert.Equal(2, tab.TotalLines);
+            }
+            finally
+            {
+                tab.VisibleLines.CollectionChanged -= OnViewportChanged;
+                stub.ReleaseFirst.TrySetResult();
+                stub.ReleaseSecond.TrySetResult();
+                var activeSession = tab.ActiveSession;
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(initial, initialSession.ShutdownTask, activeSession.ShutdownTask));
+            }
+        });
 
     [Fact]
-    public async Task OnEncodingChanged_BeforeAnyLoad_IsIgnored()
-    {
-        // Guard: _lineIndex == null && !IsLoading → OnEncodingChanged should no-op.
-        var stub = new DelayedBuildStub(delayMs: 50);
-        var tab = CreateTab(stub);
+    public Task OnEncodingChanged_BeforeAnyLoad_IsIgnored()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var stub = new StubLogReaderService();
+            using var tab = CreateTab(stub);
 
-        // Change encoding without ever calling LoadAsync
-        tab.Encoding = FileEncoding.Utf16;
+            tab.Encoding = FileEncoding.Utf16;
+            await WpfTestHost.FlushAsync();
 
-        // Give any fire-and-forget a chance to start
-        await Task.Delay(100);
-
-        Assert.Equal(0, stub.CallCount); // no build should have been triggered
-        Assert.False(tab.IsLoading);
-    }
+            Assert.Equal(0, stub.BuildIndexCallCount);
+            Assert.False(tab.IsLoading);
+        });
 
     [Fact]
     public async Task EncodingDisplayLabel_AutoMode_ShowsResolvedUtf8BeforeAndAfterLoad()
@@ -414,23 +408,28 @@ public class LogTabViewModelLoadTests : IDisposable
     }
 
     [Fact]
-    public async Task Dispose_DuringInFlightViewportRead_DoesNotBlock()
+    public Task Dispose_DuringInFlightViewportRead_DoesNotBlock() => WpfTestHost.RunAsync(async () =>
     {
         var stub = new BlockingViewportReadStub();
         var tab = CreateTab(stub);
-
+        var session = tab.ActiveSession;
         var loadTask = tab.LoadAsync();
-        await stub.ReadStarted.WaitAsync(TimeSpan.FromSeconds(5));
+        Task disposeTask = Task.CompletedTask;
+        try
+        {
+            await stub.ReadStarted.WaitAsync(TimeSpan.FromSeconds(5));
+            disposeTask = Task.Run(tab.Dispose);
+            var completedQuickly = await Task.WhenAny(disposeTask, Task.Delay(500)) == disposeTask;
 
-        var disposeTask = Task.Run(tab.Dispose);
-        var completedQuickly = await Task.WhenAny(disposeTask, Task.Delay(500)) == disposeTask;
-
-        stub.ReleaseRead();
-        try { await loadTask; } catch { }
-        await disposeTask;
-
-        Assert.True(completedQuickly, "Dispose blocked while viewport read was in-flight.");
-    }
+            Assert.True(completedQuickly, "Dispose blocked while viewport read was in-flight.");
+        }
+        finally
+        {
+            stub.ReleaseRead();
+            tab.Dispose();
+            await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(loadTask, disposeTask, session.ShutdownTask));
+        }
+    });
 
     [Fact]
     public async Task Dispose_SchedulesLineIndexCleanup_WhenLockIsTemporarilyHeld()
@@ -465,32 +464,44 @@ public class LogTabViewModelLoadTests : IDisposable
     }
 
     [Fact]
-    public async Task BeginShutdown_CancelsLoad_PreventsTailResume_AndSuppressesTailErrors()
-    {
-        var stub = new DelayedBuildStub(delayMs: 1000);
-        var tailService = new StubFileTailService();
-        var tab = new LogTabViewModel("test-id", @"C:\test\file.log", stub, tailService, new FileEncodingDetectionService(), new AppSettings());
+    public Task BeginShutdown_CancelsLoad_PreventsTailResume_AndSuppressesTailErrors()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var stub = new GatedBuildStub();
+            var tailService = new StubFileTailService();
+            var tab = new LogTabViewModel("test-id", Path.Combine(_testRoot, "file.log"), stub, tailService, new FileEncodingDetectionService(), new AppSettings());
+            var session = tab.ActiveSession;
+            var load = tab.LoadAsync();
+            try
+            {
+                await stub.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        var loadTask = tab.LoadAsync();
-        await stub.FirstBuildStarted.WaitAsync(TimeSpan.FromSeconds(5));
+                var stopwatch = Stopwatch.StartNew();
+                tab.BeginShutdown();
+                await stub.FirstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                stub.ReleaseFirst.TrySetResult();
+                await load.WaitAsync(TimeSpan.FromSeconds(5));
+                stopwatch.Stop();
 
-        var stopwatch = Stopwatch.StartNew();
-        tab.BeginShutdown();
-        await loadTask.WaitAsync(TimeSpan.FromSeconds(5));
-        stopwatch.Stop();
+                tab.StatusText = "Closing";
+                tab.ApplyVisibleTailingMode(pollingIntervalMs: 250);
+                tailService.RaiseTailError(tab.FilePath, "ignored after shutdown");
+                await WpfTestHost.FlushAsync();
 
-        tab.StatusText = "Closing";
-        tab.ApplyVisibleTailingMode(pollingIntervalMs: 250);
-        await Task.Delay(100);
-        tailService.RaiseTailError(tab.FilePath, "ignored after shutdown");
-
-        Assert.True(tab.IsShuttingDown);
-        Assert.False(tab.IsLoading);
-        Assert.True(tab.IsSuspended);
-        Assert.Equal(0, tailService.StartCallCount);
-        Assert.Equal("Closing", tab.StatusText);
-        Assert.InRange(stopwatch.ElapsedMilliseconds, 0, 500);
-    }
+                Assert.True(tab.IsShuttingDown);
+                Assert.False(tab.IsLoading);
+                Assert.True(tab.IsSuspended);
+                Assert.Equal(0, tailService.StartCallCount);
+                Assert.Equal("Closing", tab.StatusText);
+                Assert.InRange(stopwatch.ElapsedMilliseconds, 0, 500);
+            }
+            finally
+            {
+                stub.ReleaseFirst.TrySetResult();
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(load, session.ShutdownTask));
+            }
+        });
 
     [Fact]
     public async Task TailErrorEvent_SetsSuspendedStatus()

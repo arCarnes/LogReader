@@ -35,21 +35,33 @@ internal sealed partial class DashboardOpenCoordinator
         => RunDashboardTransitionAsync(dashboardId, () => Task.CompletedTask);
 
     public bool IsCurrentDashboardTransition(string dashboardId, long revision)
-        => _dashboardTransitionRevisions.GetValueOrDefault(dashboardId) == revision;
+        => GetDashboardTransitionRevision(dashboardId) == revision;
+
+    public long GetDashboardTransitionRevision(string dashboardId)
+        => _dashboardTransitionRevisions.GetValueOrDefault(dashboardId);
+
+    public bool HasPendingExclusiveDashboardTransition(string dashboardId)
+        => _dashboardTransitions.GetValueOrDefault(dashboardId)?.PendingExclusiveCount > 0;
 
     public async Task<long> RunDashboardTransitionAsync(
-        string dashboardId, Func<Task> transitionAsync, Func<string, bool>? supersededPath = null)
+        string dashboardId, Func<Task> transitionAsync, Func<string, bool>? supersededPath = null, Func<bool>? isCurrent = null)
     {
-        var revision = ++_nextDashboardTransitionRevision;
-        _dashboardTransitionRevisions[dashboardId] = revision;
+        var exclusive = supersededPath == null;
+        var revision = GetDashboardTransitionRevision(dashboardId);
+        if (exclusive)
+            _dashboardTransitionRevisions[dashboardId] = revision = ++_nextDashboardTransitionRevision;
         if (!_dashboardTransitions.TryGetValue(dashboardId, out var transition))
             _dashboardTransitions.Add(dashboardId, transition = new DashboardTransition());
         transition.PendingCount++;
+        if (exclusive)
+            transition.PendingExclusiveCount++;
         try
         {
             await transition.Gate.WaitAsync();
             try
             {
+                if (isCurrent?.Invoke() == false)
+                    return revision;
                 await CancelDashboardLoadAndWaitCoreAsync(dashboardId, supersededPath);
                 // Once stale opens drain, individual current paths can load during rollover.
                 transition.SupersededPath = supersededPath;
@@ -63,6 +75,8 @@ internal sealed partial class DashboardOpenCoordinator
         }
         finally
         {
+            if (exclusive)
+                transition.PendingExclusiveCount--;
             if (--transition.PendingCount == 0)
             {
                 _dashboardTransitions.Remove(dashboardId);
@@ -265,7 +279,8 @@ internal sealed partial class DashboardOpenCoordinator
                 return;
             if (succeeded) cycle.ReadyCount++; else cycle.FailedCount++;
             cycle.SettledCount++;
-            PublishCycle(cycle);
+            // A first completed file may be the only progress while another location is stalled.
+            PublishCycle(cycle, force: cycle.SettledCount == 1);
         }
 
         async Task FinishFileAsync(TabWorkspaceService.PreparedTabOpen prepared, CancellationToken memberCt, Func<bool> supersededByRollover)
@@ -356,6 +371,7 @@ internal sealed partial class DashboardOpenCoordinator
         public SemaphoreSlim Gate { get; } = new(1, 1);
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int PendingCount { get; set; }
+        public int PendingExclusiveCount { get; set; }
         public Func<string, bool>? SupersededPath { get; set; }
     }
 

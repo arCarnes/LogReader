@@ -6,26 +6,40 @@ using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public class LogTabViewModelTailViewportTests
 {
     private sealed class RecordingAppendableLogReader : ILogReaderService
     {
         private readonly List<string> _lines;
+        private readonly object _gate = new();
+        private readonly List<(int StartLine, int Count)> _readLinesRequests = new();
+        private int _readLineCallCount;
 
         public RecordingAppendableLogReader(IEnumerable<string> initialLines)
         {
             _lines = initialLines.ToList();
         }
 
-        public List<(int StartLine, int Count)> ReadLinesRequests { get; } = new();
-        public int ReadLineCallCount { get; private set; }
+        public IReadOnlyList<(int StartLine, int Count)> ReadLinesRequests
+        {
+            get { lock (_gate) return _readLinesRequests.ToArray(); }
+        }
 
-        public void AppendLine(string line) => _lines.Add(line);
+        public int ReadLineCallCount => Volatile.Read(ref _readLineCallCount);
+
+        public void AppendLine(string line)
+        {
+            lock (_gate) _lines.Add(line);
+        }
 
         public void ReplaceLines(IEnumerable<string> lines)
         {
-            _lines.Clear();
-            _lines.AddRange(lines);
+            lock (_gate)
+            {
+                _lines.Clear();
+                _lines.AddRange(lines);
+            }
         }
 
         public Task<LineIndex> BuildIndexAsync(string filePath, FileEncoding encoding, CancellationToken ct = default)
@@ -54,31 +68,33 @@ public class LogTabViewModelTailViewportTests
             FileEncoding encoding,
             CancellationToken ct = default)
         {
-            ReadLinesRequests.Add((startLine, count));
-            var boundedStart = Math.Max(0, startLine);
-            var boundedCount = Math.Max(0, Math.Min(count, _lines.Count - boundedStart));
-            var slice = _lines.Skip(boundedStart).Take(boundedCount).ToList();
-            return Task.FromResult<IReadOnlyList<string>>(slice);
+            lock (_gate)
+            {
+                _readLinesRequests.Add((startLine, count));
+                return Task.FromResult<IReadOnlyList<string>>(_lines.Skip(Math.Max(0, startLine)).Take(count).ToArray());
+            }
         }
 
         public Task<string> ReadLineAsync(string filePath, LineIndex index, int lineNumber, FileEncoding encoding, CancellationToken ct = default)
         {
-            ReadLineCallCount++;
-            if (lineNumber < 0 || lineNumber >= _lines.Count)
-                return Task.FromResult(string.Empty);
-
-            return Task.FromResult(_lines[lineNumber]);
+            lock (_gate)
+            {
+                Interlocked.Increment(ref _readLineCallCount);
+                return Task.FromResult(lineNumber >= 0 && lineNumber < _lines.Count ? _lines[lineNumber] : string.Empty);
+            }
         }
 
         private LineIndex CreateIndex(string filePath)
         {
+            int lineCount;
+            lock (_gate) lineCount = _lines.Count;
             var index = new LineIndex
             {
                 FilePath = filePath,
-                FileSize = _lines.Count * 100
+                FileSize = lineCount * 100
             };
 
-            for (var i = 0; i < _lines.Count; i++)
+            for (var i = 0; i < lineCount; i++)
                 index.LineOffsets.Add(i * 100L);
 
             return index;

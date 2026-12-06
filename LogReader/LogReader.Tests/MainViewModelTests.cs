@@ -32,6 +32,7 @@ public class MainViewModelTests : IDisposable
         "WeezTailMainViewModelTests_" + Guid.NewGuid().ToString("N")[..8]);
     private readonly IDisposable _appPathsScope;
     private readonly List<MainViewModel> _createdViewModels = new();
+    private bool _preserveTestRoot;
 
     public MainViewModelTests()
     {
@@ -45,7 +46,7 @@ public class MainViewModelTests : IDisposable
 
         _appPathsScope.Dispose();
 
-        if (Directory.Exists(_testRoot))
+        if (!_preserveTestRoot && Directory.Exists(_testRoot))
         {
             Directory.Delete(_testRoot, true);
         }
@@ -53,34 +54,47 @@ public class MainViewModelTests : IDisposable
 
     // ─── Stubs (test-specific — shared stubs are in LogReader.Testing/Stubs.cs) ────────────────
 
-    private class RecordingSearchService : ISearchService
+    private sealed class RecordingSearchService : ISearchService
     {
         public SearchResult NextResult { get; set; } = new();
         public IReadOnlyList<SearchResult> NextResults { get; set; } = Array.Empty<SearchResult>();
-        public int SearchFileCallCount { get; private set; }
-        public int SearchFilesCallCount { get; private set; }
-        public SearchRequest? LastSearchFileRequest { get; private set; }
-        public SearchRequest? LastSearchFilesRequest { get; private set; }
-        public IDictionary<string, FileEncoding>? LastSearchFilesEncodings { get; private set; }
+        private int _searchFileCallCount;
+        private int _searchFilesCallCount;
+        private SearchRequest? _lastSearchFileRequest;
+        private (SearchRequest Request, IDictionary<string, FileEncoding> Encodings)? _lastSearchFilesCall;
+        private readonly object _searchFilesGate = new();
+
+        public int SearchFileCallCount => Volatile.Read(ref _searchFileCallCount);
+        public int SearchFilesCallCount => Volatile.Read(ref _searchFilesCallCount);
+        public SearchRequest? LastSearchFileRequest => Volatile.Read(ref _lastSearchFileRequest);
+        public SearchRequest? LastSearchFilesRequest
+        {
+            get { lock (_searchFilesGate) return _lastSearchFilesCall?.Request; }
+        }
+        public IDictionary<string, FileEncoding>? LastSearchFilesEncodings
+        {
+            get { lock (_searchFilesGate) return _lastSearchFilesCall?.Encodings; }
+        }
         public Func<string, SearchRequest, FileEncoding, CancellationToken, Task<SearchResult>>? SearchFileAsyncHandler { get; set; }
         public Func<SearchRequest, IDictionary<string, FileEncoding>, CancellationToken, Task<IReadOnlyList<SearchResult>>>? SearchFilesAsyncHandler { get; set; }
 
         public Task<SearchResult> SearchFileAsync(string filePath, SearchRequest request, FileEncoding encoding, CancellationToken ct = default)
         {
-            SearchFileCallCount++;
-            LastSearchFileRequest = request.Clone();
-            if (SearchFileAsyncHandler != null)
-                return SearchFileAsyncHandler(filePath, request, encoding, ct);
+            Volatile.Write(ref _lastSearchFileRequest, request.Clone());
+            Interlocked.Increment(ref _searchFileCallCount);
+            if (SearchFileAsyncHandler is { } handler)
+                return handler(filePath, request, encoding, ct);
 
+            var result = NextResult;
             return Task.FromResult(new SearchResult
             {
-                FilePath = NextResult.FilePath,
-                Hits = NextResult.Hits.ToList(),
-                Error = NextResult.Error,
-                HasParseableTimestamps = NextResult.HasParseableTimestamps,
-                HitLimitExceeded = NextResult.HitLimitExceeded,
-                GenerationEvidence = NextResult.GenerationEvidence,
-                EvaluatedThroughLine = NextResult.EvaluatedThroughLine
+                FilePath = result.FilePath,
+                Hits = result.Hits.ToList(),
+                Error = result.Error,
+                HasParseableTimestamps = result.HasParseableTimestamps,
+                HitLimitExceeded = result.HitLimitExceeded,
+                GenerationEvidence = result.GenerationEvidence,
+                EvaluatedThroughLine = result.EvaluatedThroughLine
             });
         }
 
@@ -94,11 +108,12 @@ public class MainViewModelTests : IDisposable
 
         public Task<IReadOnlyList<SearchResult>> SearchFilesAsync(SearchRequest request, IDictionary<string, FileEncoding> fileEncodings, CancellationToken ct = default)
         {
-            SearchFilesCallCount++;
-            LastSearchFilesRequest = request.Clone();
-            LastSearchFilesEncodings = new Dictionary<string, FileEncoding>(fileEncodings, StringComparer.OrdinalIgnoreCase);
-            if (SearchFilesAsyncHandler != null)
-                return SearchFilesAsyncHandler(request, fileEncodings, ct);
+            var encodings = new Dictionary<string, FileEncoding>(fileEncodings, StringComparer.OrdinalIgnoreCase);
+            lock (_searchFilesGate)
+                _lastSearchFilesCall = (request.Clone(), encodings);
+            Interlocked.Increment(ref _searchFilesCallCount);
+            if (SearchFilesAsyncHandler is { } handler)
+                return handler(request, fileEncodings, ct);
 
             return Task.FromResult<IReadOnlyList<SearchResult>>(NextResults
                 .Select(result => new SearchResult
@@ -1551,6 +1566,21 @@ public class MainViewModelTests : IDisposable
         Assert.All(eventThreads, threadId => Assert.Equal(originThreadId, threadId));
     }
 
+    private Task RunDashboardModifierTestAsync(Func<Task> action)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            try { await action(); }
+            finally
+            {
+                _preserveTestRoot = true;
+                foreach (var viewModel in _createdViewModels.AsEnumerable().Reverse())
+                    viewModel.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(_createdViewModels.Select(vm => vm.ShutdownTask)));
+                _createdViewModels.Clear();
+                _preserveTestRoot = false;
+            }
+        });
+
     private async Task<(MainViewModel Vm, LogGroupViewModel Dashboard, GroupFileMemberViewModel Member)> ApplyDashboardModifierForSingleFileAsync(
         string basePath,
         string findPattern,
@@ -1583,8 +1613,8 @@ public class MainViewModelTests : IDisposable
                 ReplacePattern = replacePattern
             });
 
-        await WaitForConditionAsync(() => dashboard.MemberFiles.Count == 1);
-        return (vm, dashboard, dashboard.MemberFiles[0]);
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
+        return (vm, dashboard, Assert.Single(dashboard.MemberFiles));
     }
 
     [Fact]
@@ -1977,7 +2007,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task ApplyDashboardModifierAsync_UsesEffectivePathsForDisplayAndScope()
+    public Task ApplyDashboardModifierAsync_UsesEffectivePathsForDisplayAndScope() => RunDashboardModifierTestAsync(async () =>
     {
         Directory.CreateDirectory(_testRoot);
         var targetDate = DateTime.Today.AddDays(-1);
@@ -2011,14 +2041,15 @@ public class MainViewModelTests : IDisposable
                 FindPattern = ".log",
                 ReplacePattern = ".log{yyyyMMdd}"
             });
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
 
         Assert.Equal("Dashboard [T-1]", dashboard.DisplayName);
         Assert.Contains(dashboard.MemberFiles, member => string.Equals(member.FilePath, effectivePath, StringComparison.OrdinalIgnoreCase));
         Assert.Contains(vm.FilteredTabs, tab => string.Equals(tab.FilePath, effectivePath, StringComparison.OrdinalIgnoreCase));
-    }
+    });
 
     [Fact]
-    public async Task ApplyDashboardModifierAsync_WithOrderedPatterns_FallsBackToNextExistingMatch()
+    public Task ApplyDashboardModifierAsync_WithOrderedPatterns_FallsBackToNextExistingMatch() => RunDashboardModifierTestAsync(async () =>
     {
         Directory.CreateDirectory(_testRoot);
         var targetDate = DateTime.Today.AddDays(-1);
@@ -2065,23 +2096,21 @@ public class MainViewModelTests : IDisposable
                 }
             });
 
-        await WaitForConditionAsync(() =>
-            dashboard.MemberFiles.Count == 1 &&
-            string.Equals(dashboard.MemberFiles[0].FilePath, secondCandidate, StringComparison.OrdinalIgnoreCase) &&
-            vm.FilteredTabs.Count() == 1 &&
-            string.Equals(vm.FilteredTabs.Single().FilePath, secondCandidate, StringComparison.OrdinalIgnoreCase));
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
 
         var memberPaths = dashboard.MemberFiles.Select(member => member.FilePath).ToArray();
         var filteredTabPaths = vm.FilteredTabs.Select(tab => tab.FilePath).ToArray();
+        Assert.Single(memberPaths);
+        Assert.Single(filteredTabPaths);
         Assert.DoesNotContain(memberPaths, path => string.Equals(path, firstCandidate, StringComparison.OrdinalIgnoreCase));
         Assert.Contains(memberPaths, path => string.Equals(path, secondCandidate, StringComparison.OrdinalIgnoreCase));
         Assert.Contains(filteredTabPaths, path => string.Equals(path, secondCandidate, StringComparison.OrdinalIgnoreCase));
-    }
+    });
 
     [Fact]
     public async Task ApplyDashboardModifierAsync_ResolvesCommonDateShiftFormatsFromUndatedBasePath()
     {
-        await WpfTestHost.RunAsync(async () =>
+        await RunDashboardModifierTestAsync(async () =>
         {
             var targetDate = DateTime.Today.AddDays(-1);
             var cases = new (string Name, string FindPattern, string ReplacePattern, Func<string, DateTime, string> ExpectedPathFactory)[]
@@ -2118,23 +2147,24 @@ public class MainViewModelTests : IDisposable
                     testCase.FindPattern,
                     testCase.ReplacePattern);
 
-                using (vm)
+                try
                 {
-                    await WaitForConditionAsync(() =>
-                        vm.FilteredTabs.Count() == 1 &&
-                        string.Equals(vm.FilteredTabs.Single().FilePath, expectedPath, StringComparison.OrdinalIgnoreCase));
-
                     Assert.Equal("Dashboard [T-1]", dashboard.DisplayName);
                     Assert.False(member.HasError, testCase.Name);
                     Assert.Equal(expectedPath, member.FilePath, ignoreCase: true);
                     Assert.Equal(expectedPath, vm.FilteredTabs.Single().FilePath, ignoreCase: true);
+                }
+                finally
+                {
+                    vm.Dispose();
+                    await WpfTestHost.DrainOwnedWorkAsync(vm.ShutdownTask);
                 }
             }
         });
     }
 
     [Fact]
-    public async Task ApplyDashboardModifierAsync_WithTimeTokens_TargetsMidnightAndMissesNonMidnightArchive()
+    public Task ApplyDashboardModifierAsync_WithTimeTokens_TargetsMidnightAndMissesNonMidnightArchive() => RunDashboardModifierTestAsync(async () =>
     {
         var targetDate = DateTime.Today.AddDays(-1);
         var caseRoot = Path.Combine(_testRoot, "date-shift-time-tokens");
@@ -2145,21 +2175,19 @@ public class MainViewModelTests : IDisposable
         await File.WriteAllTextAsync(basePath, "base");
         await File.WriteAllTextAsync(existingArchivePath, "effective");
 
-        var (vm, dashboard, member) = await ApplyDashboardModifierForSingleFileAsync(
+        var (_, dashboard, member) = await ApplyDashboardModifierForSingleFileAsync(
             basePath,
             ".log",
             "-{yyyyMMdd}T{HHmmss}.log");
-
-        await vm.DrainDashboardMemberRefreshAsync();
 
         Assert.Equal("Dashboard [T-1]", dashboard.DisplayName);
         Assert.True(member.HasError);
         Assert.Equal("File not found", member.ErrorMessage);
         Assert.Equal(expectedPath, member.FilePath, ignoreCase: true);
-    }
+    });
 
     [Fact]
-    public async Task ApplyDashboardModifierAsync_WithAlreadyDatedBasePath_DoesNotParseEmbeddedDate()
+    public Task ApplyDashboardModifierAsync_WithAlreadyDatedBasePath_DoesNotParseEmbeddedDate() => RunDashboardModifierTestAsync(async () =>
     {
         var today = DateTime.Today;
         var targetDate = today.AddDays(-1);
@@ -2171,18 +2199,16 @@ public class MainViewModelTests : IDisposable
         await File.WriteAllTextAsync(basePath, "base");
         await File.WriteAllTextAsync(existingPriorDayPath, "effective");
 
-        var (vm, dashboard, member) = await ApplyDashboardModifierForSingleFileAsync(
+        var (_, dashboard, member) = await ApplyDashboardModifierForSingleFileAsync(
             basePath,
             ".log",
             "-{yyyyMMdd}.log");
-
-        await vm.DrainDashboardMemberRefreshAsync();
 
         Assert.Equal("Dashboard [T-1]", dashboard.DisplayName);
         Assert.True(member.HasError);
         Assert.Equal("File not found", member.ErrorMessage);
         Assert.Equal(expectedPath, member.FilePath, ignoreCase: true);
-    }
+    });
 
     private sealed class GatedDailyRolloverReader(string rolloverPath) : StubLogReaderService, ILogReaderService
     {
@@ -3763,7 +3789,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task OpenFilePathAsync_ModifierOwnedEffectivePath_ReusesDashboardScope()
+    public Task OpenFilePathAsync_ModifierOwnedEffectivePath_ReusesDashboardScope() => RunDashboardModifierTestAsync(async () =>
     {
         Directory.CreateDirectory(_testRoot);
         var targetDate = DateTime.Today.AddDays(-1);
@@ -3797,6 +3823,7 @@ public class MainViewModelTests : IDisposable
                 FindPattern = ".log",
                 ReplacePattern = ".log{yyyyMMdd}"
             });
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
 
         var existingScopedTab = FindScopedTab(vm, effectivePath, dashboard.Id);
         Assert.NotNull(existingScopedTab);
@@ -3811,7 +3838,7 @@ public class MainViewModelTests : IDisposable
         Assert.NotNull(reopenedTab);
         Assert.Same(reopenedTab, vm.SelectedTab);
         Assert.Contains(reopenedTab, vm.FilteredTabs);
-    }
+    });
 
     [Fact]
     public async Task NavigateToLineAsync_WhenHitIsInDifferentDashboard_SwitchesActiveDashboardAndTab()
@@ -3920,7 +3947,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task OpenFilePathAsync_ModifierOwnedPath_WinsOverContainingDashboardFallback()
+    public Task OpenFilePathAsync_ModifierOwnedPath_WinsOverContainingDashboardFallback() => RunDashboardModifierTestAsync(async () =>
     {
         Directory.CreateDirectory(_testRoot);
         var targetDate = DateTime.Today.AddDays(-1);
@@ -3965,6 +3992,7 @@ public class MainViewModelTests : IDisposable
                 FindPattern = ".log",
                 ReplacePattern = ".log{yyyyMMdd}"
             });
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
 
         var existingScopedTab = FindScopedTab(vm, effectivePath, modifierDashboard.Id);
         Assert.NotNull(existingScopedTab);
@@ -3979,7 +4007,7 @@ public class MainViewModelTests : IDisposable
         Assert.False(fallbackDashboard.IsSelected);
         Assert.NotNull(scopedTab);
         Assert.Same(scopedTab, vm.SelectedTab);
-    }
+    });
 
     [Fact]
     public async Task FilterPanel_ApplyFilter_CurrentTabOnly_ActivatesSnapshotFilter()
@@ -6613,7 +6641,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task GetSearchResultFileOrderSnapshot_ModifierDashboard_UsesResolvedMemberFilesOrder()
+    public Task GetSearchResultFileOrderSnapshot_ModifierDashboard_UsesResolvedMemberFilesOrder() => RunDashboardModifierTestAsync(async () =>
     {
         var fileRepo = new StubLogFileRepository();
         Directory.CreateDirectory(_testRoot);
@@ -6632,7 +6660,7 @@ public class MainViewModelTests : IDisposable
         await fileRepo.AddAsync(fileEntryA);
         await fileRepo.AddAsync(fileEntryB);
 
-        using var vm = CreateViewModel(fileRepo: fileRepo);
+        var vm = CreateViewModel(fileRepo: fileRepo);
         await vm.InitializeAsync();
         await vm.CreateGroupCommand.ExecuteAsync(null);
 
@@ -6657,6 +6685,7 @@ public class MainViewModelTests : IDisposable
             string.Equals(tab.ScopeDashboardId, dashboard.Id, StringComparison.Ordinal) &&
             string.Equals(tab.FilePath, effectivePathA, StringComparison.OrdinalIgnoreCase));
         vm.TogglePinTab(scopedTabA);
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
 
         Assert.Equal(
             new[] { effectivePathB, effectivePathA },
@@ -6664,7 +6693,7 @@ public class MainViewModelTests : IDisposable
         Assert.Equal(
             new[] { effectivePathB, effectivePathA },
             vm.GetSearchResultFileOrderSnapshot().ToArray());
-    }
+    });
 
     [Fact]
     public async Task OpenGroupFilesAsync_ParallelDashboardLoad_PreservesDashboardOrder()
@@ -7549,7 +7578,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task ReloadDashboardAsync_ReappliesActiveDashboardModifier()
+    public Task ReloadDashboardAsync_ReappliesActiveDashboardModifier() => RunDashboardModifierTestAsync(async () =>
     {
         Directory.CreateDirectory(_testRoot);
         var targetDate = DateTime.Today.AddDays(-1);
@@ -7589,6 +7618,7 @@ public class MainViewModelTests : IDisposable
         Assert.Contains(vm.Tabs, tab => string.Equals(tab.FilePath, effectivePath, StringComparison.OrdinalIgnoreCase));
 
         await vm.ReloadDashboardAsync(dashboard);
+        await WpfTestHost.DrainOwnedWorkAsync(vm.DrainDashboardMemberRefreshAsync());
 
         Assert.Contains(vm.Tabs, tab =>
             string.Equals(tab.FilePath, effectivePath, StringComparison.OrdinalIgnoreCase) &&
@@ -7596,7 +7626,7 @@ public class MainViewModelTests : IDisposable
         Assert.DoesNotContain(vm.Tabs, tab =>
             string.Equals(tab.FilePath, basePath, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(tab.ScopeDashboardId, dashboard.Id, StringComparison.Ordinal));
-    }
+    });
 
     [Fact]
     public async Task ReloadDashboardAsync_FreezesMutationsBeforeScopedFlushAndPreservesNewerNavigation()

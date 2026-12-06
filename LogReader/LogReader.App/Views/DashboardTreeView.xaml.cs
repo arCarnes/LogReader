@@ -394,7 +394,7 @@ public partial class DashboardTreeView : UserControl
             return;
         }
 
-        if (ViewModel.IsLoadAffectingActionFrozen)
+        if (request.IsAdHoc && ViewModel.IsLoadAffectingActionFrozen)
             return;
 
         await ViewModel.RunViewActionAsync(() => ViewModel.ApplyDashboardTreeModifierAsync(
@@ -406,9 +406,6 @@ public partial class DashboardTreeView : UserControl
 
     private async void ClearDashboardModifierMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel?.IsLoadAffectingActionFrozen == true)
-            return;
-
         if (sender is MenuItem { Tag: LogGroupViewModel group } && ViewModel != null)
             await ViewModel.RunViewActionAsync(() => ViewModel.ClearDashboardTreeModifierAsync(group, isAdHoc: false));
     }
@@ -629,8 +626,8 @@ public partial class DashboardTreeView : UserControl
         }
 
         ViewModel.PrepareDashboardMemberNormalSelection(groupVm, fileVm);
-        await ViewModel.RunViewActionAsync(() => ViewModel.OpenDashboardMemberFileAsync(groupVm, fileVm));
         e.Handled = true;
+        await ViewModel.RunViewActionAsync(() => ViewModel.OpenDashboardMemberFileAsync(groupVm, fileVm));
     }
 
     private async void RemoveDashboardFile_Click(object sender, RoutedEventArgs e)

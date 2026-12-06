@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using LogReader.Launcher;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public sealed class LauncherTests
 {
     [Theory]

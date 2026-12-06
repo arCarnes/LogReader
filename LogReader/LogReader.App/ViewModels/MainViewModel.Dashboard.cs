@@ -786,7 +786,7 @@ public partial class MainViewModel
         IReadOnlyList<ReplacementPattern> patterns,
         bool isAdHoc)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || (isAdHoc && IsLoadAffectingActionFrozen))
             return Task.CompletedTask;
 
         return RunViewActionAsync(async () =>
@@ -800,7 +800,7 @@ public partial class MainViewModel
 
     internal Task ClearDashboardTreeModifierAsync(LogGroupViewModel? group, bool isAdHoc)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || (isAdHoc && IsLoadAffectingActionFrozen))
             return Task.CompletedTask;
 
         return RunViewActionAsync(async () =>
@@ -825,14 +825,7 @@ public partial class MainViewModel
                 return;
             }
 
-            var openingDate = DailyFilenameDateProvider();
-            await RefreshDailyFilenamesForNavigationAsync(groupVm);
-            fileVm = groupVm.MemberFiles.FirstOrDefault(member => member.FileId == fileVm.FileId) ?? fileVm;
-            var shiftsWithDailyMembers = _dashboardActivation.HasDashboardModifier(groupVm.Id) &&
-                groupVm.MemberFiles.Any(member => member.FollowsDailyFilename);
-            if (fileVm.FollowsDailyFilename && fileVm.HasPathResolutionError)
-                return;
-
+            var fileId = fileVm.FileId;
             var selectionRevision = ++_dashboardMemberSelectionRevision;
             Task? load = null;
             if (ActiveDashboardId != groupVm.Id)
@@ -845,42 +838,38 @@ public partial class MainViewModel
                 load = RunViewActionAsync(() => OpenGroupFilesAsync(groupVm));
             }
             var navigationRevision = _scopeNavigationRevision;
-            while (!IsShuttingDown && Groups.Contains(groupVm))
+            if (!await RefreshDailyFilenamesForNavigationAsync(groupVm))
+                return;
+            while (IsCurrentNavigation() && CurrentPath() is { } path)
             {
-                var tab = FindTabInScope(fileVm.FilePath, groupVm.Id);
-                if (tab == null)
+                if (FindTabInScope(path, groupVm.Id) == null)
                 {
                     if (load != null || _dashboardActivation.TryGetInteractiveDashboardLoadTask(groupVm.Id, out load))
-                        tab = await WaitForDashboardMemberPlaceholderAsync(groupVm, fileVm.FilePath, load);
+                        await WaitForDashboardMemberPlaceholderAsync(groupVm, path, load);
                     else
-                    {
-                        await OpenFilePathInScopeAsync(fileVm.FilePath, groupVm.Id,
+                        await OpenFilePathInScopeAsync(path, groupVm.Id,
                             reloadIfLoadError: true, activateTab: false);
-                        tab = FindTabInScope(fileVm.FilePath, groupVm.Id);
-                    }
                 }
 
-                var currentDate = DailyFilenameDateProvider();
-                if (fileVm.FollowsDailyFilename || (shiftsWithDailyMembers && openingDate != currentDate))
+                if (!await RefreshDailyFilenamesForNavigationAsync(groupVm))
+                    return;
+                if (CurrentPath() is { } currentPath && !SamePath(path, currentPath))
                 {
-                    await RefreshDailyFilenamesForNavigationAsync(groupVm);
-                    var current = groupVm.MemberFiles.FirstOrDefault(member => member.FileId == fileVm.FileId);
-                    if (current == null || current.HasPathResolutionError)
-                        return;
-                    if (!SamePath(current.FilePath, fileVm.FilePath))
-                    {
-                        fileVm = current;
-                        openingDate = currentDate;
-                        load = null;
-                        continue;
-                    }
+                    load = null;
+                    continue;
                 }
 
-                if (tab != null && Tabs.Contains(tab) && selectionRevision == _dashboardMemberSelectionRevision &&
-                    navigationRevision == _scopeNavigationRevision && ActiveDashboardId == groupVm.Id && !IsShuttingDown)
+                if (IsCurrentNavigation() && CurrentPath() != null && FindTabInScope(path, groupVm.Id) is { } tab)
                     SelectedTab = tab;
                 return;
             }
+
+            string? CurrentPath() => groupVm.MemberFiles.FirstOrDefault(member =>
+                member.FileId == fileId && !member.HasPathResolutionError)?.FilePath;
+
+            bool IsCurrentNavigation() => selectionRevision == _dashboardMemberSelectionRevision &&
+                navigationRevision == _scopeNavigationRevision && ActiveDashboardId == groupVm.Id &&
+                !IsShuttingDown && Groups.Contains(groupVm);
         });
     }
 
@@ -1170,8 +1159,8 @@ public partial class MainViewModel
 
         await ExecuteRecoverableCommandAsync(async () =>
         {
-            await RefreshDailyFilenamesForNavigationAsync(group);
-            await _dashboardActivation.OpenGroupFilesAsync(group);
+            if (await RefreshDailyFilenamesForNavigationAsync(group) && !IsShuttingDown && Groups.Contains(group))
+                await _dashboardActivation.OpenGroupFilesAsync(group);
         });
     }
 
@@ -1190,39 +1179,29 @@ public partial class MainViewModel
 
     public async Task ApplyDashboardModifierAsync(LogGroupViewModel group, int daysBack, IReadOnlyList<ReplacementPattern> patterns)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || group.Kind != LogGroupKind.Dashboard || !Groups.Contains(group))
             return;
 
         SelectDashboard(group);
         ActiveDashboardId = group.Id;
-        await ExecuteRecoverableCommandAsync(async () =>
+        await ExecuteRecoverableCommandAsync(() =>
         {
-            var selection = CaptureDailyTabSelection();
-            var previousPaths = CaptureFollowedPaths(group);
-            await _dashboardActivation.SetDashboardModifierAsync(group, daysBack, patterns);
-            await RebindDashboardDateTabsAsync(group, selection, previousPaths);
-            ClearDashboardMemberBatchSelection();
-            NotifyFilteredTabsChanged();
-            await OpenGroupFilesAsync(group);
+            _dashboardActivation.SetDashboardModifier(group, daysBack, patterns);
+            return QueueDailyFilenameRefresh(group, DailyFilenameDateProvider(), modifierChanged: true, openDashboard: true);
         });
     }
 
     public async Task ClearDashboardModifierAsync(LogGroupViewModel group)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (IsShuttingDown || group.Kind != LogGroupKind.Dashboard || !Groups.Contains(group))
             return;
 
         var wasActiveScope = string.Equals(ActiveDashboardId, group.Id, StringComparison.Ordinal);
-        await ExecuteRecoverableCommandAsync(async () =>
+        ClearDashboardMemberBatchSelection();
+        await ExecuteRecoverableCommandAsync(() =>
         {
-            var selection = CaptureDailyTabSelection();
-            var previousPaths = CaptureFollowedPaths(group);
-            await _dashboardActivation.ClearDashboardModifierAsync(group);
-            await RebindDashboardDateTabsAsync(group, selection, previousPaths);
-            ClearDashboardMemberBatchSelection();
-            NotifyFilteredTabsChanged();
-            if (wasActiveScope)
-                await OpenGroupFilesAsync(group);
+            _dashboardActivation.ClearDashboardModifier(group);
+            return QueueDailyFilenameRefresh(group, DailyFilenameDateProvider(), modifierChanged: true, openDashboard: wasActiveScope);
         });
     }
 

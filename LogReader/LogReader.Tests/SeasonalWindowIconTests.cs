@@ -10,6 +10,7 @@ using LogReader.App.Services;
 using LogReader.App.Views;
 using LogReaderApplication = LogReader.App.App;
 
+[Collection(nameof(ExclusiveTestCollection))]
 public sealed class SeasonalWindowIconTests
 {
     [Theory]

@@ -129,15 +129,21 @@ internal sealed partial class DashboardActivationService
 
     public async Task SetDashboardModifierAsync(LogGroupViewModel group, int daysBack, IReadOnlyList<ReplacementPattern> patterns)
     {
-        _modifierService.SetDashboardModifier(group.Id, daysBack, patterns);
+        SetDashboardModifier(group, daysBack, patterns);
         await RefreshDashboardModifierRowsAsync(group.Id);
     }
 
     public async Task ClearDashboardModifierAsync(LogGroupViewModel group)
     {
-        if (_modifierService.ClearDashboardModifier(group.Id))
+        if (ClearDashboardModifier(group))
             await RefreshDashboardModifierRowsAsync(group.Id);
     }
+
+    public void SetDashboardModifier(LogGroupViewModel group, int daysBack, IReadOnlyList<ReplacementPattern> patterns)
+        => _modifierService.SetDashboardModifier(group.Id, daysBack, patterns);
+
+    public bool ClearDashboardModifier(LogGroupViewModel group)
+        => _modifierService.ClearDashboardModifier(group.Id);
 
     public async Task SetAdHocModifierAsync(int daysBack, IReadOnlyList<ReplacementPattern> patterns)
     {
@@ -171,12 +177,12 @@ internal sealed partial class DashboardActivationService
     public Task<long> RunDashboardTransitionAsync(string dashboardId, Func<Task> transitionAsync)
         => _openCoordinator.RunDashboardTransitionAsync(dashboardId, transitionAsync);
 
-    public Task RunDashboardRolloverAsync(LogGroupViewModel group, Func<Task> transitionAsync)
+    public Task RunDashboardRolloverAsync(LogGroupViewModel group, Func<Task> transitionAsync, Func<bool> isCurrent)
     {
         var currentPaths = group.MemberFiles.Where(member => !member.HasPathResolutionError)
             .Select(member => NormalizeStatusPath(member.FilePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return _openCoordinator.RunDashboardTransitionAsync(group.Id, transitionAsync,
-            path => !currentPaths.Contains(NormalizeStatusPath(path)));
+            path => !currentPaths.Contains(NormalizeStatusPath(path)), isCurrent);
     }
 
     public void RefreshSettledLoadProgress(LogGroupViewModel group)
@@ -187,6 +193,12 @@ internal sealed partial class DashboardActivationService
 
     public bool IsCurrentDashboardTransition(string dashboardId, long revision)
         => _openCoordinator.IsCurrentDashboardTransition(dashboardId, revision);
+
+    public long GetDashboardTransitionRevision(string dashboardId)
+        => _openCoordinator.GetDashboardTransitionRevision(dashboardId);
+
+    public bool HasPendingExclusiveDashboardTransition(string dashboardId)
+        => _openCoordinator.HasPendingExclusiveDashboardTransition(dashboardId);
 
     public Task CancelAndDrainInteractiveLoadsAsync() => _openCoordinator.CancelAndDrainInteractiveLoadsAsync();
 
