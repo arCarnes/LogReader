@@ -177,12 +177,12 @@ internal sealed partial class DashboardActivationService
     public Task<long> RunDashboardTransitionAsync(string dashboardId, Func<Task> transitionAsync)
         => _openCoordinator.RunDashboardTransitionAsync(dashboardId, transitionAsync);
 
-    public Task RunDashboardRolloverAsync(LogGroupViewModel group, Func<Task> transitionAsync)
+    public Task RunDashboardRolloverAsync(LogGroupViewModel group, Func<Task> transitionAsync, Func<bool> isCurrent)
     {
         var currentPaths = group.MemberFiles.Where(member => !member.HasPathResolutionError)
             .Select(member => NormalizeStatusPath(member.FilePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return _openCoordinator.RunDashboardTransitionAsync(group.Id, transitionAsync,
-            path => !currentPaths.Contains(NormalizeStatusPath(path)));
+            path => !currentPaths.Contains(NormalizeStatusPath(path)), isCurrent);
     }
 
     public void RefreshSettledLoadProgress(LogGroupViewModel group)
@@ -193,6 +193,12 @@ internal sealed partial class DashboardActivationService
 
     public bool IsCurrentDashboardTransition(string dashboardId, long revision)
         => _openCoordinator.IsCurrentDashboardTransition(dashboardId, revision);
+
+    public long GetDashboardTransitionRevision(string dashboardId)
+        => _openCoordinator.GetDashboardTransitionRevision(dashboardId);
+
+    public bool HasPendingExclusiveDashboardTransition(string dashboardId)
+        => _openCoordinator.HasPendingExclusiveDashboardTransition(dashboardId);
 
     public Task CancelAndDrainInteractiveLoadsAsync() => _openCoordinator.CancelAndDrainInteractiveLoadsAsync();
 
