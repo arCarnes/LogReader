@@ -6,7 +6,7 @@ internal interface IAppInstanceCoordinator
     Task<bool> TryActivateExistingAsync();
 }
 
-internal sealed class SingleInstanceCoordinator(Action requestActivation, string mutexName = SingleInstanceCoordinator.MutexName)
+internal sealed class SingleInstanceCoordinator(Func<bool> tryRequestActivation, string mutexName = SingleInstanceCoordinator.MutexName)
     : IAppInstanceCoordinator, IDisposable
 {
     internal const string MutexName = @"Local\LogReader.SingleInstance";
@@ -27,7 +27,7 @@ internal sealed class SingleInstanceCoordinator(Action requestActivation, string
         }
 
         _mutex = mutex;
-        GetPipe().StartListening(requestActivation);
+        GetPipe().StartListening(tryRequestActivation);
         return true;
     }
 

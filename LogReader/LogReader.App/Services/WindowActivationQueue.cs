@@ -10,18 +10,32 @@ internal sealed class WindowActivationQueue(Dispatcher dispatcher, Action<Window
     private readonly object _gate = new();
     private Window? _window;
     private bool _pending;
+    private bool _closing;
     private WindowState _restoreState;
 
-    public void RequestActivation()
+    public bool TryRequestActivation()
     {
         lock (_gate)
         {
-            if (_pending)
-                return;
+            if (_closing || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+                return false;
 
+            if (_pending)
+                return true;
+
+            if (_window != null && dispatcher.InvokeAsync(ActivatePending).Status == DispatcherOperationStatus.Aborted)
+                return false;
             _pending = true;
-            if (_window != null)
-                _ = dispatcher.InvokeAsync(ActivatePending);
+            return true;
+        }
+    }
+
+    public void StopAccepting()
+    {
+        lock (_gate)
+        {
+            _closing = true;
+            _pending = false;
         }
     }
 
@@ -49,6 +63,9 @@ internal sealed class WindowActivationQueue(Dispatcher dispatcher, Action<Window
         Window? window;
         lock (_gate)
         {
+            if (!_pending)
+                return;
+
             _pending = false;
             window = _window;
         }

@@ -307,8 +307,12 @@ public class AppLifecycleTests : IDisposable
     {
         var mutexName = $@"Local\LogReader.SingleInstance.Tests.{Guid.NewGuid():N}";
         var requests = 0;
-        using var primary = new SingleInstanceCoordinator(() => Interlocked.Increment(ref requests), mutexName);
-        using var duplicate = new SingleInstanceCoordinator(() => { }, mutexName);
+        using var primary = new SingleInstanceCoordinator(() =>
+        {
+            Interlocked.Increment(ref requests);
+            return true;
+        }, mutexName);
+        using var duplicate = new SingleInstanceCoordinator(() => true, mutexName);
         var storage = new StubStartupStorageCoordinator
         {
             Result = StartupStorageResult.Canceled,

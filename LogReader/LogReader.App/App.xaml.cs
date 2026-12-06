@@ -39,7 +39,7 @@ public partial class App : Application
         if (startupRunnerFactory == null)
         {
             _windowActivation = new WindowActivationQueue(Dispatcher);
-            var instanceCoordinator = new SingleInstanceCoordinator(_windowActivation.RequestActivation);
+            var instanceCoordinator = new SingleInstanceCoordinator(_windowActivation.TryRequestActivation);
             _instanceCoordinator = instanceCoordinator;
             startupRunnerFactory = () => CreateStartupRunner(instanceCoordinator);
         }
@@ -142,6 +142,7 @@ public partial class App : Application
 
     private async void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
+        _windowActivation?.StopAccepting();
         if (_closeApproved || _mainViewModel == null || sender is not Window window)
         {
             _shutdownCoordinator.Prepare();
@@ -162,6 +163,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _windowActivation?.StopAccepting();
         try
         {
             _seasonalIcons?.Dispose();

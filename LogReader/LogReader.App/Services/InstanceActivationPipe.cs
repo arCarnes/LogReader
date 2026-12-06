@@ -33,8 +33,8 @@ internal sealed class InstanceActivationPipe : IDisposable
 
     internal string PipeName => _pipeName;
 
-    public void StartListening(Action requestActivation)
-        => _listener = ListenAsync(CreateServer(), requestActivation, _stop.Token);
+    public void StartListening(Func<bool> tryRequestActivation)
+        => _listener = ListenAsync(CreateServer(), tryRequestActivation, _stop.Token);
 
     internal NamedPipeServerStream CreateServer()
     {
@@ -90,7 +90,7 @@ internal sealed class InstanceActivationPipe : IDisposable
             message[0] == Acknowledged;
     }
 
-    internal async Task ListenAsync(NamedPipeServerStream server, Action requestActivation, CancellationToken stopToken)
+    internal async Task ListenAsync(NamedPipeServerStream server, Func<bool> tryRequestActivation, CancellationToken stopToken)
     {
         const int clientClosedBeforeAccept = unchecked((int)0x800700E8); // ERROR_NO_DATA
         try
@@ -117,9 +117,8 @@ internal sealed class InstanceActivationPipe : IDisposable
                     if (GetNamedPipeClientSessionId(server.SafePipeHandle, out var sessionId) &&
                         sessionId == _sessionId &&
                         await server.ReadAsync(message, deadline.Token).ConfigureAwait(false) == 1 &&
-                        message[0] == Activate)
+                        message[0] == Activate && !deadline.IsCancellationRequested && tryRequestActivation())
                     {
-                        requestActivation();
                         message[0] = Acknowledged;
                         await server.WriteAsync(message, deadline.Token).ConfigureAwait(false);
                         // Disconnecting first can discard the acknowledgement. Let the client close.

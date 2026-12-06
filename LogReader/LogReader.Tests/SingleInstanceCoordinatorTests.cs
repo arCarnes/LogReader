@@ -11,8 +11,8 @@ public sealed class SingleInstanceCoordinatorTests
     public void TryAcquire_KeepsTheMutexUntilThePrimaryDisposes()
     {
         var mutexName = NewMutexName();
-        using var duplicate = new SingleInstanceCoordinator(() => { }, mutexName);
-        using (var primary = new SingleInstanceCoordinator(() => { }, mutexName))
+        using var duplicate = new SingleInstanceCoordinator(() => true, mutexName);
+        using (var primary = new SingleInstanceCoordinator(() => true, mutexName))
         {
             Assert.True(primary.TryAcquire());
             Assert.False(duplicate.TryAcquire());
@@ -33,8 +33,8 @@ public sealed class SingleInstanceCoordinatorTests
                 activations.Add(window);
             });
             var mutexName = NewMutexName();
-            using var primary = new SingleInstanceCoordinator(queue.RequestActivation, mutexName);
-            using var duplicate = new SingleInstanceCoordinator(() => { }, mutexName);
+            using var primary = new SingleInstanceCoordinator(queue.TryRequestActivation, mutexName);
+            using var duplicate = new SingleInstanceCoordinator(() => true, mutexName);
             Assert.True(primary.TryAcquire());
             Assert.False(duplicate.TryAcquire());
 
@@ -54,6 +54,31 @@ public sealed class SingleInstanceCoordinatorTests
         });
 
     [Fact]
+    public Task ClosingWindow_DropsQueuedWorkAndClosesNewRequestsWithoutAcknowledging()
+        => WpfTestHost.RunAsync(async cancellationToken =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            var queue = new WindowActivationQueue(dispatcher, _ => Assert.Fail("Window activation ran during close."));
+            var window = new Window { ShowActivated = false };
+            WpfTestHost.ShowHidden(window);
+            queue.SetWindow(window);
+
+            Assert.True(queue.TryRequestActivation());
+            queue.StopAccepting();
+
+            using var activation = new InstanceActivationPipe($"WeezTail.Tests.{Guid.NewGuid():N}");
+            activation.StartListening(queue.TryRequestActivation);
+            using var client = new NamedPipeClientStream(".", activation.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            using var bounds = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bounds.CancelAfter(TimeSpan.FromSeconds(10));
+            await client.ConnectAsync(bounds.Token);
+            var message = new byte[] { 1 }; // Activate
+            await client.WriteAsync(message, bounds.Token);
+            Assert.Equal(0, await client.ReadAsync(message, bounds.Token));
+            await WpfTestHost.FlushAsync();
+        });
+
+    [Fact]
     public async Task Listener_AcknowledgesNextClientAfterAClientClosesBeforeAccept()
     {
         using var activation = new InstanceActivationPipe($"WeezTail.Tests.{Guid.NewGuid():N}");
@@ -63,7 +88,11 @@ public sealed class SingleInstanceCoordinatorTests
 
         var requests = 0;
         using var stop = new CancellationTokenSource();
-        var listener = activation.ListenAsync(server, () => Interlocked.Increment(ref requests), stop.Token);
+        var listener = activation.ListenAsync(server, () =>
+        {
+            Interlocked.Increment(ref requests);
+            return true;
+        }, stop.Token);
         try
         {
             Assert.True(await activation.RequestActivationAsync());
