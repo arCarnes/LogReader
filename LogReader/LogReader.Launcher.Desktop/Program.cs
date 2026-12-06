@@ -1,6 +1,7 @@
 namespace LogReader.Launcher.Desktop;
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 public static class Program
 {
@@ -8,7 +9,19 @@ public static class Program
     public static int Main(string[] args)
         => Run(args, AppContext.BaseDirectory,
             (message, title) => MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Error),
-            Process.Start);
+            StartDesktopProcess);
+
+    private static Process? StartDesktopProcess(ProcessStartInfo startInfo)
+    {
+        var process = Process.Start(startInfo);
+        if (process != null)
+            AllowSetForegroundWindow(process.Id);
+        return process;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(int processId);
 
     internal static int Run(string[] args, string launcherDirectory,
         Action<string, string> reportFailure, Func<ProcessStartInfo, Process?> startProcess)

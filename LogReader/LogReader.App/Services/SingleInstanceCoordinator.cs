@@ -3,44 +3,48 @@ namespace LogReader.App.Services;
 internal interface IAppInstanceCoordinator
 {
     bool TryAcquire();
+    Task<bool> TryActivateExistingAsync();
 }
 
-internal sealed class SingleInstanceCoordinator : IAppInstanceCoordinator
+internal sealed class SingleInstanceCoordinator(Action requestActivation, string mutexName = SingleInstanceCoordinator.MutexName)
+    : IAppInstanceCoordinator, IDisposable
 {
-    private static readonly object Sync = new();
-    private static Mutex? s_mutex;
-    private readonly string _mutexName;
-
-    public SingleInstanceCoordinator(string? mutexName = null)
-    {
-        _mutexName = mutexName ?? @"Local\LogReader.SingleInstance";
-    }
+    internal const string MutexName = @"Local\LogReader.SingleInstance";
+    private Mutex? _mutex;
+    private InstanceActivationPipe? _pipe;
 
     public bool TryAcquire()
     {
-        lock (Sync)
-        {
-            if (s_mutex != null)
-                return true;
-
-            var mutex = new Mutex(initiallyOwned: true, _mutexName, out var createdNew);
-            if (!createdNew)
-            {
-                mutex.Dispose();
-                return false;
-            }
-
-            s_mutex = mutex;
+        if (_mutex != null)
             return true;
+
+        // The named object's lifetime marks the primary instance. Nobody waits on it.
+        var mutex = new Mutex(initiallyOwned: false, mutexName, out var createdNew);
+        if (!createdNew)
+        {
+            mutex.Dispose();
+            return false;
         }
+
+        _mutex = mutex;
+        GetPipe().StartListening(requestActivation);
+        return true;
     }
 
-    internal static void ReleaseForTests()
+    public Task<bool> TryActivateExistingAsync() => GetPipe().RequestActivationAsync();
+
+    private InstanceActivationPipe GetPipe() =>
+        _pipe ??= new InstanceActivationPipe(mutexName.Replace('\\', '.'));
+
+    public void Dispose()
     {
-        lock (Sync)
+        try
         {
-            s_mutex?.Dispose();
-            s_mutex = null;
+            _pipe?.Dispose();
+        }
+        finally
+        {
+            _mutex?.Dispose();
         }
     }
 }

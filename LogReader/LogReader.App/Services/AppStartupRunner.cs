@@ -42,8 +42,8 @@ internal sealed class AppStartupRunner
         IMessageBoxService messageBoxService,
         Action cleanupIndexCacheDirectory,
         Func<Exception, string> buildStartupFailureMessage,
+        IAppInstanceCoordinator appInstanceCoordinator,
         IPersistedStateRecoveryCoordinator? persistedStateRecoveryCoordinator = null,
-        IAppInstanceCoordinator? appInstanceCoordinator = null,
         bool enableLifecycleTimer = true)
     {
         _storageCoordinator = storageCoordinator;
@@ -52,7 +52,7 @@ internal sealed class AppStartupRunner
         _cleanupIndexCacheDirectory = cleanupIndexCacheDirectory;
         _buildStartupFailureMessage = buildStartupFailureMessage;
         _persistedStateRecoveryCoordinator = persistedStateRecoveryCoordinator ?? new PersistedStateRecoveryCoordinator();
-        _appInstanceCoordinator = appInstanceCoordinator ?? new SingleInstanceCoordinator();
+        _appInstanceCoordinator = appInstanceCoordinator;
         _enableLifecycleTimer = enableLifecycleTimer;
     }
 
@@ -62,11 +62,14 @@ internal sealed class AppStartupRunner
         {
             if (!_appInstanceCoordinator.TryAcquire())
             {
-                _messageBoxService.Show(
-                    SingleInstanceMessage,
-                    SingleInstanceCaption,
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
+                if (!await _appInstanceCoordinator.TryActivateExistingAsync())
+                {
+                    _messageBoxService.Show(
+                        SingleInstanceMessage,
+                        SingleInstanceCaption,
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                }
                 return new AppStartupResult(AppStartupStatus.Canceled);
             }
 

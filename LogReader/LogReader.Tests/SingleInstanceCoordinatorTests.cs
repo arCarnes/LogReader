@@ -1,40 +1,104 @@
 namespace LogReader.Tests;
 
+using System.Windows;
+using System.Windows.Threading;
 using LogReader.App.Services;
 
-[Collection(nameof(ExclusiveTestCollection))]
-public sealed class SingleInstanceCoordinatorTests : IDisposable
+public sealed class SingleInstanceCoordinatorTests
 {
-    public void Dispose()
-        => SingleInstanceCoordinator.ReleaseForTests();
+    [Fact]
+    public void TryAcquire_KeepsTheMutexUntilThePrimaryDisposes()
+    {
+        var mutexName = NewMutexName();
+        using var duplicate = new SingleInstanceCoordinator(() => { }, mutexName);
+        using (var primary = new SingleInstanceCoordinator(() => { }, mutexName))
+        {
+            Assert.True(primary.TryAcquire());
+            Assert.False(duplicate.TryAcquire());
+        }
+
+        Assert.True(duplicate.TryAcquire());
+    }
 
     [Fact]
-    public void TryAcquire_WhenMutexAvailabilityChanges_ReflectsCurrentSingleInstanceState()
+    public Task DuplicateRequestsBeforeWindowIsReady_AcknowledgeAndActivateOnceOnDispatcher()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            var activations = new List<Window>();
+            var queue = new WindowActivationQueue(dispatcher, window =>
+            {
+                dispatcher.VerifyAccess();
+                activations.Add(window);
+            });
+            var mutexName = NewMutexName();
+            using var primary = new SingleInstanceCoordinator(queue.RequestActivation, mutexName);
+            using var duplicate = new SingleInstanceCoordinator(() => { }, mutexName);
+            Assert.True(primary.TryAcquire());
+            Assert.False(duplicate.TryAcquire());
+
+            Assert.True(await duplicate.TryActivateExistingAsync());
+            Assert.True(await duplicate.TryActivateExistingAsync());
+            Assert.Empty(activations);
+
+            var mainWindow = new Window { ShowActivated = false };
+            WpfTestHost.ShowHidden(mainWindow);
+            queue.SetWindow(mainWindow);
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            Assert.Same(mainWindow, Assert.Single(activations));
+
+            Assert.True(await duplicate.TryActivateExistingAsync());
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            Assert.Equal(new[] { mainWindow, mainWindow }, activations);
+        });
+
+    [Fact]
+    public async Task RequestWithoutAcknowledgement_ExpiresAtTheTwoSecondDeadline()
     {
-        SingleInstanceCoordinator.ReleaseForTests();
+        var clock = new DeadlineClock();
+        using var activation = new InstanceActivationPipe($"WeezTail.Tests.{Guid.NewGuid():N}", clock);
+        using var server = activation.CreateServer();
+        using var bounds = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
-        var availableMutexName = $@"Local\LogReader.SingleInstance.Tests.Available.{Guid.NewGuid():N}";
-        var availableCoordinator = new SingleInstanceCoordinator(availableMutexName);
-        Assert.True(availableCoordinator.TryAcquire());
-
-        SingleInstanceCoordinator.ReleaseForTests();
-
-        var blockedMutexName = $@"Local\LogReader.SingleInstance.Tests.Blocked.{Guid.NewGuid():N}";
-        var competingMutex = new Mutex(initiallyOwned: true, blockedMutexName, out var createdNew);
-        Assert.True(createdNew);
-
+        var request = activation.RequestActivationAsync();
         try
         {
-            var blockedCoordinator = new SingleInstanceCoordinator(blockedMutexName);
-            Assert.False(blockedCoordinator.TryAcquire());
+            await server.WaitForConnectionAsync(bounds.Token);
+            Assert.Equal(1, await server.ReadAsync(new byte[1], bounds.Token));
+            Assert.Equal(TimeSpan.FromSeconds(2), clock.DueTime);
+            Assert.False(request.IsCompleted);
+
+            clock.Expire();
+            Assert.False(await request.WaitAsync(bounds.Token));
         }
         finally
         {
-            competingMutex.ReleaseMutex();
-            competingMutex.Dispose();
+            clock.Expire();
+            await request.WaitAsync(bounds.Token);
+        }
+    }
+
+    private static string NewMutexName() => $@"Local\LogReader.SingleInstance.Tests.{Guid.NewGuid():N}";
+
+    private sealed class DeadlineClock : TimeProvider
+    {
+        private Action? _expire;
+        public TimeSpan DueTime { get; private set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            DueTime = dueTime;
+            _expire = () => callback(state);
+            return new OneShotTimer();
         }
 
-        var reopenedCoordinator = new SingleInstanceCoordinator(blockedMutexName);
-        Assert.True(reopenedCoordinator.TryAcquire());
+        public void Expire() => Interlocked.Exchange(ref _expire, null)?.Invoke();
+
+        private sealed class OneShotTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
     }
 }

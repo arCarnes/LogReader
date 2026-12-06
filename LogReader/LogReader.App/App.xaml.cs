@@ -16,6 +16,8 @@ public partial class App : Application
     private readonly AppStartupUiCoordinator _startupUiCoordinator;
     private readonly IStartupShutdownModeCoordinator _startupShutdownModeCoordinator;
     private readonly Action _shutdownAction;
+    private readonly WindowActivationQueue? _windowActivation;
+    private readonly SingleInstanceCoordinator? _instanceCoordinator;
     private IFileTailService? _tailService;
     private MainViewModel? _mainViewModel;
     private bool _closeInProgress;
@@ -34,7 +36,15 @@ public partial class App : Application
         Action? shutdownAction,
         IStartupShutdownModeCoordinator? startupShutdownModeCoordinator)
     {
-        _startupRunnerFactory = startupRunnerFactory ?? CreateStartupRunner;
+        if (startupRunnerFactory == null)
+        {
+            _windowActivation = new WindowActivationQueue(Dispatcher);
+            var instanceCoordinator = new SingleInstanceCoordinator(_windowActivation.RequestActivation);
+            _instanceCoordinator = instanceCoordinator;
+            startupRunnerFactory = () => CreateStartupRunner(instanceCoordinator);
+        }
+
+        _startupRunnerFactory = startupRunnerFactory;
         _startupUiCoordinator = startupUiCoordinator ?? CreateStartupUiCoordinator();
         _startupShutdownModeCoordinator = startupShutdownModeCoordinator ?? new StartupShutdownModeCoordinator();
         _shutdownAction = shutdownAction ?? Shutdown;
@@ -68,7 +78,12 @@ public partial class App : Application
                     _mainViewModel = mainViewModel;
                     _tailService = tailService;
                 },
-                mainWindow => MainWindow = mainWindow,
+                mainWindow =>
+                {
+                    MainWindow = mainWindow;
+                    if (mainWindow != null)
+                        _windowActivation?.SetWindow(mainWindow);
+                },
                 _shutdownAction,
                 MainWindow_Closing,
                 _startupShutdownModeCoordinator);
@@ -147,19 +162,27 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _seasonalIcons?.Dispose();
-        _shutdownCoordinator.Complete();
+        try
+        {
+            _seasonalIcons?.Dispose();
+            _shutdownCoordinator.Complete();
+        }
+        finally
+        {
+            _instanceCoordinator?.Dispose();
+        }
         base.OnExit(e);
     }
 
-    private static AppStartupRunner CreateStartupRunner()
+    private static AppStartupRunner CreateStartupRunner(IAppInstanceCoordinator instanceCoordinator)
     {
         return new AppStartupRunner(
             new StartupStorageCoordinator(),
             new AppBootstrapper(),
             new MessageBoxService(),
             CleanupIndexCacheDirectory,
-            BuildStartupFailureMessage);
+            BuildStartupFailureMessage,
+            instanceCoordinator);
     }
 
     private AppStartupUiCoordinator CreateStartupUiCoordinator()
