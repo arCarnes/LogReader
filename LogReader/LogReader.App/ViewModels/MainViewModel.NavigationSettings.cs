@@ -106,9 +106,8 @@ public partial class MainViewModel
         if (suppressDuringDashboardLoad)
         {
             // Search results may navigate ready tabs while unrelated dashboard loads continue.
-            var readyTab = GetFilteredTabsSnapshot().FirstOrDefault(tab =>
-                string.Equals(tab.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
-            if (readyTab != null)
+            var readyTab = FindTabInScope(filePath, ActiveDashboardId);
+            if (readyTab != null && GetFilteredTabsSnapshot().Contains(readyTab))
             {
                 if (!readyTab.IsIndexReady)
                     return;

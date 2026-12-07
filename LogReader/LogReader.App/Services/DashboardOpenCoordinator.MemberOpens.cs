@@ -6,6 +6,41 @@ internal sealed partial class DashboardOpenCoordinator
 {
     private readonly Dictionary<string, Dictionary<string, DashboardMemberOpen>> _memberOpens = new(StringComparer.Ordinal);
 
+    public async Task<bool> WaitForMemberOpenPermissionAsync(string dashboardId, string filePath, CancellationToken ct)
+    {
+        var path = Path.GetFullPath(filePath);
+        var transitionRevision = GetDashboardTransitionRevision(dashboardId);
+        var waitedForExclusiveTransition = false;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_dashboardTransitions.TryGetValue(dashboardId, out var transition) &&
+                transition.SupersededPath?.Invoke(path) != false)
+            {
+                waitedForExclusiveTransition |= transition.PendingExclusiveCount > 0;
+                await transition.Completion.Task.WaitAsync(ct);
+                continue;
+            }
+            var existing = _memberOpens.GetValueOrDefault(dashboardId)?.GetValueOrDefault(path);
+            if (existing?.Cancellation.IsCancellationRequested != true)
+                return waitedForExclusiveTransition || GetDashboardTransitionRevision(dashboardId) != transitionRevision;
+            await existing.Completion.Task.WaitAsync(ct);
+        }
+    }
+
+    public void CancelClosedTabOpen(string dashboardId, string filePath)
+    {
+        var path = Path.GetFullPath(filePath);
+        if (_interactiveLoads.TryGetValue(dashboardId, out var cycle) && cycle.ClosedPaths.Add(path) &&
+            cycle.SettledPaths.Remove(path, out var ready))
+        {
+            if (ready) cycle.ReadyCount--;
+            else cycle.FailedCount--;
+            PublishCycle(cycle, force: true);
+        }
+        _memberOpens.GetValueOrDefault(dashboardId)?.GetValueOrDefault(path)?.Cancellation.Cancel();
+    }
+
     public bool TryGetInteractiveDashboardLoadTask(string dashboardId, out Task task)
     {
         task = _interactiveLoads.GetValueOrDefault(dashboardId)?.Task ?? Task.CompletedTask;
@@ -40,6 +75,9 @@ internal sealed partial class DashboardOpenCoordinator
             try
             {
                 await openAsync(request.Cancellation.Token, () => request.SupersededByRollover);
+                if (!hasPreparedPlaceholder && !request.Cancellation.IsCancellationRequested &&
+                    _host.Groups.FirstOrDefault(group => group.Id == dashboardId) is { } group)
+                    RefreshSettledLoadProgress(group);
             }
             catch (OperationCanceledException) when (request.Cancellation.IsCancellationRequested) { }
             catch (Exception ex) { error = ex; }

@@ -38,7 +38,11 @@ public readonly record struct DashboardFileProbeResult(DashboardFileProbeStatus 
 internal static class DashboardFileProbe
 {
     public static Task<DashboardFileProbeResult> ProbeOffUiAsync(string filePath, CancellationToken ct)
-        => WaitForResultAsync(Task.Run(() => Probe(filePath), ct), ct);
+        => ProbeOffUiAsync(filePath, ct, Probe);
+
+    internal static Task<DashboardFileProbeResult> ProbeOffUiAsync(string filePath, CancellationToken ct,
+        Func<string, DashboardFileProbeResult> probe)
+        => Task.Run(() => probe(filePath), ct);
 
     internal static async Task<DashboardFileProbeResult> WaitForResultAsync(Task<DashboardFileProbeResult> probe, CancellationToken ct)
     {

@@ -1,6 +1,7 @@
 namespace LogReader.App.ViewModels;
 
 using System.Collections.ObjectModel;
+using System.Windows.Threading;
 using LogReader.App.Services;
 
 public partial class MainViewModel
@@ -35,8 +36,17 @@ public partial class MainViewModel
 
     void IDashboardWorkspaceHost.NotifyDashboardLoadStateChanged() => this.NotifyDashboardLoadStateChanged();
     void IDashboardWorkspaceHost.BeginDashboardLoadCycle(string dashboardId) => this.BeginDashboardLoadCycle(dashboardId);
-    Task<TabWorkspaceService.PreparedTabOpen?> IDashboardWorkspaceHost.CreateDashboardPlaceholderAsync(string path, string dashboardId, CancellationToken ct)
-        => this.CreateDashboardPlaceholderAsync(path, dashboardId, ct);
+    Task<TabWorkspaceService.PreparedTabOpen?> IDashboardWorkspaceHost.CreateDashboardPlaceholderAsync(DashboardOpenTarget target, string dashboardId, CancellationToken ct)
+        => _tabWorkspace.CreateDashboardPlaceholderAsync(target.FilePath, dashboardId, _settings, ct, target.CatalogEntry);
+
+    async Task IDashboardWorkspaceHost.YieldDashboardPlaceholderCreationAsync()
+    {
+        if (SynchronizationContext.Current is DispatcherSynchronizationContext)
+            await Dispatcher.Yield(DispatcherPriority.Background);
+    }
+
+    Task IDashboardWorkspaceHost.RecordDashboardOpensAsync(IReadOnlyCollection<string> fileIds, DateTime openedAtUtc)
+        => _fileCatalogService.RecordOpenedFilesAsync(fileIds, openedAtUtc);
     Task IDashboardWorkspaceHost.CompleteDashboardPlaceholderAsync(TabWorkspaceService.PreparedTabOpen prepared, CancellationToken ct)
         => this.CompleteDashboardPlaceholderAsync(prepared, ct);
 

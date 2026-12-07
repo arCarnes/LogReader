@@ -72,7 +72,7 @@
                 </ListBox.ItemContainerStyle>
                 <ListBox.ItemTemplate>
                     <DataTemplate>
-                        <Grid Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}">
+                        <Grid x:Name="TabHeader" Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
@@ -92,7 +92,10 @@
                                         </MenuItem.Style>
                                     </MenuItem>
                                     <Separator/>
-                                    <MenuItem Header="Close" Click="CloseTab_Click" Tag="{Binding}" IsEnabled="{Binding PlacementTarget.Tag.AreLoadAffectingActionsEnabled, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                    <MenuItem Header="Close"
+                                              Command="{Binding PlacementTarget.Tag.CloseTabCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                              CommandParameter="{Binding}"
+                                              ToolTip="{Binding CloseWaitReason}" ToolTipService.ShowOnDisabled="True"/>
                                     <MenuItem Header="Close Others" Click="CloseOtherTabs_Click" Tag="{Binding}" IsEnabled="{Binding PlacementTarget.Tag.AreLoadAffectingActionsEnabled, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                     <MenuItem Header="Close All But Pinned" Click="CloseAllButPinned_Click" IsEnabled="{Binding PlacementTarget.Tag.AreLoadAffectingActionsEnabled, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                     <MenuItem Header="Close All" Click="CloseAllTabs_Click" IsEnabled="{Binding PlacementTarget.Tag.AreLoadAffectingActionsEnabled, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
@@ -114,13 +117,13 @@
                                        Text="{Binding DisplayName}"
                                        VerticalAlignment="Center"
                                        TextTrimming="CharacterEllipsis"/>
-                            <Button Grid.Column="2"
+                            <Button x:Name="CloseTabButton" Grid.Column="2"
                                     Content="x"
                                     Margin="6,0,0,0"
                                     Padding="2,0"
                                     Command="{Binding DataContext.CloseTabCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                     CommandParameter="{Binding}"
-                                    IsEnabled="{Binding DataContext.AreLoadAffectingActionsEnabled, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                    ToolTip="{Binding CloseWaitReason}" ToolTipService.ShowOnDisabled="True"
                                     Style="{StaticResource ToolBarButton}"
                                     FontSize="10"/>
                         </Grid>

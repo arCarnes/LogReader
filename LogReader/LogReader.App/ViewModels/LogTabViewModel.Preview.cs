@@ -13,10 +13,11 @@ public sealed record LogPreviewLineViewModel(string Text, bool IsTruncated)
 public partial class LogTabViewModel
 {
     private bool _previewSelected;
-    private bool _interactiveDashboardContent;
+    private bool _interactiveContent;
     private bool _restoringDashboardContent;
     private bool _waitForRestoredFilter;
     private CancellationTokenSource? _previewCts;
+    private FileSessionLease? _encodingReloadPreviewLease;
     private RecentLogPreview? _preview;
     private long _previewRevision;
     private long? _previewAnchor;
@@ -27,21 +28,24 @@ public partial class LogTabViewModel
     private string? _previewMessage;
 
     public IReadOnlyList<LogPreviewLineViewModel> PreviewLines { get; private set; } = Array.Empty<LogPreviewLineViewModel>();
-    public bool HasPreview => _preview != null && _preview.IsAvailable && !_waitForRestoredFilter;
-    public bool IsIndexReady => !HasNoLineIndex && !IsLoading && !_restoringDashboardContent && !HasLoadError;
-    public bool ShowIndexedContent => !_interactiveDashboardContent || IsIndexReady;
+    public bool HasPreview => _preview != null && _preview.IsAvailable && !_waitForRestoredFilter && !HasLoadError && !IsIndexReady;
+    public bool IsIndexReady => !HasNoLineIndex && !IsLoading && !_restoringDashboardContent && _encodingReloadPreviewLease == null && !HasLoadError;
+    public bool ShowIndexedContent => !_interactiveContent || IsIndexReady;
     private bool CanNavigateIndexedContent => ShowIndexedContent;
+    public bool CanChangeEncoding => ShowIndexedContent || (IsAdHocScope && HasLoadError && !IsLoading);
 
     private void NotifyIndexNavigationChanged()
     {
+        OnPropertyChanged(nameof(CanChangeEncoding));
         JumpToTopCommand.NotifyCanExecuteChanged();
         JumpToBottomCommand.NotifyCanExecuteChanged();
     }
-    public bool IsWaitingForContent => _interactiveDashboardContent && !IsIndexReady && !HasPreview;
+    public bool IsWaitingForContent => _interactiveContent && !IsIndexReady && !HasPreview && !HasLoadError;
     public string PreviewStatusText => _waitForRestoredFilter ? "Waiting for indexed filtered content…"
         : _previewMessage ?? (HasPreview ? "Recent lines preview — indexing…" : "Preparing recent lines preview…");
     internal long? PreviewAnchor => _previewAnchor;
     internal IReadOnlySet<long> PreviewSelectedOffsets => _previewSelection;
+    internal RecentTabState? UnrestoredRecentState { private get; set; }
     public string LoadingProgressText => HasLoadError ? DisplayStatusText : _restoringDashboardContent && !HasNoLineIndex && !IsLoading
         ? "Restoring content…" : _session.IndexProgress is { TotalBytes: > 0 } progress && IsLoading
             ? $"Indexing {progress.ProcessedBytes / 1048576d:N1} MB of {progress.TotalBytes / 1048576d:N1} MB"
@@ -53,7 +57,7 @@ public partial class LogTabViewModel
     internal void SetDashboardContentRestoring(bool restoring, bool waitForFilter = false)
     {
         _restoringDashboardContent = restoring;
-        if (restoring) _interactiveDashboardContent = true;
+        if (restoring) _interactiveContent = true;
         _waitForRestoredFilter = waitForFilter;
         OnPropertyChanged(nameof(IsIndexReady));
         OnPropertyChanged(nameof(ShowIndexedContent));
@@ -76,7 +80,8 @@ public partial class LogTabViewModel
             PublishPreviewChanged();
             return;
         }
-        if (IsAdHocScope || IsIndexReady || _waitForRestoredFilter || IsShutdownOrDisposed)
+        // Ad Hoc starts its index immediately, so its preview can use the same encoding decision.
+        if ((IsAdHocScope && (!_interactiveContent || !IsLoading)) || IsIndexReady || _waitForRestoredFilter || IsShutdownOrDisposed)
             return;
         var cts = new CancellationTokenSource();
         _previewCts = cts;
@@ -159,11 +164,38 @@ public partial class LogTabViewModel
             .Select(row => row.Text + (row.IsTruncated ? " …" : string.Empty)));
     }
 
-    internal async Task CompletePreviewTransitionAsync()
+    private void BeginEncodingReloadPreview(FileSessionLease lease)
     {
+        _encodingReloadPreviewLease = lease;
         _previewCts?.Cancel();
-        if (_previewGeneration.IsKnown && _previewGeneration == CurrentGenerationToken && !IsFilterActive)
+        _previewCts = null;
+        _preview = null;
+        _previewGeneration = FileGenerationToken.Unknown;
+        _previewAnchor = null;
+        _previewSelection.Clear();
+        _previewMessage = null;
+        PreviewLines = Array.Empty<LogPreviewLineViewModel>();
+        _previewRevision++;
+        PublishPreviewChanged();
+        OnPropertyChanged(nameof(IsIndexReady));
+        NotifyIndexNavigationChanged();
+    }
+
+    internal async Task CompletePreviewTransitionAsync(FileSessionLease? encodingReload = null)
+    {
+        if (!ReferenceEquals(_encodingReloadPreviewLease, encodingReload))
+            return;
+        var lease = _sessionLease;
+        bool IsCurrent() => !IsShutdownOrDisposed && ReferenceEquals(_sessionLease, lease);
+        if (!IsCurrent())
+            return;
+
+        _previewCts?.Cancel();
+        var anchor = AutoScrollEnabled ? null : _previewAnchor;
+        if ((anchor.HasValue || _previewSelection.Count > 0) && _previewGeneration.IsKnown &&
+            _previewGeneration == CurrentGenerationToken && _previewEncoding == EffectiveEncoding && !IsFilterActive)
         {
+            var selection = _previewSelection.ToArray();
             await _session.WithLineIndexLeaseAsync(async (index, _, ct) =>
             {
                 int? FindLine(long offset)
@@ -179,23 +211,33 @@ public partial class LogTabViewModel
                     }
                     return null;
                 }
-                if (!AutoScrollEnabled && _previewAnchor is { } anchor && FindLine(anchor) is { } start)
-                    await LoadOrDeferDashboardViewportAsync(start, ct).ConfigureAwait(false);
-                var selected = _previewSelection.Select(FindLine).OfType<int>().Select(line => line + 1).ToArray();
-                await InvokeOnUiAsync(() =>
+                if (anchor.HasValue && FindLine(anchor.Value) is { } start)
+                    await InvokeOnUiAsync(() => IsCurrent() ? LoadOrDeferDashboardViewportAsync(start, ct) : Task.CompletedTask)
+                        .ConfigureAwait(false);
+                if (selection.Length != 0)
                 {
-                    ResetSelection();
-                    ApplyUserSelectionChanges(selected, Array.Empty<int>());
-                }).ConfigureAwait(false);
+                    var selected = selection.Select(FindLine).OfType<int>().Select(line => line + 1).ToArray();
+                    await InvokeOnUiAsync(() =>
+                    {
+                        if (!IsCurrent())
+                            return;
+                        ResetSelection();
+                        ApplyUserSelectionChanges(selected, Array.Empty<int>());
+                    }).ConfigureAwait(false);
+                }
             }).ConfigureAwait(false);
         }
         await InvokeOnUiAsync(() =>
         {
+            if (!IsCurrent())
+                return;
+            _encodingReloadPreviewLease = null;
             _preview = null;
             PreviewLines = Array.Empty<LogPreviewLineViewModel>();
             _previewRevision++;
             SetDashboardContentRestoring(false);
-            PublishPreviewChanged();
+            OnPropertyChanged(nameof(PreviewLines));
+            OnPropertyChanged(nameof(PreviewStatusText));
         }).ConfigureAwait(false);
     }
 
@@ -208,9 +250,13 @@ public partial class LogTabViewModel
         OnPropertyChanged(nameof(ShowIndexedContent));
     }
 
-    internal async Task SetDashboardLoadFailureAsync(string message)
-    {
-        await _session.SetDashboardLoadFailureAsync(message);
-        SetDashboardContentRestoring(false);
-    }
+    internal Task SetDashboardLoadFailureAsync(string message, CancellationToken ct = default)
+        => InvokeOnUiAsync(async () =>
+        {
+            if (IsShutdownOrDisposed || ct.IsCancellationRequested)
+                return;
+            await _session.SetDashboardLoadFailureAsync(message);
+            if (!IsShutdownOrDisposed && !ct.IsCancellationRequested)
+                SetDashboardContentRestoring(false);
+        });
 }

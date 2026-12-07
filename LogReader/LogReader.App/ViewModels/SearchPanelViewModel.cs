@@ -40,6 +40,9 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private SearchTailMonitoringSession? _searchSession;
     private SearchSessionContext? _activeSessionContext;
     private string _baseStatusText = string.Empty;
+    private string? _snapshotCoverage;
+    private string _publishedExecutionWaitReason = string.Empty;
+    private bool _publishedExecutionEnabled = true;
     private SearchExecutionState? _visibleOutputExecutionState;
     private SearchExecutionState? _activeSessionExecutionState;
     private SearchFilterTargetMode? _visibleOutputTargetMode;
@@ -131,18 +134,32 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool IsExecutionBlocked => TargetMode == SearchFilterTargetMode.CurrentTab
-            ? _mainVm.SelectedTab is { IsIndexReady: false } ||
-                _mainVm.SelectedTab == null && _mainVm.IsCurrentDashboardLoading
-            : _mainVm.IsCurrentDashboardLoading || _mainVm.GetActiveScopeSnapshot().OpenTabs.Any(item =>
-                !item.Tab.IsIndexReady && !IsSettledSearchFailure(item.Tab));
+    public string ExecutionWaitReason
+    {
+        get
+        {
+            if (TargetMode == SearchFilterTargetMode.CurrentTab)
+            {
+                if (_mainVm.SelectedTab is { IsIndexReady: false } tab)
+                    return tab.HasLoadError && !tab.IsLoading
+                        ? "Select an indexed tab to search its contents."
+                        : $"Waiting for {tab.DisplayName} to finish indexing.";
+                return _mainVm.SelectedTab == null && _mainVm.IsCurrentDashboardLoading
+                    ? "Waiting for this dashboard to open a tab."
+                    : string.Empty;
+            }
 
-    private bool IsSettledSearchFailure(LogTabViewModel tab)
-        => tab.HasLoadError && !tab.IsLoading;
+            if (_mainVm.IsCurrentDashboardLoading)
+                return "Waiting for the tabs in this dashboard to finish opening.";
+            var pending = _mainVm.GetFilteredTabsSnapshot().FirstOrDefault(tab =>
+                !tab.IsIndexReady && !(tab.HasLoadError && !tab.IsLoading));
+            return pending == null ? string.Empty : $"Waiting for {pending.DisplayName} to finish indexing.";
+        }
+    }
 
     public bool AreTargetAndSourceToggleEnabled => true;
 
-    public bool AreExecutionControlsEnabled => !IsExecutionBlocked;
+    public bool AreExecutionControlsEnabled => Volatile.Read(ref _shutdownStarted) == 0 && ExecutionWaitReason.Length == 0;
 
     public bool AreResultsInteractionEnabled => true;
 
@@ -199,10 +216,10 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         RaiseMonitoringStateChanged();
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(AreExecutionControlsEnabled))]
     private Task ExecuteSearch()
     {
-        if (Volatile.Read(ref _shutdownStarted) != 0 || IsExecutionBlocked)
+        if (!AreExecutionControlsEnabled)
             return Task.CompletedTask;
         CancelActiveSearchSession(updateUi: false);
         if (string.IsNullOrWhiteSpace(Query))
@@ -222,6 +239,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         var ct = session.Token;
         var selectedMode = SearchDataMode;
         var sessionContext = CreateSearchSessionContext(selectedMode, _activeScopeSnapshot);
+        _snapshotCoverage = null;
         _activeSessionContext = sessionContext;
         _activeSessionExecutionState = CloneExecutionState(sessionContext.ExecutionState);
         _visibleOutputFreshness = SearchOutputFreshness.None;
@@ -298,7 +316,10 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             if (IsCurrentSession(session))
             {
                 if (selectedMode == SearchDataMode.DiskSnapshot)
+                {
+                    VisibleRows.EndIncremental(Results);
                     IsSearching = false;
+                }
 
                 if (!IsSearching)
                 {
@@ -334,6 +355,13 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                 SearchStatusPresentation.Both);
         }
 
+        if (_searchService is IIncrementalDiskSearchService incrementalSearch)
+        {
+            VisibleRows.BeginIncremental(resultOrderSnapshot);
+            return await RunIncrementalSnapshotSearchAsync(incrementalSearch, request, encodings,
+                targets, filterSnapshots, sessionContext, session, ct).ConfigureAwait(false);
+        }
+
         var results = await _searchService.SearchFilesAsync(request, encodings, ct).ConfigureAwait(false);
 
         if (!IsCurrentSession(session) || ct.IsCancellationRequested)
@@ -356,24 +384,28 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         var correlatedResults = new List<SearchResult>(results.Count);
         foreach (var result in results)
         {
-            if (!filterSnapshots.TryGetValue(result.FilePath, out var filterSnapshot) ||
-                !targetsByPath.TryGetValue(result.FilePath, out var target) ||
-                IsFilterScopeCompatibleWithResult(filterSnapshot, result, target))
-            {
-                correlatedResults.Add(result);
-                continue;
-            }
-
-            correlatedResults.Add(new SearchResult
-            {
-                FilePath = result.FilePath,
-                Error = "Search skipped because the active filter belongs to different file contents or encoding.",
-                GenerationEvidence = result.GenerationEvidence with { Correlation = FileGenerationCorrelation.Stale },
-                EvaluatedThroughLine = result.EvaluatedThroughLine
-            });
+            correlatedResults.Add(RejectIncompatibleFilterScope(result, targetsByPath, filterSnapshots));
         }
 
         return correlatedResults;
+    }
+
+    private static SearchResult RejectIncompatibleFilterScope(SearchResult result,
+        IReadOnlyDictionary<string, SearchTarget> targetsByPath,
+        IReadOnlyDictionary<string, LogFilterSession.FilterSnapshot> filterSnapshots)
+    {
+        if (!filterSnapshots.TryGetValue(result.FilePath, out var filterSnapshot) ||
+            !targetsByPath.TryGetValue(result.FilePath, out var target) ||
+            IsFilterScopeCompatibleWithResult(filterSnapshot, result, target))
+            return result;
+
+        return new SearchResult
+        {
+            FilePath = result.FilePath,
+            Error = "Search skipped because the active filter belongs to different file contents or encoding.",
+            GenerationEvidence = result.GenerationEvidence with { Correlation = FileGenerationCorrelation.Stale },
+            EvaluatedThroughLine = result.EvaluatedThroughLine
+        };
     }
 
     private static bool IsFilterScopeCompatibleWithResult(
@@ -900,33 +932,36 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void InsertResultInCanonicalOrder(FileSearchResultViewModel fileResultVm)
+    private void InsertResultInCanonicalOrder(FileSearchResultViewModel fileResultVm, bool incremental = false)
     {
         AssertUiThread();
-        if (!_resultFileOrderByPath.TryGetValue(fileResultVm.FilePath, out var targetOrder))
+        var targetOrder = _resultFileOrderByPath.GetValueOrDefault(fileResultVm.FilePath, int.MaxValue);
+        var lower = 0;
+        var upper = Results.Count;
+        while (lower < upper)
         {
-            Results.Add(fileResultVm);
+            var middle = lower + (upper - lower) / 2;
+            var existingOrder = _resultFileOrderByPath.GetValueOrDefault(Results[middle].FilePath, int.MaxValue);
+            if (existingOrder <= targetOrder)
+                lower = middle + 1;
+            else
+                upper = middle;
+        }
+
+        Results.Insert(lower, fileResultVm);
+        if (incremental)
+            VisibleRows.InsertIncremental(fileResultVm, Results);
+        else
             RequestVisibleRowsRefresh();
-            return;
-        }
-
-        for (var index = 0; index < Results.Count; index++)
-        {
-            if (_resultFileOrderByPath.TryGetValue(Results[index].FilePath, out var existingOrder) &&
-                existingOrder > targetOrder)
-            {
-                Results.Insert(index, fileResultVm);
-                RequestVisibleRowsRefresh();
-                return;
-            }
-        }
-
-        Results.Add(fileResultVm);
-        RequestVisibleRowsRefresh();
     }
 
     private string BuildSnapshotStatus()
     {
+        if (_totalHits == 0)
+        {
+            var fileFailures = _resultsByFilePath.Values.Count(result => result.Error != null);
+            return AppendCapStatus(fileFailures == 0 ? "No matches" : $"No matches. {fileFailures:N0} file(s) could not be searched.");
+        }
         var filesWithHits = _resultsByFilePath.Values.Count(r => r.HitCount > 0);
         return AppendCapStatus($"{_totalHits:N0} line(s) in {filesWithHits} file(s)");
     }
@@ -1205,6 +1240,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         var current = _searchSession;
         _searchSession = null;
         current?.Retire();
+        VisibleRows.EndIncremental(Results);
 
         _resultFileOrderByPath.Clear();
         _activeSessionContext = null;
@@ -1216,8 +1252,10 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         if (updateUi && current != null)
         {
             IsSearching = false;
-            SetBaseStatusText("Search cancelled", SearchStatusPresentation.Both);
+            SetBaseStatusText(_snapshotCoverage == null ? "Search cancelled" : $"Search cancelled. {_snapshotCoverage}.",
+                SearchStatusPresentation.Cancelled);
         }
+        _snapshotCoverage = null;
     }
 
     [RelayCommand]
@@ -1262,7 +1300,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void StartMonitoringNewMatches()
     {
-        if (Volatile.Read(ref _shutdownStarted) != 0 || IsExecutionBlocked || !CanStartMonitoringNewMatches())
+        if (!AreExecutionControlsEnabled || !CanStartMonitoringNewMatches())
             return;
 
         var resultSet = CloneMonitorableResultSet(_monitorableResultSet);
@@ -1344,10 +1382,19 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
     internal void RefreshLoadFreezeState()
     {
-        OnPropertyChanged(nameof(AreTargetAndSourceToggleEnabled));
-        OnPropertyChanged(nameof(AreExecutionControlsEnabled));
-        OnPropertyChanged(nameof(AreResultsInteractionEnabled));
-        OnPropertyChanged(nameof(IsSearchActionButtonEnabled));
+        var reason = ExecutionWaitReason;
+        var enabled = Volatile.Read(ref _shutdownStarted) == 0 && reason.Length == 0;
+        if (_publishedExecutionWaitReason != reason)
+        {
+            _publishedExecutionWaitReason = reason;
+            OnPropertyChanged(nameof(ExecutionWaitReason));
+        }
+        if (_publishedExecutionEnabled != enabled)
+        {
+            _publishedExecutionEnabled = enabled;
+            OnPropertyChanged(nameof(AreExecutionControlsEnabled));
+            ExecuteSearchCommand.NotifyCanExecuteChanged();
+        }
     }
 
     internal void RefreshFilterApplicabilityState()
@@ -1703,10 +1750,12 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
     private string GetVisibleInlineStatusText()
     {
+        if (_visibleOutputFreshness == SearchOutputFreshness.Stale && _baseStatusPresentation == SearchStatusPresentation.Cancelled)
+            return _baseStatusText;
         if (_visibleOutputFreshness != SearchOutputFreshness.None)
             return string.Empty;
 
-        return _baseStatusPresentation is SearchStatusPresentation.InlineOnly or SearchStatusPresentation.Both
+        return _baseStatusPresentation is SearchStatusPresentation.InlineOnly or SearchStatusPresentation.Both or SearchStatusPresentation.Cancelled
             ? _baseStatusText
             : string.Empty;
     }
@@ -1717,12 +1766,13 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             return ScopeExitCancelledStatusText;
 
         if (_visibleOutputFreshness == SearchOutputFreshness.Stale)
-            return SearchOutputStaleStatusText;
+            return _baseStatusPresentation == SearchStatusPresentation.Cancelled
+                ? $"{_baseStatusText} {SearchOutputStaleStatusText}" : SearchOutputStaleStatusText;
 
         if (!string.IsNullOrWhiteSpace(_invalidationStatusText))
             return _invalidationStatusText;
 
-        return _baseStatusPresentation is SearchStatusPresentation.HeaderOnly or SearchStatusPresentation.Both
+        return _baseStatusPresentation is SearchStatusPresentation.HeaderOnly or SearchStatusPresentation.Both or SearchStatusPresentation.Cancelled
             ? _baseStatusText
             : string.Empty;
     }
@@ -1979,18 +2029,15 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
     private void CancelActiveSearchIfOutputContextChanged()
     {
-        if (!IsSearching || _activeSessionContext == null)
+        if (!IsSearching || _activeSessionContext is not { } context)
             return;
 
-        if (MatchesCurrentOutputContext(_activeSessionContext))
+        var invalidationReason = GetVisibleOutputInvalidationReason(context.TargetMode, context.SearchDataMode, context.ExecutionState);
+        if (invalidationReason == SearchOutputInvalidationReason.None)
             return;
 
         if (Results.Count > 0)
         {
-            var invalidationReason = GetVisibleOutputInvalidationReason(
-                _activeSessionContext.TargetMode,
-                _activeSessionContext.SearchDataMode,
-                _activeSessionContext.ExecutionState);
             ApplyInvalidationReason(invalidationReason);
         }
         else
@@ -2003,15 +2050,11 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             _visibleOutputFreshness = SearchOutputFreshness.None;
         }
 
-        CancelActiveSearchSession(updateUi: false);
+        var optionsCancelledSnapshot = context.SearchDataMode == SearchDataMode.DiskSnapshot &&
+            invalidationReason is SearchOutputInvalidationReason.TargetChanged or SearchOutputInvalidationReason.SourceChanged;
+        CancelActiveSearchSession(updateUi: optionsCancelledSnapshot);
         IsSearching = false;
     }
-
-    private bool MatchesCurrentOutputContext(SearchSessionContext sessionContext)
-        => GetVisibleOutputInvalidationReason(
-            sessionContext.TargetMode,
-            sessionContext.SearchDataMode,
-            sessionContext.ExecutionState) == SearchOutputInvalidationReason.None;
 
     private void ApplyVisibleOutputInvalidationIfNeeded()
     {
@@ -2153,7 +2196,8 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private async Task RunSessionUiMutationAsync(
         SearchTailMonitoringSession session,
         CancellationToken ct,
-        Action mutation)
+        Action mutation,
+        bool afterRender = false)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(mutation);
@@ -2170,13 +2214,15 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await _uiDispatcher.InvokeAsync(() =>
+        void Publish()
         {
             if (!IsCurrentSession(session) || ct.IsCancellationRequested)
                 return;
 
             mutation();
-        }).ConfigureAwait(false);
+        }
+
+        await (afterRender ? _uiDispatcher.InvokeAfterRenderAsync(Publish) : _uiDispatcher.InvokeAsync(Publish)).ConfigureAwait(false);
     }
 
     [Conditional("DEBUG")]
@@ -2333,6 +2379,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         None,
         InlineOnly,
         HeaderOnly,
-        Both
+        Both,
+        Cancelled
     }
 }

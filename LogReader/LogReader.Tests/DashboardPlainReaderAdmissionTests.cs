@@ -18,8 +18,11 @@ public sealed class DashboardPlainReaderAdmissionTests
             scheduler.SetForeground("A");
             var reader = new HeldReader(expectedStarts: 24);
             using var tail = new StubFileTailService();
-            var sessions = Enumerable.Range(0, 30).Select(i => new FileSession(
-                new FileSessionKey($@"\\synthetic-{i}\share\held.log", FileEncoding.Utf8),
+            var paths = Enumerable.Range(0, 29)
+                .Select(i => $@"\\synthetic-{i}\share\held.log")
+                .Append(@"C:\fixture\held.log");
+            var sessions = paths.Select(path => new FileSession(
+                new FileSessionKey(path, FileEncoding.Utf8),
                 capabilityFallback ? new NonResumableReader(reader) : reader, tail,
                 new StubEncodingDetectionService(), loadScheduler: scheduler)).ToArray();
             foreach (var session in sessions) session.AttachClient(new Client());

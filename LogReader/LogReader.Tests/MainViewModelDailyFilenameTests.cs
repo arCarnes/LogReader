@@ -25,6 +25,108 @@ public sealed class MainViewModelDailyFilenameTests
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public Task DirectOpen_FollowsTheSameMemberWhenReloadChangesItsDate()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var firstPath = workspace.WriteLog("file.20261202.log");
+            var nextPath = workspace.WriteLog("file.20261203.log");
+            var files = new StubLogFileRepository();
+            var groups = new GatedGroupRead();
+            var daily = Follow(firstPath);
+            await files.AddAsync(daily);
+            await groups.AddAsync(Dashboard("Followed", daily));
+            var vm = workspace.Create(files, groups);
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var dashboard = Assert.Single(vm.Groups);
+            await vm.HandleDashboardGroupInvokedAsync(dashboard).WaitAsync(WaitLimit);
+            groups.Hold = true;
+            var reload = vm.ReloadDashboardAsync(dashboard);
+            var open = Task.CompletedTask;
+            try
+            {
+                await groups.Started.Task.WaitAsync(WaitLimit);
+                open = vm.OpenFilePathAsync(firstPath);
+                await WpfTestHost.FlushAsync();
+                Assert.False(open.IsCompleted);
+                vm.DailyFilenameDateProvider = () => new DateOnly(2026, 12, 3);
+                groups.Release.TrySetResult();
+                await Task.WhenAll(open, reload).WaitAsync(WaitLimit);
+                var tab = Assert.Single(vm.Tabs);
+                Assert.Equal(daily.Id, tab.FileId);
+                Assert.Equal(nextPath, tab.FilePath);
+                Assert.Equal(dashboard.Id, tab.ScopeDashboardId);
+                Assert.Same(tab, vm.SelectedTab);
+            }
+            finally
+            {
+                groups.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(open, reload));
+            }
+        });
+
+    [Fact]
+    public Task ReloadInactiveDashboard_IndexesLocalMemberWhileItsUncProbeIsBlocked()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var active = new LogFileEntry { FilePath = workspace.WriteLog("active.log") };
+            var local = new LogFileEntry { FilePath = workspace.WriteLog("local.log") };
+            var remote = new LogFileEntry { FilePath = @"\\fixture\offline\remote.log" };
+            var files = new StubLogFileRepository();
+            foreach (var entry in new[] { active, local, remote })
+                await files.AddAsync(entry);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("Active", active));
+            await groups.AddAsync(Dashboard("Target", remote, local));
+            var probeStarted = NewSignal();
+            var releaseProbe = NewSignal();
+            var vm = workspace.Create(files, groups,
+                probeMembers: paths => Task.FromResult(paths.ToDictionary(pair => pair.Key, _ => DashboardFileProbeResult.Found)),
+                probeFile: async (path, ct) =>
+                {
+                    if (path != remote.FilePath)
+                        return DashboardFileProbeResult.Found;
+                    probeStarted.TrySetResult();
+                    await releaseProbe.Task.WaitAsync(ct);
+                    return DashboardFileProbeResult.Missing;
+                });
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var target = vm.Groups.Single(group => group.Id == "Target");
+            var activeDashboard = vm.Groups.Single(group => group.Id == "Active");
+            await vm.HandleDashboardGroupInvokedAsync(activeDashboard).WaitAsync(WaitLimit);
+            var activeTab = vm.SelectedTab;
+            var localReady = NewSignal();
+            void ObserveLocalTab(object? sender, NotifyCollectionChangedEventArgs args)
+            {
+                if (args.NewItems?.OfType<LogTabViewModel>().FirstOrDefault(tab => tab.FileId == local.Id) is not { } tab)
+                    return;
+                tab.PropertyChanged += (_, change) =>
+                {
+                    if (change.PropertyName == nameof(tab.IsIndexReady) && tab.IsIndexReady)
+                        localReady.TrySetResult();
+                };
+                if (tab.IsIndexReady)
+                    localReady.TrySetResult();
+            }
+            vm.Tabs.CollectionChanged += ObserveLocalTab;
+            var reload = vm.ReloadDashboardAsync(target);
+            try
+            {
+                await Task.WhenAll(probeStarted.Task, localReady.Task).WaitAsync(WaitLimit);
+                Assert.False(reload.IsCompleted);
+                Assert.Equal(activeDashboard.Id, vm.ActiveDashboardId);
+                Assert.Same(activeTab, vm.SelectedTab);
+            }
+            finally
+            {
+                releaseProbe.TrySetResult();
+                vm.Tabs.CollectionChanged -= ObserveLocalTab;
+                await WpfTestHost.DrainOwnedWorkAsync(reload);
+            }
+        });
+
+    [Fact]
     public Task ImportView_CaseEquivalentFollowedPathReusesSavedFileId()
         => WpfTestHost.RunAsync(async () =>
         {
@@ -1670,6 +1772,23 @@ public sealed class MainViewModelDailyFilenameTests
         });
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private sealed class GatedGroupRead : StubLogGroupRepository, ILogGroupRepository
+    {
+        public bool Hold { get; set; }
+        public TaskCompletionSource Started { get; } = NewSignal();
+        public TaskCompletionSource Release { get; } = NewSignal();
+
+        async Task<List<LogGroup>> ILogGroupRepository.GetAllAsync()
+        {
+            if (Hold)
+            {
+                Started.TrySetResult();
+                await Release.Task;
+            }
+            return await GetAllAsync();
+        }
+    }
 
     private static async Task OpenFromPickerOrDropAsync(MainViewModel vm, MainWindow? window, string path)
     {

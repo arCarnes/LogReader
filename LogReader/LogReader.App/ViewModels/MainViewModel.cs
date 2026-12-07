@@ -92,12 +92,17 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
 
     private int _dashboardLoadDepth;
     private long _scopeNavigationRevision;
+    private long _directOpenSelectionRevision;
+    private readonly CancellationTokenSource _directOpenShutdown = new();
+    private readonly HashSet<Task> _directOpenTasks = new();
+    private bool _showingOpenFileDialog;
     private int _shutdownStarted;
     private bool _disposed;
     private Task _shutdownCleanupTask = Task.CompletedTask;
     private Task _disposeCleanupTask = Task.CompletedTask;
     internal Task ShutdownTask => Task.WhenAll(_workspaceServices.ShutdownTask, _tabMemberRefreshScheduler.ShutdownTask,
-        SearchPanel.ShutdownTask, _shutdownCleanupTask, _disposeCleanupTask, DrainDailyFilenameRefreshForShutdownAsync());
+        SearchPanel.ShutdownTask, _shutdownCleanupTask, _disposeCleanupTask, DrainDailyFilenameRefreshForShutdownAsync(),
+        Task.WhenAll(_directOpenTasks));
     private bool _isDashboardTreeRenameCommitPending;
     private LogGroupViewModel? _pendingDashboardTreeRenameGroup;
 
@@ -120,7 +125,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
 
     public bool AreDashboardNavigationActionsEnabled => !IsShuttingDown;
 
-    public bool IsCurrentDashboardLoading => GetActiveDashboard()?.IsDashboardLoading == true;
+    public bool IsCurrentDashboardLoading => GetActiveDashboard()?.IsDashboardBusy == true;
 
     public bool IsCurrentScopeEmpty => _filteredTabsSnapshot.Count == 0;
 
@@ -415,62 +420,92 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         return _tabWorkspace.OrderTabsForDashboardDisplay(scopedTabs, activeDashboard.Model.FileIds);
     }
 
-    [RelayCommand]
+    public bool CanOpenLogFiles => !IsShuttingDown && !_showingOpenFileDialog;
+
+    [RelayCommand(CanExecute = nameof(CanOpenLogFiles), AllowConcurrentExecutions = true)]
     private async Task OpenFile()
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (!CanOpenLogFiles)
             return;
 
-        var result = _fileDialogService.ShowOpenFileDialog(
-            new OpenFileDialogRequest(
-                "Open Log File",
-                "Log Files (*.log;*.txt)|*.log;*.txt|All Files (*.*)|*.*",
-                Multiselect: true,
-                InitialDirectory: GetDefaultOpenDirectory()));
+        OpenFileDialogResult result;
+        _showingOpenFileDialog = true;
+        NotifyCanOpenLogFilesChanged();
+        try
+        {
+            result = _fileDialogService.ShowOpenFileDialog(
+                new OpenFileDialogRequest(
+                    "Open Log File",
+                    "Log Files (*.log;*.txt)|*.log;*.txt|All Files (*.*)|*.*",
+                    Multiselect: true,
+                    InitialDirectory: GetDefaultOpenDirectory()));
+        }
+        finally
+        {
+            _showingOpenFileDialog = false;
+            NotifyCanOpenLogFilesChanged();
+        }
 
         if (result.Accepted)
             await OpenFilePathsAsync(result.FileNames);
     }
 
-    public async Task OpenFilePathAsync(
+    private void NotifyCanOpenLogFilesChanged()
+    {
+        OnPropertyChanged(nameof(CanOpenLogFiles));
+        OpenFileCommand.NotifyCanExecuteChanged();
+    }
+
+    public Task OpenFilePathAsync(
         string filePath,
         bool reloadIfLoadError = false,
         bool activateTab = true,
         bool deferVisibilityRefresh = false,
         CancellationToken ct = default)
-    {
-        if (ShouldIgnoreLoadAffectingAction())
-            return;
-
-        await ExecuteRecoverableCommandAsync(async () =>
+        => RunDirectOpenAsync(async (openRevision, token) =>
         {
             var activatedTab = await OpenFilePathCoreAsync(
                 filePath,
                 reloadIfLoadError,
                 activateTab,
                 deferVisibilityRefresh,
-                ct);
-            if (activateTab && activatedTab != null)
+                GetActiveDashboard(),
+                openRevision,
+                token);
+            if (activateTab && activatedTab != null && openRevision == _directOpenSelectionRevision)
                 EnsureTabVisibleInCurrentScope(activatedTab);
-        });
-    }
+        }, activateTab, ct);
 
-    internal async Task OpenFilePathsAsync(
+    internal Task OpenFilePathsAsync(
         IEnumerable<string> filePaths,
         bool reloadIfLoadError = false,
         bool activateTab = true,
         bool deferVisibilityRefresh = false,
         CancellationToken ct = default)
-    {
-        if (ShouldIgnoreLoadAffectingAction())
-            return;
-
-        await ExecuteRecoverableCommandAsync(() => OpenFilePathsCoreAsync(
+        => RunDirectOpenAsync((openRevision, token) => OpenFilePathsCoreAsync(
             filePaths,
             reloadIfLoadError,
             activateTab,
             deferVisibilityRefresh,
-            ct));
+            openRevision,
+            token), activateTab, ct);
+
+    private async Task RunDirectOpenAsync(Func<long, CancellationToken, Task> open, bool activateTab, CancellationToken ct)
+    {
+        if (IsShuttingDown)
+            return;
+
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _directOpenShutdown.Token);
+        var openRevision = activateTab ? ++_directOpenSelectionRevision : _directOpenSelectionRevision;
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _directOpenTasks.Add(drained.Task);
+        try { await ExecuteRecoverableCommandAsync(() => open(openRevision, lifetime.Token)); }
+        catch (OperationCanceledException) when (IsShuttingDown && !ct.IsCancellationRequested) { }
+        finally
+        {
+            _directOpenTasks.Remove(drained.Task);
+            drained.TrySetResult();
+        }
     }
 
     private async Task OpenFilePathsCoreAsync(
@@ -478,6 +513,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         bool reloadIfLoadError,
         bool activateTab,
         bool deferVisibilityRefresh,
+        long openRevision,
         CancellationToken ct)
     {
         var paths = filePaths
@@ -488,6 +524,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
             return;
 
         LogTabViewModel? activatedTab = null;
+        var destinationDashboard = GetActiveDashboard();
         var navigationRevision = _scopeNavigationRevision;
         var selectionRevision = _dashboardMemberSelectionRevision;
         using (var loadingLease = BeginWorkspaceLoading(BuildOpenFilesLoadingStatus(processedCount: 0, paths.Count)))
@@ -500,12 +537,15 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
                     reloadIfLoadError,
                     activateTab && navigationRevision == _scopeNavigationRevision && selectionRevision == _dashboardMemberSelectionRevision,
                     deferVisibilityRefresh,
-                    ct);
+                    destinationDashboard,
+                    openRevision,
+                    ct,
+                    () => navigationRevision = _scopeNavigationRevision);
                 loadingLease.SetStatus(BuildOpenFilesLoadingStatus(i + 1, paths.Count));
             }
         }
 
-        if (activateTab && activatedTab != null && navigationRevision == _scopeNavigationRevision &&
+        if (activateTab && activatedTab != null && openRevision == _directOpenSelectionRevision && navigationRevision == _scopeNavigationRevision &&
             selectionRevision == _dashboardMemberSelectionRevision)
             EnsureTabVisibleInCurrentScope(activatedTab);
     }
@@ -515,22 +555,34 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         bool reloadIfLoadError,
         bool activateTab,
         bool deferVisibilityRefresh,
-        CancellationToken ct)
+        LogGroupViewModel? destinationDashboard,
+        long openRevision,
+        CancellationToken ct,
+        Action? onPlaceholderActivated = null)
     {
         var navigationRevision = _scopeNavigationRevision;
         var selectionRevision = _dashboardMemberSelectionRevision;
-        var activeDashboard = GetActiveDashboard();
-        var rolloverMember = FindDailyOpenMember(activeDashboard, filePath, includePreviousPath: true);
-        var targetScopeDashboardId = rolloverMember?.Group.Id ?? await ResolveTargetScopeDashboardIdForOpenAsync(filePath);
+        var requestedPath = filePath;
+        var rolloverMember = FindDailyOpenMember(destinationDashboard, filePath, includePreviousPath: true);
+        var targetScopeDashboardId = rolloverMember?.Group.Id ??
+            await ResolveTargetScopeDashboardIdForOpenAsync(filePath, destinationDashboard?.Id);
         if (targetScopeDashboardId != null)
             rolloverMember ??= FindDailyOpenMember(Groups.FirstOrDefault(group => group.Id == targetScopeDashboardId), filePath);
         if (rolloverMember is { } member)
         {
-            var currentPath = await ResolveRolloverMemberPathAsync(member.Group, member.FileId, ct);
-            if (member.Group != activeDashboard && (currentPath == null || !SamePath(filePath, currentPath)))
+            var waitedForReload = _dashboardActivation.HasPendingExclusiveDashboardTransition(member.Group.Id) &&
+                await _dashboardActivation.WaitForMemberOpenPermissionAsync(member.Group.Id, filePath, ct);
+            var currentPath = waitedForReload ? GetReloadedMemberPath(member) :
+                await ResolveRolloverMemberPathAsync(member.Group, member.FileId, ct);
+            if (member.Group != destinationDashboard && (currentPath == null || !SamePath(filePath, currentPath)))
             {
                 // A physical path selected outside this dashboard can be an archive.
                 targetScopeDashboardId = null;
+                rolloverMember = null;
+            }
+            else if (currentPath == null && waitedForReload)
+            {
+                targetScopeDashboardId = await ResolveTargetScopeDashboardIdForOpenAsync(requestedPath, destinationDashboard?.Id);
                 rolloverMember = null;
             }
             else if (currentPath == null)
@@ -539,15 +591,40 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
                 filePath = currentPath;
         }
 
+        var activatedPlaceholder = false;
         while (!IsShuttingDown)
         {
-            await OpenFilePathInScopeAsync(
-                filePath,
-                targetScopeDashboardId,
-                reloadIfLoadError,
-                activateTab: false,
-                deferVisibilityRefresh,
-                ct);
+            ct.ThrowIfCancellationRequested();
+            if (targetScopeDashboardId != null && _dashboardActivation.TryReopenClosedMember(targetScopeDashboardId, filePath) is { } reopening)
+            {
+                await reopening.WaitAsync(ct);
+            }
+            else
+            {
+                if (targetScopeDashboardId is { } dashboardId &&
+                    await _dashboardActivation.WaitForMemberOpenPermissionAsync(dashboardId, filePath, ct))
+                {
+                    if (rolloverMember is { } followed && GetReloadedMemberPath(followed) is { } retainedPath)
+                    {
+                        filePath = retainedPath;
+                    }
+                    else
+                    {
+                        filePath = requestedPath;
+                        targetScopeDashboardId = await ResolveTargetScopeDashboardIdForOpenAsync(filePath, destinationDashboard?.Id);
+                        rolloverMember = FindDailyOpenMember(Groups.FirstOrDefault(group => group.Id == targetScopeDashboardId), filePath);
+                    }
+                    continue;
+                }
+                await OpenFilePathInScopeAsync(
+                    filePath,
+                    targetScopeDashboardId,
+                    reloadIfLoadError,
+                    activateTab: false,
+                    deferVisibilityRefresh,
+                    ct,
+                    onAdHocPlaceholder: activateTab ? ActivatePlaceholder : null);
+            }
 
             // Rollover can remove the loading placeholder before taking its tab snapshot.
             if (rolloverMember is not { } openedMember)
@@ -560,13 +637,30 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
             filePath = currentPath;
         }
 
-        if (!activateTab || IsShuttingDown || navigationRevision != _scopeNavigationRevision ||
-            selectionRevision != _dashboardMemberSelectionRevision)
+        if (activatedPlaceholder || !CanActivate())
             return null;
         var tab = FindTabInScope(filePath, targetScopeDashboardId);
         if (tab != null)
             SelectedTab = tab;
         return tab;
+
+        string? GetReloadedMemberPath((LogGroupViewModel Group, string FileId) member)
+            => Groups.Contains(member.Group)
+                ? member.Group.MemberFiles.FirstOrDefault(row => row.FileId == member.FileId && !row.HasPathResolutionError)?.FilePath
+                : null;
+
+        bool CanActivate() => activateTab && !IsShuttingDown && openRevision == _directOpenSelectionRevision && navigationRevision == _scopeNavigationRevision &&
+            selectionRevision == _dashboardMemberSelectionRevision;
+
+        void ActivatePlaceholder(LogTabViewModel tab)
+        {
+            if (!CanActivate())
+                return;
+            EnsureTabVisibleInCurrentScope(tab);
+            SelectedTab = tab;
+            activatedPlaceholder = true;
+            onPlaceholderActivated?.Invoke();
+        }
     }
 
     private WorkspaceLoadingLease BeginWorkspaceLoading(string statusText)
@@ -615,23 +709,33 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         }
     }
 
-    [RelayCommand]
+    private bool CanCloseTab(LogTabViewModel? tab)
+        => !IsShuttingDown && tab != null && !tab.IsShutdownOrDisposed && tab.CloseWaitReason.Length == 0 && Tabs.Contains(tab);
+
+    [RelayCommand(CanExecute = nameof(CanCloseTab), AllowConcurrentExecutions = true)]
     private async Task CloseTab(LogTabViewModel? tab)
     {
-        if (ShouldIgnoreLoadAffectingAction())
+        if (!CanCloseTab(tab))
             return;
 
-        BeginTabCollectionNotificationSuppression();
-        try
+        await RunViewActionAsync(async () =>
         {
-            await _tabWorkspace.CloseTabAsync(tab);
-            ClearActiveDashboardWhenNoScopedTabsRemain();
-            ClearActiveDashboardWhenNoTabsRemain();
-        }
-        finally
-        {
-            await EndTabCollectionNotificationSuppressionAsync();
-        }
+            BeginTabCollectionNotificationSuppression();
+            try
+            {
+                await _tabWorkspace.CloseTabAsync(tab);
+                if (tab!.ScopeDashboardId is { } dashboardId)
+                {
+                    _dashboardActivation.CancelClosedTabOpen(dashboardId, tab.FilePath);
+                    if (Groups.FirstOrDefault(group => group.Id == dashboardId) is { IsDashboardLoading: false } group)
+                        _dashboardActivation.RefreshSettledLoadProgress(group);
+                }
+                CloseTabCommand.NotifyCanExecuteChanged();
+                ClearActiveDashboardWhenNoScopedTabsRemain();
+                ClearActiveDashboardWhenNoTabsRemain();
+            }
+            finally { await EndTabCollectionNotificationSuppressionAsync(); }
+        });
     }
 
     public async Task CloseAllTabsAsync()
@@ -863,6 +967,12 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _shutdownCleanupTask = completion.Task;
         var errors = new List<Exception>();
+        CaptureCleanup(_directOpenShutdown.Cancel, errors);
+        CaptureCleanup(NotifyCanOpenLogFilesChanged, errors);
+        CaptureCleanup(CloseTabCommand.NotifyCanExecuteChanged, errors);
+        CaptureCleanup(ReloadDashboardCommand.NotifyCanExecuteChanged, errors);
+        CaptureCleanup(UnloadDashboardCommand.NotifyCanExecuteChanged, errors);
+        OnPropertyChanged(nameof(AreDashboardNavigationActionsEnabled));
         CaptureCleanup(_dailyFilenameRetryCancellation.Cancel, errors);
         CaptureCleanup(_workspaceServices.BeginShutdown, errors);
         CaptureCleanup(_tabMemberRefreshScheduler.Shutdown, errors);
@@ -959,6 +1069,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
 
         _dashboardWorkspace.ExpansionStateChanged -= DashboardExpansionStateChanged;
         CaptureCleanup(_dailyFilenameRetryCancellation.Dispose, errors);
+        CaptureCleanup(_directOpenShutdown.Dispose, errors);
         CaptureCleanup(_uiStatePersistence.Dispose, errors);
         CaptureCleanup(_workspaceServices.Dispose, errors);
         CompleteCleanup(completion, errors);

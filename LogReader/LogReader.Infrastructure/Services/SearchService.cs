@@ -6,7 +6,7 @@ using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 
-public class SearchService : ISearchService
+public class SearchService : ISearchService, IIncrementalDiskSearchService
 {
     private const int BufferSize = 256 * 1024; // 256KB read buffer for search
     private const FileShare LogReadShare = FileShare.ReadWrite | FileShare.Delete;
@@ -508,10 +508,24 @@ public class SearchService : ISearchService
         return false;
     }
 
-    public async Task<IReadOnlyList<SearchResult>> SearchFilesAsync(
+    public Task<IReadOnlyList<SearchResult>> SearchFilesAsync(
         SearchRequest request,
         IDictionary<string, FileEncoding> fileEncodings,
         CancellationToken ct = default)
+        => SearchFilesCoreAsync(request, fileEncodings, fileCompleted: null, ct);
+
+    Task<IReadOnlyList<SearchResult>> IIncrementalDiskSearchService.SearchFilesIncrementallyAsync(
+        SearchRequest request,
+        IDictionary<string, FileEncoding> fileEncodings,
+        Action<SearchResult> fileCompleted,
+        CancellationToken ct)
+        => SearchFilesCoreAsync(request, fileEncodings, fileCompleted, ct);
+
+    private async Task<IReadOnlyList<SearchResult>> SearchFilesCoreAsync(
+        SearchRequest request,
+        IDictionary<string, FileEncoding> fileEncodings,
+        Action<SearchResult>? fileCompleted,
+        CancellationToken ct)
     {
         var plan = AdaptiveParallelismPolicy.CreatePlan(
             ToParallelismOperation(request.Usage),
@@ -530,7 +544,9 @@ public class SearchService : ISearchService
         var workerCount = Math.Min(plan.GlobalLimit, plan.TargetCount);
         using var gates = AdaptiveParallelismGateSet.Create(plan);
         var workers = Enumerable.Range(0, workerCount)
-            .Select(_ => RunWorkerAsync())
+            // Opening an SMB file is synchronous. An interactive worker must not stop
+            // the caller or the other workers from starting while that open is blocked.
+            .Select(_ => fileCompleted == null ? RunWorkerAsync() : Task.Run(RunWorkerAsync, ct))
             .ToArray();
 
         await Task.WhenAll(workers).ConfigureAwait(false);
@@ -547,10 +563,14 @@ public class SearchService : ISearchService
                     return;
 
                 var targetIndex = workOrder[workOrderIndex];
+                SearchResult result;
                 using (await gates.AcquireAsync(plan.Targets[targetIndex], ct).ConfigureAwait(false))
                 {
-                    results[targetIndex] = await SearchTargetAsync(targetIndex).ConfigureAwait(false);
+                    result = await SearchTargetAsync(targetIndex).ConfigureAwait(false);
+                    results[targetIndex] = result;
                 }
+                if (!result.WasCancelled && !ct.IsCancellationRequested)
+                    fileCompleted?.Invoke(result);
             }
         }
 

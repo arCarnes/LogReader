@@ -134,16 +134,6 @@ public partial class TabStripView : UserControl
             ViewModel?.TogglePinTab(tab);
     }
 
-    private async void CloseTab_Click(object sender, RoutedEventArgs e)
-    {
-        var viewModel = ViewModel;
-        if (viewModel?.IsLoadAffectingActionFrozen == true)
-            return;
-
-        if (sender is MenuItem mi && mi.Tag is LogTabViewModel tab)
-            await viewModel!.RunViewActionAsync(() => viewModel.CloseTabCommand.ExecuteAsync(tab));
-    }
-
     private async void CloseOtherTabs_Click(object sender, RoutedEventArgs e)
     {
         var viewModel = ViewModel;

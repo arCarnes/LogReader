@@ -39,6 +39,19 @@ public interface ILogFileRepository
     /// <summary>Gets the existing entry for a file path, or creates one atomically when missing.</summary>
     Task<LogFileEntry> GetOrCreateByPathAsync(string filePath, DateTime? lastOpenedAtUtc = null);
 
+    /// <summary>Records opens for existing file IDs without moving their last-opened timestamps backwards.</summary>
+    async Task RecordOpenedFilesAsync(IReadOnlyCollection<string> fileIds, DateTime openedAtUtc)
+    {
+        var entries = await GetByIdsAsync(fileIds);
+        foreach (var entry in entries.Values)
+        {
+            if (entry.LastOpenedAt >= openedAtUtc)
+                continue;
+            entry.LastOpenedAt = openedAtUtc;
+            await UpdateAsync(entry);
+        }
+    }
+
     /// <summary>Adds a new log file entry.</summary>
     Task AddAsync(LogFileEntry entry);
 

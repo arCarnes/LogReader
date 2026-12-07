@@ -10,6 +10,9 @@ using LogReader.App.Services;
 [Collection(nameof(ExclusiveTestCollection))]
 public sealed class RepeatLaunchDesktopTests
 {
+    private const int ShowMaximized = 3;
+    private const int ShowMinimized = 6;
+
     [Theory]
     [InlineData("direct", false, false)]
     [InlineData("direct", true, false)]
@@ -42,15 +45,9 @@ public sealed class RepeatLaunchDesktopTests
             }, "the primary window", cancellationToken);
 
             if (maximize)
-            {
-                Assert.True(PostMessage(primaryWindow, 0x0112, 0xF030, 0)); // WM_SYSCOMMAND, SC_MAXIMIZE
-                await WaitForAsync(() => IsZoomed(primaryWindow), "the maximized window", cancellationToken);
-            }
+                await SetInitialWindowStateAsync(primaryWindow, ShowMaximized, IsZoomed, "the maximized window", cancellationToken);
             if (minimize)
-            {
-                Assert.True(PostMessage(primaryWindow, 0x0112, 0xF020, 0)); // WM_SYSCOMMAND, SC_MINIMIZE
-                await WaitForAsync(() => IsIconic(primaryWindow), "the minimized window", cancellationToken);
-            }
+                await SetInitialWindowStateAsync(primaryWindow, ShowMinimized, IsIconic, "the minimized window", cancellationToken);
 
             var launchTarget = route switch
             {
@@ -76,6 +73,18 @@ public sealed class RepeatLaunchDesktopTests
             Assert.True(primary.CloseMainWindow());
             await primary.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
         });
+
+    private static Task SetInitialWindowStateAsync(IntPtr window, int command, Func<IntPtr, bool> isInState, string expected,
+        CancellationToken cancellationToken)
+        => WaitForAsync(() =>
+        {
+            if (isInState(window))
+                return true;
+
+            // The HWND is discoverable before WPF finishes its initial window placement.
+            Assert.True(ShowWindowAsync(window, command), $"Could not request {expected}.");
+            return false;
+        }, expected, cancellationToken);
 
     private static async Task BringLaunchingProcessToForegroundAsync(CancellationToken cancellationToken)
     {
@@ -284,9 +293,9 @@ public sealed class RepeatLaunchDesktopTests
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(IntPtr window);
 
-    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessage(IntPtr window, uint message, nint wParam, nint lParam);
+    private static extern bool ShowWindowAsync(IntPtr window, int command);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

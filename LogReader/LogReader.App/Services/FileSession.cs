@@ -175,11 +175,13 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             return _interactiveLoadTask?.WaitAsync(ct) ?? Task.CompletedTask;
     }
 
-    private IReadOnlyList<string> GetDashboardScopes()
+    private IReadOnlyList<string> GetLoadScopes()
     {
         lock (_clientGate)
-            return _clients.Where(client => !client.IsSessionClientDisposed && client.DashboardScopeId != null)
-                .Select(client => client.DashboardScopeId!).Distinct(StringComparer.Ordinal).ToArray();
+            return _clients.Where(client => !client.IsSessionClientDisposed &&
+                    (client.DashboardScopeId != null || SupportsInteractiveLoading))
+                .Select(client => client.DashboardScopeId ?? DashboardLoadScheduler.AdHocScope)
+                .Distinct(StringComparer.Ordinal).ToArray();
     }
 
     internal Task<RecentLogPreview?> ReadRecentPreviewAsync(CancellationToken ct)
@@ -199,7 +201,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             encoding = (await ResolveEffectiveEncodingAsync(ct, preview: true).ConfigureAwait(false)).ResolvedEncoding;
         return await Task.Run(async () =>
         {
-            using var lease = await _loadScheduler!.AcquireAsync(FilePath, GetDashboardScopes, preview: true, ct).ConfigureAwait(false);
+            using var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview: true, ct).ConfigureAwait(false);
             return await ((IInteractiveLogReaderService)_logReader).ReadRecentPreviewAsync(FilePath, encoding, ct).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
     }
@@ -208,7 +210,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
     {
         if (_loadScheduler == null)
             return await action();
-        using var lease = await _loadScheduler.AcquireAsync(FilePath, GetDashboardScopes, preview: false, ct);
+        using var lease = await _loadScheduler.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct);
         return await action();
     }
 
@@ -437,19 +439,27 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             var totalLines = newIndex.LineCount;
             var fileSizeBytes = newIndex.FileSize;
             var lastModifiedLocal = GetLastModifiedLocal(FilePath);
+            var completedIndex = newIndex;
             using (await _lineIndexGate.EnterWriteAsync(loadToken).ConfigureAwait(false))
             {
-                _lineIndex = newIndex;
+                _lineIndex = completedIndex;
             }
-
-            await PublishCurrentGenerationTokenChangedAsync(
-                FileGenerationToken.Unknown,
-                newIndex.GenerationToken).ConfigureAwait(false);
-
             newIndex = null;
-            await PublishTotalLinesAsync(totalLines).ConfigureAwait(false);
-            await PublishFileMetadataAsync(fileSizeBytes, lastModifiedLocal).ConfigureAwait(false);
-            await PublishFileMissingAsync(false).ConfigureAwait(false);
+            await InvokeOnSessionContextAsync(() =>
+            {
+                if (IsShutdownOrDisposed || !ReferenceEquals(Volatile.Read(ref _lineIndex), completedIndex))
+                    return;
+
+                // Publish the index together with its metadata so a visible placeholder does
+                // not refresh the file row and viewport between separate dispatcher calls.
+                if (completedIndex.GenerationToken.IsKnown)
+                    OnPropertyChanged(nameof(CurrentGenerationToken));
+                TotalLines = totalLines;
+                FileSizeBytes = fileSizeBytes;
+                LastModifiedLocal = lastModifiedLocal;
+                IsFileMissing = false;
+            }).ConfigureAwait(false);
+            loadToken.ThrowIfCancellationRequested();
 
             if (IsShutdownOrDisposed)
             {
@@ -468,7 +478,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         catch (Exception ex)
         {
             newIndex?.Dispose();
-            await PublishLoadFailureAsync(ex.Message).ConfigureAwait(false);
+            await PublishLoadFailureAsync(ex.Message, loadToken).ConfigureAwait(false);
         }
         finally
         {
@@ -661,9 +671,9 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
 
     private async Task<EncodingHelper.EncodingDecision> ResolveEffectiveEncodingAsync(CancellationToken ct, bool preview = false)
     {
-        if (RequestedEncoding == FileEncoding.Auto && _loadScheduler != null && (_interactiveLoading || GetDashboardScopes().Count > 0))
+        if (RequestedEncoding == FileEncoding.Auto && _loadScheduler != null && (_interactiveLoading || GetLoadScopes().Count > 0))
         {
-            using var lease = await _loadScheduler!.AcquireAsync(FilePath, GetDashboardScopes, preview, ct).ConfigureAwait(false);
+            using var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview, ct).ConfigureAwait(false);
             // The synchronous detector may be inside an OS read. Retain admission until it returns.
             var decision = await Task.Run(() => _encodingDetectionService.ResolveEncodingDecision(FilePath, RequestedEncoding)).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
@@ -685,8 +695,8 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         {
             if (!_interactiveLoading || !SupportsInteractiveLoading)
             {
-                using var admission = _loadScheduler != null && (_interactiveLoading || GetDashboardScopes().Count > 0)
-                    ? await _loadScheduler.AcquireAsync(FilePath, GetDashboardScopes, preview: false, ct).ConfigureAwait(false)
+                using var admission = _loadScheduler != null && (_interactiveLoading || GetLoadScopes().Count > 0)
+                    ? await _loadScheduler.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct).ConfigureAwait(false)
                     : null;
                 await InvokeOnSessionContextAsync(() => LoadPhase = FileLoadPhase.Indexing).ConfigureAwait(false);
                 // Retain admission until the reader itself returns, even when it ignores cancellation.
@@ -703,7 +713,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                     bool completed;
                     var created = false;
                     var fallback = false;
-                    using (var lease = await _loadScheduler!.AcquireAsync(FilePath, GetDashboardScopes, preview: false, ct).ConfigureAwait(false))
+                    using (var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct).ConfigureAwait(false))
                     {
                         try
                         {
@@ -742,7 +752,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                     if (fallback)
                     {
                         await InvokeOnSessionContextAsync(() => LoadPhase = FileLoadPhase.Indexing).ConfigureAwait(false);
-                        using var lease = await _loadScheduler!.AcquireAsync(FilePath, GetDashboardScopes, preview: false, ct).ConfigureAwait(false);
+                        using var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct).ConfigureAwait(false);
                         return await _logReader.BuildIndexAsync(FilePath, encoding, ct).ConfigureAwait(false);
                     }
                     var progress = build!.Progress;
@@ -875,9 +885,11 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             LoadPhase = HasLoadError ? FileLoadPhase.Failed : HasNoLineIndex ? FileLoadPhase.Pending : FileLoadPhase.Indexed;
         });
 
-    private Task PublishLoadFailureAsync(string errorMessage)
+    private Task PublishLoadFailureAsync(string errorMessage, CancellationToken loadToken = default)
         => InvokeOnSessionContextAsync(() =>
         {
+            if (IsShutdownOrDisposed || loadToken.IsCancellationRequested)
+                return;
             LastErrorMessage = errorMessage;
             HasLoadError = true;
         });

@@ -62,7 +62,7 @@ public partial class MainViewModel
         if (string.IsNullOrEmpty(ActiveDashboardId))
             return;
 
-        if (IsDashboardLoading)
+        if (IsCurrentDashboardLoading)
             return;
 
         if (BuildFilteredTabsSnapshot().Count > 0)
@@ -176,6 +176,8 @@ public partial class MainViewModel
         {
             foreach (var tab in e.NewItems.OfType<LogTabViewModel>())
             {
+                if (tab.ScopeDashboardId is { } dashboardId)
+                    tab.CloseWaitReason = Groups.FirstOrDefault(group => group.Id == dashboardId)?.TransitionStatus ?? string.Empty;
                 tab.PropertyChanged -= Tab_PropertyChanged;
                 tab.PropertyChanged += Tab_PropertyChanged;
             }
@@ -437,9 +439,7 @@ public partial class MainViewModel
         SearchPanel.RefreshLoadFreezeState();
         FilterPanel.RefreshLoadFreezeState();
         var dashboard = GetActiveDashboard();
-        DashboardLoadingStatusText = dashboard?.DashboardLoadStatus ?? string.Empty;
-        if (dashboard?.IsDashboardLoading == true && SelectedTab?.ScopeDashboardId == dashboard.Id)
-            DashboardLoadingStatusText += $" — {SelectedTab.LoadingProgressText}";
+        DashboardLoadingStatusText = dashboard?.RowLoadStatus ?? string.Empty;
     }
 
     internal void SetBackgroundTailingThrottle(bool enabled)
@@ -547,19 +547,25 @@ public partial class MainViewModel
         => _dashboardWorkspace.ApplyDashboardTreeFilter();
 
     internal LogTabViewModel? FindTabInScope(string filePath, string? scopeDashboardId)
-    {
-        return Tabs.FirstOrDefault(tab =>
-            string.Equals(tab.FilePath, filePath, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(tab.ScopeDashboardId, scopeDashboardId, StringComparison.Ordinal));
-    }
+        => _tabWorkspace.FindOpenTab(filePath, scopeDashboardId);
 
-    internal async Task OpenFilePathInScopeAsync(
+    internal Task OpenFilePathInScopeAsync(
         string filePath,
         string? scopeDashboardId,
         bool reloadIfLoadError = false,
         bool activateTab = true,
         bool deferVisibilityRefresh = false,
         CancellationToken ct = default)
+        => OpenFilePathInScopeAsync(filePath, scopeDashboardId, reloadIfLoadError, activateTab, deferVisibilityRefresh, ct, null);
+
+    private async Task OpenFilePathInScopeAsync(
+        string filePath,
+        string? scopeDashboardId,
+        bool reloadIfLoadError,
+        bool activateTab,
+        bool deferVisibilityRefresh,
+        CancellationToken ct,
+        Action<LogTabViewModel>? onAdHocPlaceholder)
     {
         if (scopeDashboardId != null)
         {
@@ -582,7 +588,8 @@ public partial class MainViewModel
             reloadIfLoadError,
             activateTab,
             deferVisibilityRefresh,
-            ct);
+            ct,
+            onAdHocPlaceholder: onAdHocPlaceholder);
     }
 
     internal void BeginDashboardLoadCycle(string dashboardId) => _tabWorkspace.BeginDashboardLoadCycle(dashboardId);
@@ -615,34 +622,34 @@ public partial class MainViewModel
     internal Task CompleteDashboardPlaceholderAsync(TabWorkspaceService.PreparedTabOpen prepared, CancellationToken ct)
         => _tabWorkspace.CompleteDeferredFileOpenAsync(prepared, ct);
 
-    private Task<string?> ResolveTargetScopeDashboardIdForOpenAsync(string filePath)
-        => ResolveTargetScopeDashboardIdAsync(filePath, ScopeResolutionMode.Open);
+    private Task<string?> ResolveTargetScopeDashboardIdForOpenAsync(string filePath, string? dashboardId)
+        => ResolveTargetScopeDashboardIdAsync(filePath, ScopeResolutionMode.Open, dashboardId);
 
     private Task<string?> ResolveTargetScopeDashboardIdForNavigationAsync(string filePath)
-        => ResolveTargetScopeDashboardIdAsync(filePath, ScopeResolutionMode.Navigation);
+        => ResolveTargetScopeDashboardIdAsync(filePath, ScopeResolutionMode.Navigation, ActiveDashboardId);
 
-    private async Task<string?> ResolveTargetScopeDashboardIdAsync(string filePath, ScopeResolutionMode mode)
+    private async Task<string?> ResolveTargetScopeDashboardIdAsync(string filePath, ScopeResolutionMode mode, string? dashboardId)
     {
         if (mode == ScopeResolutionMode.Navigation &&
-            FindTabInScope(filePath, ActiveDashboardId) != null)
+            FindTabInScope(filePath, dashboardId) != null)
         {
-            return ActiveDashboardId;
+            return dashboardId;
         }
 
         var fileId = await TryResolveFileIdByPathAsync(filePath);
-        if (!string.IsNullOrEmpty(ActiveDashboardId))
+        if (!string.IsNullOrEmpty(dashboardId))
         {
-            if (_dashboardActivation.TryGetDashboardEffectivePaths(ActiveDashboardId, out var effectivePaths) &&
+            if (_dashboardActivation.TryGetDashboardEffectivePaths(dashboardId, out var effectivePaths) &&
                 effectivePaths.Contains(filePath))
             {
-                return ActiveDashboardId;
+                return dashboardId;
             }
 
             if (!string.IsNullOrEmpty(fileId) &&
-                DashboardContainsFile(ActiveDashboardId, fileId) &&
-                CanOpenPhysicalPathInDashboard(ActiveDashboardId, fileId, filePath))
+                DashboardContainsFile(dashboardId, fileId) &&
+                CanOpenPhysicalPathInDashboard(dashboardId, fileId, filePath))
             {
-                return ActiveDashboardId;
+                return dashboardId;
             }
         }
         else if (mode == ScopeResolutionMode.Navigation &&

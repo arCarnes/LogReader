@@ -6,6 +6,42 @@ using LogReader.Core.Models;
 
 public sealed partial class DashboardLoadingResponsivenessTests
 {
+    [Fact]
+    public Task UnloadDashboard_DrainsWithoutFaultingADirectReopenWaitingForAClosedTab()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(includeSmallInFirstDashboard: true, plainReader: true);
+            var vm = fixture.ViewModel;
+            var group = vm.Groups[0];
+            var load = vm.HandleDashboardGroupInvokedAsync(group);
+            var reopen = Task.CompletedTask;
+            var unload = Task.CompletedTask;
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var loading = Assert.Single(vm.Tabs, tab => tab.FilePath == fixture.LargePath);
+                await vm.CloseTabCommand.ExecuteAsync(loading).WaitAsync(timeout);
+                Assert.False(load.IsCompleted);
+
+                reopen = vm.OpenFilePathAsync(fixture.LargePath);
+                Assert.False(reopen.IsCompleted);
+                unload = vm.UnloadDashboardAsync(group);
+                await reopen.WaitAsync(timeout);
+                Assert.False(unload.IsCompleted);
+
+                fixture.Reader.Release();
+                await Task.WhenAll(load, unload).WaitAsync(timeout);
+                Assert.Empty(vm.Tabs);
+                Assert.Null(vm.ActiveDashboardId);
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(load, reopen, unload));
+            }
+        });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -50,6 +86,72 @@ public sealed partial class DashboardLoadingResponsivenessTests
             {
                 groups.Release();
                 await reload.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task DirectOpen_RechecksItsDashboardDestinationAfterReload(bool drop, bool removeMember)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var groups = new GatedReloadRepository();
+            await using var fixture = await CreateAsync(groupRepository: groups, acceptFileDialog: true);
+            var vm = fixture.ViewModel;
+            var group = vm.Groups[0];
+            var timeout = TimeSpan.FromSeconds(5);
+            fixture.Reader.Release();
+            await vm.HandleDashboardGroupInvokedAsync(group).WaitAsync(timeout);
+            var original = vm.SelectedTab!;
+            groups.Hold = true;
+            var reload = vm.ReloadDashboardAsync(group);
+            Task? direct = null;
+            try
+            {
+                await groups.Started.Task.WaitAsync(timeout);
+                if (drop)
+                {
+                    var window = new LogReader.App.Views.MainWindow { DataContext = vm };
+                    var data = new System.Windows.DataObject(System.Windows.DataFormats.FileDrop, new[] { fixture.LargePath });
+                    Assert.Equal(System.Windows.DragDropEffects.Copy, window.GetDragOverEffects(data));
+                    direct = window.HandleFileDropAsync(data);
+                }
+                else
+                {
+                    Assert.True(vm.OpenFileCommand.CanExecute(null));
+                    direct = vm.OpenFileCommand.ExecuteAsync(null);
+                }
+
+                await WpfTestHost.FlushAsync();
+                Assert.False(direct.IsCompleted);
+                Assert.Same(original, Assert.Single(vm.Tabs));
+                Assert.False(vm.CloseTabCommand.CanExecute(original));
+                Assert.Contains("Reloading", original.CloseWaitReason);
+
+                if (removeMember)
+                {
+                    var saved = await groups.GetAllAsync();
+                    await groups.ReplaceAllAsync(saved.Select(model => model.Id == group.Id
+                        ? new LogGroup { Id = model.Id, Name = model.Name, SortOrder = model.SortOrder }
+                        : model).ToList());
+                }
+                groups.Release();
+                await Task.WhenAll(reload, direct).WaitAsync(timeout);
+                var replacement = Assert.Single(vm.Tabs);
+                Assert.NotSame(original, replacement);
+                Assert.True(replacement.IsIndexReady);
+                Assert.Equal(removeMember ? null : group.Id, replacement.ScopeDashboardId);
+                if (!removeMember)
+                    Assert.Same(replacement, vm.SelectedTab);
+                Assert.True(vm.CloseTabCommand.CanExecute(replacement));
+            }
+            finally
+            {
+                groups.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(reload, direct ?? Task.CompletedTask));
             }
         });
     }

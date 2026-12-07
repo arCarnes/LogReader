@@ -185,6 +185,9 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
     public bool IsAdHocScope => string.IsNullOrEmpty(ScopeDashboardId);
 
+    [ObservableProperty]
+    private string _closeWaitReason = string.Empty;
+
     public string FileName => Path.GetFileName(FilePath);
 
     [ObservableProperty]
@@ -315,7 +318,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         else
         {
             await SetStatusTextAsync(Encoding == FileEncoding.Auto ? "Detecting encoding..." : "Building index...").ConfigureAwait(false);
-            if (!IsAdHocScope)
+            if (!IsAdHocScope || _interactiveContent)
                 await session.EnsureInteractiveLoadAsync();
             else
                 await session.LoadAsync();
@@ -334,7 +337,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         var initialStart = IsFilterActive
             ? 0
             : Math.Max(0, TotalLines - _viewportService.ViewportLineCount);
-        if (!IsAdHocScope)
+        if (!IsAdHocScope || _interactiveContent)
             await LoadOrDeferDashboardViewportAsync(initialStart).ConfigureAwait(false);
         else
             await LoadViewportAsync(initialStart, _viewportService.ViewportLineCount).ConfigureAwait(false);
@@ -361,6 +364,18 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
     internal RecentTabState CaptureRecentState()
     {
+        if ((_restoringDashboardContent || HasLoadError) && UnrestoredRecentState is { } saved)
+        {
+            return new RecentTabState
+            {
+                RequestedEncoding = saved.RequestedEncoding,
+                IsPinned = IsPinned,
+                ViewportStartLine = saved.ViewportStartLine,
+                NavigateToLineNumber = saved.NavigateToLineNumber,
+                FilterSnapshot = saved.FilterSnapshot
+            };
+        }
+
         return new RecentTabState
         {
             RequestedEncoding = Encoding,
@@ -384,7 +399,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         var restoreViewportStart = AutoScrollEnabled
             ? Math.Max(0, DisplayLineCount - _viewportService.ViewportLineCount)
             : state.ViewportStartLine;
-        if (!IsAdHocScope)
+        if (!IsAdHocScope || _interactiveContent)
             await LoadOrDeferDashboardViewportAsync(restoreViewportStart, ct);
         else
             await LoadViewportAsync(restoreViewportStart, _viewportService.ViewportLineCount, ct);
@@ -596,6 +611,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     {
         var clearedFilter = false;
         var shouldReload = false;
+        FileSessionLease? previewLease = null;
         await _filterMutationGate.WaitAsync();
         try
         {
@@ -609,7 +625,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 clearedFilter = true;
             }
 
-            shouldReload = !_session.HasNoLineIndex || _session.IsLoading;
+            shouldReload = !_session.HasNoLineIndex || _session.IsLoading || _encodingReloadPreviewLease != null ||
+                (IsAdHocScope && _interactiveContent && _session.HasLoadError);
             var skipInitialEncodingResolution = shouldReload && value == FileEncoding.Auto;
             EncodingHelper.EncodingDecision? pendingAutoEncodingDecision = skipInitialEncodingResolution
                 ? new EncodingHelper.EncodingDecision(
@@ -618,6 +635,11 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                     _lastResolvedAutoEncodingStatusText)
                 : null;
             RebindSession(value, skipInitialEncodingResolution, raiseSessionSnapshot: !shouldReload, pendingAutoEncodingDecision);
+            if (shouldReload && IsAdHocScope && _interactiveContent)
+            {
+                previewLease = _sessionLease;
+                BeginEncodingReloadPreview(previewLease);
+            }
         }
         finally
         {
@@ -639,7 +661,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         if (!shouldReload)
             return;
 
-        await ReloadSessionAfterEncodingChangeAsync();
+        await ReloadSessionAfterEncodingChangeAsync(previewLease);
     }
 
     public void OnBecameVisible()
@@ -907,7 +929,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         var filterViewportStartLine = AutoScrollEnabled
             ? Math.Max(0, DisplayLineCount - _viewportService.ViewportLineCount)
             : 0;
-        if (!IsAdHocScope)
+        if (!IsAdHocScope || _interactiveContent)
         {
             await LoadOrDeferDashboardViewportAsync(filterViewportStartLine, ct);
             ct.ThrowIfCancellationRequested();
@@ -1356,8 +1378,12 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 OnPropertyChanged(nameof(LastModifiedLocal));
                 break;
             case nameof(FileSession.IsLoading):
+                if (IsAdHocScope && _interactiveContent && IsLoading && _previewSelected && _previewCts == null)
+                    SetPreviewSelected(true);
                 OnPropertyChanged(nameof(IsLoading));
                 OnPropertyChanged(nameof(IsIndexReady));
+                if (!_restoringDashboardContent)
+                    OnPropertyChanged(nameof(HasPreview));
                 OnPropertyChanged(nameof(ShowIndexedContent));
                 OnPropertyChanged(nameof(IsWaitingForContent));
                 NotifyIndexNavigationChanged();
@@ -1374,6 +1400,9 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 if (_session.HasLoadError && !string.IsNullOrWhiteSpace(_session.LastErrorMessage))
                     SetStatusTextFromAnyThread($"Error: {_session.LastErrorMessage}");
                 OnPropertyChanged(nameof(HasLoadError));
+                OnPropertyChanged(nameof(CanChangeEncoding));
+                OnPropertyChanged(nameof(HasPreview));
+                OnPropertyChanged(nameof(IsWaitingForContent));
                 break;
             case nameof(FileSession.LastErrorMessage):
                 if (_session.HasLoadError && !string.IsNullOrWhiteSpace(_session.LastErrorMessage))
@@ -1522,7 +1551,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         _ = InvokeOnUiAsync(() => StatusText = statusText);
     }
 
-    private async Task ReloadSessionAfterEncodingChangeAsync()
+    private async Task ReloadSessionAfterEncodingChangeAsync(FileSessionLease? previewLease)
     {
         try
         {
@@ -1530,7 +1559,12 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         }
         finally
         {
-            await InvokeOnUiAsync(() => OnPropertyChanged(nameof(IsLoading))).ConfigureAwait(false);
+            await InvokeOnUiAsync(async () =>
+            {
+                if (previewLease != null)
+                    await CompletePreviewTransitionAsync(previewLease);
+                OnPropertyChanged(nameof(IsLoading));
+            }).ConfigureAwait(false);
         }
     }
 

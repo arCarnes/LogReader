@@ -204,7 +204,7 @@ public partial class MainWindow : Window
 
     internal DragDropEffects GetDragOverEffects(IDataObject data)
     {
-        if (ViewModel?.IsLoadAffectingActionFrozen == true)
+        if (ViewModel?.CanOpenLogFiles != true)
             return DragDropEffects.None;
 
         return TryGetDroppedFiles(data, out _)
@@ -217,7 +217,7 @@ public partial class MainWindow : Window
         if (!TryGetDroppedFiles(data, out var files) || ViewModel == null)
             return false;
 
-        if (ViewModel.IsLoadAffectingActionFrozen)
+        if (!ViewModel.CanOpenLogFiles)
             return false;
 
         var viewModel = ViewModel;

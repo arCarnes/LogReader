@@ -115,7 +115,6 @@
             <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                 <MenuItem Header="Open Log File..."
                           Command="{Binding OpenFileCommand}"
-                          IsEnabled="{Binding AreLoadAffectingActionsEnabled}"
                           InputGestureText="Ctrl+O"/>
                 <MenuItem Header="Bulk Open Files..."
                           Command="{Binding BulkOpenAdHocFilesCommand}"
@@ -151,7 +150,7 @@
                                         Height="28">
                                 <TextBlock Text="Encoding:" VerticalAlignment="Center" Margin="8,0,4,0"/>
                                 <ComboBox Width="170"
-                                          IsEnabled="{Binding ShowIndexedContent}"
+                                          IsEnabled="{Binding CanChangeEncoding}"
                                           Margin="4,0,6,0"
                                           VerticalAlignment="Center"
                                           ItemsSource="{Binding EncodingOptions}"
@@ -238,7 +237,6 @@
                                                   Tag="CopySelectedLines"/>
                                         <MenuItem Header="Open Log File..."
                                                   Command="{Binding OpenFileCommand}"
-                                                  IsEnabled="{Binding AreLoadAffectingActionsEnabled}"
                                                   InputGestureText="Ctrl+O"
                                                   Tag="OpenLogFile"/>
                                         <MenuItem Header="Bulk Open Files..."

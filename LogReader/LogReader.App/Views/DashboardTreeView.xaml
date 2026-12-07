@@ -72,21 +72,6 @@
                             </TextBlock.Style>
                         </TextBlock>
                     </Grid>
-                    <StackPanel Margin="8,0,8,6">
-                        <StackPanel.Style>
-                            <Style TargetType="StackPanel">
-                                <!-- Reserve loading feedback space so dashboard rows never shift. -->
-                                <Setter Property="Visibility" Value="Hidden"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsCurrentDashboardLoading}" Value="True">
-                                        <Setter Property="Visibility" Value="Visible"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </StackPanel.Style>
-                        <ProgressBar IsIndeterminate="True" Height="3"/>
-                        <TextBlock Text="{Binding DashboardLoadingStatusText}" Margin="0,4,0,0" FontSize="11" Foreground="{DynamicResource AppMutedTextBrush}" TextTrimming="CharacterEllipsis"/>
-                    </StackPanel>
                 </StackPanel>
                 <Border DockPanel.Dock="Top"
                         BorderBrush="{DynamicResource AppBorderBrush}"
@@ -349,8 +334,8 @@
                                                     <MenuItem Header="Expand All Folders" Command="{Binding DataContext.ExpandAllFoldersCommand, Source={x:Reference Root}}"/>
                                                     <MenuItem Header="Collapse All Folders" Command="{Binding DataContext.CollapseAllFoldersCommand, Source={x:Reference Root}}"/>
                                                     <Separator/>
-                                                    <MenuItem Header="Reload Dashboard" Click="ReloadDashboard_Click" IsEnabled="{Binding DataContext.AreDashboardNavigationActionsEnabled, Source={x:Reference Root}}" Visibility="{Binding CanManageFiles, Converter={StaticResource BoolToVis}}"/>
-                                                    <MenuItem Header="Unload Dashboard" Click="UnloadDashboard_Click" IsEnabled="{Binding DataContext.AreDashboardNavigationActionsEnabled, Source={x:Reference Root}}" Visibility="{Binding CanManageFiles, Converter={StaticResource BoolToVis}}"/>
+                                                    <MenuItem Header="Reload Dashboard" Command="{Binding DataContext.ReloadDashboardCommand, Source={x:Reference Root}}" CommandParameter="{Binding}" Visibility="{Binding CanManageFiles, Converter={StaticResource BoolToVis}}"/>
+                                                    <MenuItem Header="Unload Dashboard" Command="{Binding DataContext.UnloadDashboardCommand, Source={x:Reference Root}}" CommandParameter="{Binding}" Visibility="{Binding CanManageFiles, Converter={StaticResource BoolToVis}}"/>
                                                     <Separator/>
                                                     <MenuItem Header="Delete Item"
                                                               Command="{Binding DataContext.DeleteGroupCommand, Source={x:Reference Root}}"
@@ -413,18 +398,35 @@
                                                         </Style>
                                                     </TextBlock.Style>
                                                 </TextBlock>
-                                                <TextBlock Grid.Column="2" Text="{Binding DisplayName}" VerticalAlignment="Center" FontSize="{DynamicResource DashboardPrimaryFontSizeResource}" TextTrimming="CharacterEllipsis">
-                                                    <TextBlock.Style>
-                                                        <Style TargetType="TextBlock">
-                                                            <Setter Property="FontWeight" Value="Normal"/>
-                                                            <Style.Triggers>
-                                                                <DataTrigger Binding="{Binding Kind}" Value="{x:Static model:LogGroupKind.Branch}">
-                                                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                                                </DataTrigger>
-                                                            </Style.Triggers>
-                                                        </Style>
-                                                    </TextBlock.Style>
-                                                </TextBlock>
+                                                <DockPanel Grid.Column="2">
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding RowLoadStatus}" ToolTip="{Binding RowLoadStatus}"
+                                                               MaxWidth="116" VerticalAlignment="Center" FontSize="11"
+                                                               Foreground="{DynamicResource AppMutedTextBrush}" TextTrimming="CharacterEllipsis">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Margin" Value="6,0,0,0"/>
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsDashboardBusy}" Value="True">
+                                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" FontSize="{DynamicResource DashboardPrimaryFontSizeResource}" TextTrimming="CharacterEllipsis">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="FontWeight" Value="Normal"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding Kind}" Value="{x:Static model:LogGroupKind.Branch}">
+                                                                        <Setter Property="FontWeight" Value="SemiBold"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </DockPanel>
                                             </Grid>
                                             <TextBox Grid.Column="2" Text="{Binding EditName, UpdateSourceTrigger=PropertyChanged}" VerticalAlignment="Center" FontSize="{DynamicResource DashboardPrimaryFontSizeResource}" KeyDown="GroupNameTextBox_KeyDown" LostFocus="GroupNameTextBox_LostFocus" IsVisibleChanged="GroupNameTextBox_IsVisibleChanged">
                                                 <TextBox.Style>

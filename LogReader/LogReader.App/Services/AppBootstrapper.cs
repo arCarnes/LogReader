@@ -38,7 +38,7 @@ internal sealed class AppBootstrapper : IAppBootstrapper
 
         try
         {
-            await composition.MainViewModel.InitializeAsync();
+            await composition.MainViewModel.InitializeForStartupAsync();
             return composition;
         }
         catch

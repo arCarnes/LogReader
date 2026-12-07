@@ -3,13 +3,81 @@ namespace LogReader.Tests;
 using System.IO;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
+using LogReader.Infrastructure.Repositories;
 
 public sealed partial class DashboardLoadingResponsivenessTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task BulkDashboardOpen_PersistsAllOpenedFilesInOneAtomicCatalogSave(bool unloadDuringSave, bool failSave)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var files = new SaveCountingCatalog();
+            await using var fixture = await CreateAsync(includeMissing: true, includeSmallInFirstDashboard: true, fileRepository: files);
+            var vm = fixture.ViewModel;
+            var group = vm.Groups[0];
+            var members = await files.GetAllAsync();
+            var previousOpenedAt = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            foreach (var member in members)
+            {
+                member.LastOpenedAt = previousOpenedAt;
+                await files.UpdateAsync(member);
+                member.DisplayName = $"Saved {Path.GetFileName(member.FilePath)}";
+                await vm.SetDashboardMemberDisplayNameAsync(group.MemberFiles.Single(row => row.FileId == member.Id), member.DisplayName);
+            }
+            var initialSaves = files.SaveCount;
+            fixture.Reader.Release();
+            files.HoldSave = true;
+            files.FailSave = failSave;
+
+            var open = vm.HandleDashboardGroupInvokedAsync(group);
+            var unload = Task.CompletedTask;
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await files.SaveStarted.Task.WaitAsync(timeout);
+                Assert.Equal(initialSaves, files.SaveCount);
+                Assert.Equal(group.Model.FileIds, vm.FilteredTabs.Select(tab => tab.FileId));
+                foreach (var member in members)
+                    Assert.Equal(member.DisplayName, vm.Tabs.Single(tab => tab.FileId == member.Id).DisplayName);
+                if (unloadDuringSave)
+                {
+                    unload = vm.UnloadDashboardAsync(group);
+                    Assert.False(unload.IsCompleted);
+                }
+                files.ReleaseSave.TrySetResult();
+                await Task.WhenAll(open, unload).WaitAsync(timeout);
+                Assert.Equal(initialSaves + (failSave ? 0 : 1), files.SaveCount);
+                if (unloadDuringSave)
+                    Assert.Empty(vm.Tabs);
+                var updated = await files.GetByIdsAsync(group.Model.FileIds);
+                Assert.Equal(3, updated.Count);
+                Assert.Single(updated.Values.Select(entry => entry.LastOpenedAt).Distinct());
+                foreach (var member in members)
+                {
+                    Assert.Equal(member.DisplayName, updated[member.Id].DisplayName);
+                    Assert.Equal(member.FilePath, updated[member.Id].FilePath);
+                    if (failSave)
+                        Assert.Equal(previousOpenedAt, updated[member.Id].LastOpenedAt);
+                    else
+                        Assert.True(updated[member.Id].LastOpenedAt > previousOpenedAt);
+                }
+            }
+            finally
+            {
+                files.ReleaseSave.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(open, unload));
+            }
+        });
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BulkScopeResolutionOverlap_JoinsAnInFlightPlaceholderCreation(bool plainReader)
+    public async Task DashboardCycle_JoinsAnInFlightBulkPlaceholderCreation(bool plainReader)
     {
         await WpfTestHost.RunAsync(async () =>
         {
@@ -22,10 +90,12 @@ public sealed partial class DashboardLoadingResponsivenessTests
             try
             {
                 await files.ScopeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                cycle = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
-                await files.OpenStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 files.ReleaseScope.TrySetResult();
+                await files.OpenStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                cycle = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
                 await WpfTestHost.FlushAsync();
+                Assert.Empty(vm.Tabs);
+                Assert.False(cycle.IsCompleted);
                 files.ReleaseOpen.TrySetResult();
                 await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 fixture.Reader.Release();
@@ -189,6 +259,29 @@ public sealed partial class DashboardLoadingResponsivenessTests
             Assert.Equal(0, vm.DashboardLoadDepth);
         });
     }
+    private sealed class SaveCountingCatalog : JsonLogFileRepository
+    {
+        private int _saveCount;
+        public int SaveCount => Volatile.Read(ref _saveCount);
+        public volatile bool FailSave;
+        public volatile bool HoldSave;
+        public TaskCompletionSource SaveStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseSave { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal override async Task SaveEntriesCoreAsync(List<LogFileEntry> entries)
+        {
+            if (HoldSave)
+            {
+                SaveStarted.TrySetResult();
+                await ReleaseSave.Task;
+                if (FailSave)
+                    throw new IOException("Could not save the test catalog.");
+            }
+            await base.SaveEntriesCoreAsync(entries);
+            Interlocked.Increment(ref _saveCount);
+        }
+    }
+
     private sealed class GatedBulkScopeRepository : StubLogFileRepository, ILogFileRepository
     {
         public bool Hold { get; set; }

@@ -5,6 +5,16 @@
              xmlns:vm="clr-namespace:LogReader.App.ViewModels"
              Background="Transparent">
     <UserControl.Resources>
+        <Style x:Key="QueryWaitReason" TargetType="TextBlock">
+            <Setter Property="Margin" Value="0,3,0,0"/>
+            <Setter Property="Foreground" Value="{DynamicResource AppMutedTextBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Style.Triggers>
+                <Trigger Property="Text" Value="">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
         <Style x:Key="DisclosureHeaderTriangleStyle" TargetType="TextBlock">
             <Setter Property="Text" Value="&#x25B6;"/>
             <Style.Triggers>
@@ -217,6 +227,7 @@
                                 MinWidth="74"/>
                     </StackPanel>
                 </WrapPanel>
+                <TextBlock Text="{Binding ExecutionWaitReason}" Style="{StaticResource QueryWaitReason}"/>
                 <ProgressBar IsIndeterminate="True" Height="3" Visibility="{Binding IsSearching, Converter={StaticResource BoolToVis}}"/>
                 <TextBlock Text="{Binding StatusText}" Margin="0,2,0,0" Foreground="{DynamicResource AppMutedTextBrush}">
                     <TextBlock.Style>
@@ -348,6 +359,7 @@
                         </StackPanel>
                     </WrapPanel>
                     <ProgressBar IsIndeterminate="True" Height="3" Visibility="{Binding IsApplying, Converter={StaticResource BoolToVis}}"/>
+                    <TextBlock Text="{Binding ExecutionWaitReason}" Style="{StaticResource QueryWaitReason}"/>
                     <TextBlock Text="{Binding StatusText}" Margin="0,3,0,0" Foreground="{DynamicResource AppMutedTextBrush}"/>
                     <ItemsControl ItemsSource="{Binding Warnings}" Margin="0,5,0,0" Visibility="{Binding HasWarnings, Converter={StaticResource BoolToVis}}">
                         <ItemsControl.ItemTemplate>

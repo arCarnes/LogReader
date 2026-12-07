@@ -31,7 +31,11 @@ internal interface IDashboardWorkspaceHost
 
     void BeginDashboardLoadCycle(string dashboardId) { }
 
-    Task<TabWorkspaceService.PreparedTabOpen?> CreateDashboardPlaceholderAsync(string path, string dashboardId, CancellationToken ct);
+    Task<TabWorkspaceService.PreparedTabOpen?> CreateDashboardPlaceholderAsync(DashboardOpenTarget target, string dashboardId, CancellationToken ct);
+
+    Task YieldDashboardPlaceholderCreationAsync() => Task.CompletedTask;
+
+    Task RecordDashboardOpensAsync(IReadOnlyCollection<string> fileIds, DateTime openedAtUtc) => Task.CompletedTask;
 
     Task CompleteDashboardPlaceholderAsync(TabWorkspaceService.PreparedTabOpen prepared, CancellationToken ct);
 

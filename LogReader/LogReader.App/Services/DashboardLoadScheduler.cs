@@ -5,13 +5,19 @@ using LogReader.Core;
 /// <summary>Shared admission for UI previews and index quanta across dashboard scopes.</summary>
 internal sealed class DashboardLoadScheduler : IDisposable
 {
+    internal const string AdHocScope = "";
+    private const int GlobalLimit = 24;
+    // Keep local work moving between its probe, encoding, and index admissions even when UNC reads stall.
+    private const int UncLimit = GlobalLimit - 1;
     private readonly object _gate = new();
     private readonly List<Work> _pending = new();
     private readonly Dictionary<string, int> _activeGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _scopeOrder = new(StringComparer.Ordinal);
     private long _nextOrder;
     private int _active;
-    private int _backgroundActive;
+    private int _activeUnc;
+    private bool _backgroundLocalActive;
+    private bool _backgroundUncActive;
     private bool _disposed;
     private string? _foreground;
 
@@ -66,21 +72,21 @@ internal sealed class DashboardLoadScheduler : IDisposable
     {
         if (_disposed)
             return;
-        while (_active < 24)
+        while (_active < GlobalLimit)
         {
             var work = _pending.Where(item => !item.Token.IsCancellationRequested)
                 .OrderBy(Priority).ThenBy(ScopeOrder).ThenBy(item => item.Order)
-                .FirstOrDefault(item => (Priority(item) < 2 || _backgroundActive == 0) &&
-                    item.Groups.All(group => _activeGroups.GetValueOrDefault(group.Key) < group.Limit));
+                .FirstOrDefault(item => (Priority(item) < 2 || !IsBackgroundLaneActive(item)) &&
+                    !IsAtUncLimit(item) && HasGroupCapacity(item));
             if (work == null)
                 return;
-            // A pending foreground preview reserves the next available permit ahead of indexing.
-            if (Priority(work) != 0 && _pending.Any(item => Priority(item) == 0 && !item.Token.IsCancellationRequested))
-                return;
+            // Choose the highest-priority eligible request. Releasing a permit on a blocked
+            // preview's host will reconsider it before any index can take that permit.
             _pending.Remove(work);
             _active++;
+            if (work.UsesUnc) _activeUnc++;
             var background = !IsForeground(work);
-            if (background) _backgroundActive++;
+            if (background) SetBackgroundLaneActive(work, true);
             foreach (var group in work.Groups)
                 _activeGroups[group.Key] = _activeGroups.GetValueOrDefault(group.Key) + 1;
             work.Completion.TrySetResult(new Lease(this, work, background));
@@ -102,7 +108,8 @@ internal sealed class DashboardLoadScheduler : IDisposable
         lock (_gate)
         {
             _active--;
-            if (background) _backgroundActive--;
+            if (work.UsesUnc) _activeUnc--;
+            if (background) SetBackgroundLaneActive(work, false);
             foreach (var group in work.Groups)
                 _activeGroups[group.Key]--;
             Drain();
@@ -115,9 +122,31 @@ internal sealed class DashboardLoadScheduler : IDisposable
         lock (_gate)
             return _disposed || work.Token.IsCancellationRequested ||
                 !work.Preview && (IsForeground(work)
-                    ? _pending.Any(item => Priority(item) == 0)
-                    : !admittedInBackground || _pending.Any(item => Priority(item) < 2));
+                    ? HasBlockedForegroundWork(work, previewsOnly: true)
+                    : !admittedInBackground || HasBlockedForegroundWork(work, previewsOnly: false));
     }
+
+    private bool IsAtUncLimit(Work work) => work.UsesUnc && _activeUnc >= UncLimit;
+
+    private bool IsBackgroundLaneActive(Work work) => work.UsesUnc ? _backgroundUncActive : _backgroundLocalActive;
+
+    private void SetBackgroundLaneActive(Work work, bool active)
+    {
+        if (work.UsesUnc)
+            _backgroundUncActive = active;
+        else
+            _backgroundLocalActive = active;
+    }
+
+    private bool HasGroupCapacity(Work work)
+        => work.Groups.All(group => _activeGroups.GetValueOrDefault(group.Key) < group.Limit);
+
+    private bool HasBlockedForegroundWork(Work active, bool previewsOnly)
+        => _pending.Any(waiter => !waiter.Token.IsCancellationRequested && IsForeground(waiter) &&
+            (!previewsOnly || waiter.Preview) &&
+            ((IsAtUncLimit(waiter) ? active.UsesUnc : _active >= GlobalLimit) && HasGroupCapacity(waiter) ||
+                waiter.Groups.Any(group => _activeGroups.GetValueOrDefault(group.Key) >= group.Limit &&
+                    active.Groups.Any(held => held.Key == group.Key))));
 
     public void Dispose()
     {
@@ -136,10 +165,14 @@ internal sealed class DashboardLoadScheduler : IDisposable
     internal sealed class Work
     {
         public Work(IReadOnlyList<ParallelismGroupPlan> groups, Func<IReadOnlyList<string>> scopes, bool preview, CancellationToken token)
-            => (Groups, Scopes, Preview, Token) = (groups, scopes, preview, token);
+        {
+            (Groups, Scopes, Preview, Token) = (groups, scopes, preview, token);
+            UsesUnc = groups.Any(group => group.Kind == ParallelismGroupKind.UncHost);
+        }
         public IReadOnlyList<ParallelismGroupPlan> Groups { get; }
         public Func<IReadOnlyList<string>> Scopes { get; }
         public bool Preview { get; }
+        public bool UsesUnc { get; }
         public CancellationToken Token { get; }
         public long Order { get; set; }
         public CancellationTokenRegistration Registration { get; set; }

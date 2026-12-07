@@ -125,6 +125,8 @@ internal interface IUiDispatcher
     Task InvokeAsync(Action action);
 
     Task InvokeAsync(Func<Task> action);
+
+    Task InvokeAfterRenderAsync(Action action) => InvokeAsync(action);
 }
 
 internal interface ISettingsDialogWindow
@@ -146,6 +148,8 @@ internal interface IAppWindow
     Window? Window { get; }
 
     event CancelEventHandler? Closing;
+
+    event EventHandler? ContentRendered;
 
     void Show();
 
@@ -252,6 +256,13 @@ internal sealed class WpfUiDispatcher : IUiDispatcher
     }
 
     public Task InvokeAsync(Action action)
+        => InvokeAsync(action, DispatcherPriority.Background);
+
+    public Task InvokeAfterRenderAsync(Action action)
+        // Publish completed work after render without waiting for the input queue to become idle.
+        => InvokeAsync(action, DispatcherPriority.Loaded);
+
+    private static Task InvokeAsync(Action action, DispatcherPriority priority)
     {
         ArgumentNullException.ThrowIfNull(action);
 
@@ -262,7 +273,7 @@ internal sealed class WpfUiDispatcher : IUiDispatcher
             return Task.CompletedTask;
         }
 
-        return dispatcher.InvokeAsync(action, DispatcherPriority.Background).Task;
+        return dispatcher.InvokeAsync(action, priority).Task;
     }
 
     public Task InvokeAsync(Func<Task> action)
@@ -462,6 +473,12 @@ internal sealed class WpfAppWindow : IAppWindow
         remove => _window.Closing -= value;
     }
 
+    public event EventHandler? ContentRendered
+    {
+        add => _window.ContentRendered += value;
+        remove => _window.ContentRendered -= value;
+    }
+
     public void Show() => _window.Show();
 
     public void Close() => _window.Close();
@@ -490,19 +507,32 @@ internal sealed class AppStartupUiCoordinator
     public AppStartupUiResult ShowMainWindow(
         MainViewModel mainViewModel,
         IFileTailService? tailService,
-        CancelEventHandler closingHandler)
+        CancelEventHandler closingHandler,
+        Action? afterFirstRender = null)
     {
         IAppWindow? mainWindow = null;
+        void StartAfterRender(object? sender, EventArgs e)
+        {
+            mainWindow!.ContentRendered -= StartAfterRender;
+            if (mainWindow.Window is { } window)
+                _ = window.Dispatcher.InvokeAsync(afterFirstRender!, DispatcherPriority.Background);
+            else
+                afterFirstRender!();
+        }
 
         try
         {
             mainWindow = _windowFactory.Create(mainViewModel);
             mainWindow.Closing += closingHandler;
+            if (afterFirstRender != null)
+                mainWindow.ContentRendered += StartAfterRender;
             mainWindow.Show();
             return new AppStartupUiResult(true, mainWindow);
         }
         catch (Exception ex)
         {
+            if (mainWindow != null)
+                mainWindow.ContentRendered -= StartAfterRender;
             _messageBoxService.Show(
                 _buildStartupFailureMessage(ex),
                 "WeezTail Startup Error",
