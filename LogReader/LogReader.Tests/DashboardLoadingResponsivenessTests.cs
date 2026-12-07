@@ -6,10 +6,13 @@ using System.ComponentModel;
 using System.IO;
 using System.Text;
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using CommunityToolkit.Mvvm.Input;
 using LogReader.App.Controls;
 using LogReader.App.Services;
 using LogReader.App.ViewModels;
@@ -71,6 +74,297 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             Assert.True(tab.IsIndexReady);
             Assert.Empty(tab.PreviewLines);
             window.Close();
+        });
+    }
+
+    [Theory]
+    [InlineData("toolbar")]
+    [InlineData("shortcut")]
+    [InlineData("drop")]
+    public async Task DirectOpen_PublishesPreviewAndKeepsItsPositionAndSelection(string entryPoint)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var files = new GatedTargetRepository();
+            await using var fixture = await CreateAsync(adHoc: true, useEncodingDetection: true, unicode: true, acceptFileDialog: true,
+                fileRepository: files);
+            var vm = fixture.ViewModel;
+            var window = new MainWindow { DataContext = vm };
+            files.HeldFileId = vm.Groups[1].MemberFiles.Single().FileId;
+            var dashboard = vm.HandleDashboardGroupInvokedAsync(vm.Groups[1]);
+            Task? open = null;
+            try
+            {
+                await files.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                vm.ActivateAdHocScope();
+                vm.GlobalAutoScrollEnabled = false;
+                WpfTestHost.ShowHidden(window);
+                await WpfTestHost.FlushAsync();
+                switch (entryPoint)
+                {
+                    case "toolbar":
+                        var toolbar = (Panel)window.FindName("MainCommandPanel");
+                        var button = toolbar.Children.OfType<Button>().Single(item => Equals(item.Content, "Open Log Files"));
+                        Assert.True(button.IsEnabled);
+                        var peer = new ButtonAutomationPeer(button);
+                        ((IInvokeProvider)peer).Invoke();
+                        break;
+                    case "shortcut":
+                        var binding = window.InputBindings.OfType<KeyBinding>().Single(item => item.Key == Key.O && item.Modifiers == ModifierKeys.Control);
+                        Assert.True(binding.Command.CanExecute(null));
+                        open = ((IAsyncRelayCommand)binding.Command).ExecuteAsync(null);
+                        break;
+                    case "drop":
+                        var data = new DataObject(DataFormats.FileDrop, new[] { fixture.LargePath });
+                        Assert.Equal(DragDropEffects.Copy, window.GetDragOverEffects(data));
+                        open = window.HandleFileDropAsync(data);
+                        break;
+                }
+
+                await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                open ??= vm.OpenFileCommand.ExecutionTask!;
+                var tab = Assert.Single(vm.Tabs);
+                Assert.Same(tab, vm.SelectedTab);
+                Assert.True(tab.IsAdHocScope);
+                await WaitForPreviewAsync(tab);
+                Assert.False(open.IsCompleted);
+                Assert.False(dashboard.IsCompleted);
+                Assert.False(tab.IsIndexReady);
+                Assert.Equal(FileEncoding.Utf16, tab.EffectiveEncoding);
+                Assert.Equal(1, fixture.Reader.BuildCounts[fixture.LargePath]);
+                Assert.Equal("row 11999", tab.GetPreviewCopyText([tab.PreviewLines[^1]]));
+                await WpfTestHost.FlushAsync();
+                var preview = Find<ListBox>(window, "PreviewListBox", tab)!;
+                var scroll = Find<ScrollViewer>(preview, "PART_ScrollViewer")!;
+                scroll.ScrollToVerticalOffset(20);
+                window.UpdateLayout();
+                preview.SelectedItems.Add(tab.PreviewLines[22]);
+                Assert.Equal(tab.PreviewLines[20].ByteOffset, tab.PreviewAnchor);
+
+                fixture.Reader.Release();
+                await open.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Same(tab, vm.SelectedTab);
+                Assert.True(tab.IsIndexReady);
+                Assert.Empty(tab.PreviewLines);
+                Assert.Equal(11820, tab.ViewportStartLine);
+                Assert.Contains(11823, tab.SelectedLineNumbers);
+                Assert.False(dashboard.IsCompleted);
+                Assert.Same(tab, vm.SelectedTab);
+            }
+            finally
+            {
+                files.Release();
+                fixture.Reader.Release();
+                try { await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(dashboard, open ?? vm.OpenFileCommand.ExecutionTask ?? Task.CompletedTask)); }
+                finally { window.Close(); }
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("menu")]
+    [InlineData("shortcut")]
+    [InlineData("button")]
+    public async Task ClosePendingTab_CancelsOnlyThatBuildAndKeepsTheOtherTab(string entryPoint)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(includeSmallInFirstDashboard: true);
+            var vm = fixture.ViewModel;
+            var window = new MainWindow { DataContext = vm };
+            WpfTestHost.ShowHidden(window);
+            var dashboard = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
+            ContextMenu? menu = null;
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var closing = vm.Tabs.Single(tab => tab.FilePath == fixture.LargePath);
+                var ready = await WaitForTabAsync(vm, tab => tab.FilePath != fixture.LargePath);
+                await WaitForIndexReadyAsync(ready);
+                vm.SelectedTab = ready;
+                await WpfTestHost.FlushAsync();
+                ICommandSource source;
+                if (entryPoint == "shortcut")
+                {
+                    vm.SelectedTab = closing;
+                    await WpfTestHost.FlushAsync();
+                    source = window.InputBindings.OfType<KeyBinding>()
+                        .Single(binding => binding.Key == Key.W && binding.Modifiers == ModifierKeys.Control);
+                }
+                else if (entryPoint == "button")
+                {
+                    var button = Find<Button>(window, "CloseTabButton", closing)!;
+                    Assert.True(button.IsEnabled);
+                    source = button;
+                }
+                else
+                {
+                    var header = Find<Grid>(window, "TabHeader", closing)!;
+                    menu = header.ContextMenu;
+                    menu.PlacementTarget = header;
+                    menu.IsOpen = true;
+                    await WpfTestHost.FlushAsync();
+                    var close = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Close"));
+                    Assert.True(close.IsEnabled);
+                    source = close;
+                }
+                Assert.Same(closing, source.CommandParameter);
+                Assert.Same(vm.CloseTabCommand, source.Command);
+                Assert.True(source.Command.CanExecute(source.CommandParameter));
+                await ((IAsyncRelayCommand)source.Command).ExecuteAsync(source.CommandParameter).WaitAsync(timeout);
+                await fixture.Reader.BlockedBuildDisposed.Task.WaitAsync(timeout);
+                await dashboard.WaitAsync(timeout);
+
+                Assert.Same(ready, vm.SelectedTab);
+                Assert.Same(ready, Assert.Single(vm.Tabs));
+                Assert.True(ready.IsIndexReady);
+                Assert.Equal(0, vm.Groups[0].LoadProgress.Failed);
+                Assert.Equal(1, fixture.Reader.BuildCounts[fixture.LargePath]);
+            }
+            finally
+            {
+                if (menu != null) menu.IsOpen = false;
+                fixture.Reader.Release();
+                try { await WpfTestHost.DrainOwnedWorkAsync(dashboard); }
+                finally { window.Close(); }
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectOpen_SecondAdHocRequestKeepsTheSharedOpenWhenTheFirstCallerCancels(bool published)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var files = new GatedTargetRepository();
+            await using var fixture = await CreateAsync(adHoc: true, fileRepository: files);
+            var vm = fixture.ViewModel;
+            if (!published)
+                files.HeldOpenPath = fixture.LargePath;
+            using var firstCancellation = new CancellationTokenSource();
+            var first = vm.OpenFilePathAsync(fixture.LargePath, ct: firstCancellation.Token);
+            var second = Task.CompletedTask;
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await (published ? fixture.Reader.Started.Task : files.Started.Task).WaitAsync(timeout);
+                var original = published ? Assert.Single(vm.Tabs) : null;
+                second = vm.OpenFilePathAsync(fixture.LargePath);
+                await WpfTestHost.FlushAsync();
+                Assert.False(second.IsCompleted);
+                firstCancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(timeout));
+                if (published)
+                    Assert.Same(original, Assert.Single(vm.Tabs));
+                files.Release();
+                fixture.Reader.Release();
+                await second.WaitAsync(timeout);
+                var tab = Assert.Single(vm.Tabs);
+                if (published)
+                    Assert.Same(original, tab);
+                Assert.True(tab.IsIndexReady);
+                Assert.Same(tab, vm.SelectedTab);
+            }
+            finally
+            {
+                files.Release();
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(DrainFirstAsync(), second));
+            }
+
+            async Task DrainFirstAsync() => await first.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        });
+    }
+
+    [Fact]
+    public async Task DirectOpen_DuringShutdownDrainsCatalogRegistrationWithoutPublishingATab()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var files = new GatedTargetRepository();
+            await using var fixture = await CreateAsync(adHoc: true, fileRepository: files);
+            var vm = fixture.ViewModel;
+            files.HeldOpenPath = fixture.LargePath;
+            var open = vm.OpenFilePathAsync(fixture.LargePath);
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await files.Started.Task.WaitAsync(timeout);
+                vm.Dispose();
+                var shutdown = vm.ShutdownTask;
+                Assert.False(shutdown.IsCompleted);
+                files.Release();
+                await Task.WhenAll(open, shutdown).WaitAsync(timeout);
+                Assert.Empty(vm.Tabs);
+                Assert.Empty(fixture.Reader.BuildCounts);
+            }
+            finally
+            {
+                files.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(open);
+            }
+        });
+    }
+
+    [Fact]
+    public async Task SearchAndFilterEnterBindings_UseTheSameTargetReadinessAsTheirButtons()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(includeSmallInFirstDashboard: true, searchService: new SearchService());
+            var vm = fixture.ViewModel;
+            var view = new SearchWorkspaceView { DataContext = vm };
+            var window = ShowWindow(view);
+            var load = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var pending = vm.Tabs.Single(tab => tab.FilePath == fixture.LargePath);
+                var ready = await WaitForTabAsync(vm, tab => tab.FilePath != fixture.LargePath);
+                await WaitForIndexReadyAsync(ready);
+                var searchEnter = ((TextBox)view.FindName("SearchBox")).InputBindings.OfType<KeyBinding>().Single();
+                var filterEnter = ((TextBox)view.FindName("FilterQueryBox")).InputBindings.OfType<KeyBinding>().Single();
+                Assert.Same(vm.SearchPanel.ExecuteSearchCommand, searchEnter.Command);
+                Assert.Same(vm.FilterPanel.ApplyFilterCommand, filterEnter.Command);
+                AssertReadiness(false);
+                Assert.Contains(pending.DisplayName, vm.SearchPanel.ExecutionWaitReason);
+                Assert.Contains(pending.DisplayName, vm.FilterPanel.ExecutionWaitReason);
+
+                vm.SelectedTab = ready;
+                AssertReadiness(true);
+                vm.SearchPanel.SearchDataMode = SearchDataMode.Tail;
+                AssertReadiness(true);
+                vm.FilterPanel.Query = "ready";
+                await ((IAsyncRelayCommand)filterEnter.Command).ExecuteAsync(filterEnter.CommandParameter).WaitAsync(timeout);
+                Assert.True(ready.IsFilterActive);
+
+                vm.FilterPanel.TargetMode = SearchFilterTargetMode.AllOpenTabs;
+                Assert.Equal(SearchFilterTargetMode.AllOpenTabs, vm.SearchPanel.TargetMode);
+                AssertReadiness(false);
+                Assert.Contains("this dashboard", vm.SearchPanel.ExecutionWaitReason);
+                Assert.Contains("this dashboard", vm.FilterPanel.ExecutionWaitReason);
+                fixture.Reader.Release();
+                await load.WaitAsync(timeout);
+                AssertReadiness(true);
+
+                void AssertReadiness(bool expected)
+                {
+                    Assert.Equal(expected, vm.SearchPanel.AreExecutionControlsEnabled);
+                    Assert.Equal(expected, searchEnter.Command.CanExecute(searchEnter.CommandParameter));
+                    Assert.Equal(expected, vm.FilterPanel.AreExecutionControlsEnabled);
+                    Assert.Equal(expected, filterEnter.Command.CanExecute(filterEnter.CommandParameter));
+                }
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                try { await WpfTestHost.DrainOwnedWorkAsync(load); }
+                finally { window.Close(); }
+            }
         });
     }
 
@@ -330,22 +624,25 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
         });
     }
 
-    [Fact]
-    public async Task ReopenedFilteredTab_WithholdsRawPreviewUntilRestoration()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReopenedFilteredTab_WithholdsRawPreviewUntilRestoration(bool adHoc)
     {
         await WpfTestHost.RunAsync(async () =>
         {
-            await using var fixture = await CreateAsync();
+            await using var fixture = await CreateAsync(adHoc: adHoc);
             var vm = fixture.ViewModel;
+            Task OpenAsync() => adHoc ? vm.OpenFilePathAsync(fixture.LargePath) : vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
             fixture.Reader.Release();
-            await vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
+            await OpenAsync();
             var tab = vm.SelectedTab!;
             await tab.ApplyFilterAsync([1], "One filtered line");
             var session = tab.ActiveSession;
             await vm.CloseTabCommand.ExecuteAsync(tab);
             await session.ResetLineIndexAsync();
             fixture.Reader.ResetGate();
-            var reopened = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
+            var reopened = OpenAsync();
             await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var replacement = vm.SelectedTab!;
             Assert.False(replacement.HasPreview);
@@ -354,6 +651,31 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             await reopened.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.True(replacement.IsIndexReady);
             Assert.True(replacement.IsFilterActive);
+        });
+    }
+
+    [Fact]
+    public async Task ReopeningASettledDashboardMemberRestoresTheReadyCount()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(includeSmallInFirstDashboard: true);
+            var vm = fixture.ViewModel;
+            var dashboard = vm.Groups[0];
+            var timeout = TimeSpan.FromSeconds(5);
+            fixture.Reader.Release();
+            await vm.HandleDashboardGroupInvokedAsync(dashboard).WaitAsync(timeout);
+            var tab = Assert.Single(vm.Tabs, candidate => candidate.FilePath == fixture.LargePath);
+            var row = Assert.Single(dashboard.MemberFiles, member => member.FileId == tab.FileId);
+            Assert.Equal(2, dashboard.LoadProgress.Ready);
+
+            await vm.CloseTabCommand.ExecuteAsync(tab).WaitAsync(timeout);
+            Assert.Equal(1, dashboard.LoadProgress.Ready);
+            await vm.OpenDashboardMemberFileAsync(dashboard, row).WaitAsync(timeout);
+
+            Assert.All(vm.Tabs, reopened => Assert.True(reopened.IsIndexReady));
+            Assert.Equal(2, dashboard.LoadProgress.Ready);
+            Assert.Contains("2/2 files ready", dashboard.RowLoadStatus);
         });
     }
 
@@ -714,11 +1036,13 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
     private async Task<Fixture> CreateAsync(bool includeMissing = false, bool sharedFile = false, bool allMissing = false,
         bool useEncodingDetection = false, bool includeSmallInFirstDashboard = false, ISearchService? searchService = null,
         ILogFileRepository? fileRepository = null, ILogGroupRepository? groupRepository = null,
-        IMessageBoxService? messageBoxService = null, bool plainReader = false)
+        IMessageBoxService? messageBoxService = null, bool plainReader = false, bool adHoc = false,
+        bool unicode = false, bool acceptFileDialog = false)
     {
         var large = Path.Combine(_root, "large.log");
         var small = Path.Combine(_root, "small.log");
-        await File.WriteAllTextAsync(large, string.Concat(Enumerable.Range(0, 12000).Select(i => $"row {i}\n")));
+        await File.WriteAllTextAsync(large, string.Concat(Enumerable.Range(0, 12000).Select(i => $"row {i}\n")),
+            unicode ? Encoding.Unicode : new UTF8Encoding(false));
         await File.WriteAllTextAsync(small, "ready\nsmall");
         var files = fileRepository ?? new StubLogFileRepository();
         var entryA = new LogFileEntry { FilePath = large };
@@ -726,6 +1050,8 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
         await files.AddAsync(entryA);
         if (!sharedFile) await files.AddAsync(entryB);
         var groupA = new LogGroup { Name = "A", FileIds = [entryA.Id] };
+        if (adHoc)
+            groupA.FileIds.Clear();
         if (includeSmallInFirstDashboard)
             groupA.FileIds.Add(entryB.Id);
         if (includeMissing)
@@ -739,16 +1065,35 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
         await groups.AddAsync(groupA);
         await groups.AddAsync(new LogGroup { Name = "B", FileIds = [sharedFile ? entryA.Id : entryB.Id] });
         await groups.AddAsync(new LogGroup { Name = "C", FileIds = [sharedFile ? entryA.Id : entryB.Id] });
-        var reader = new GatedInteractiveReader(large);
+        var reader = new GatedInteractiveReader(large) { HoldFullBuild = adHoc };
         var tail = new StubFileTailService();
         var resources = new ResourceSnapshot();
         var vm = new MainViewModel(files, groups, new StubSettingsRepository(), plainReader ? new PlainReader(reader) : reader, searchService ?? new StubSearchService(), tail,
             useEncodingDetection ? new FileEncodingDetectionService() : new StubEncodingDetectionService(),
-            enableLifecycleTimer: false, fileDialogService: ForbiddenUiService.Instance,
+            enableLifecycleTimer: false, fileDialogService: acceptFileDialog
+                ? new StubFileDialogService { OnShowOpenFileDialog = _ => new OpenFileDialogResult(true, [large]) }
+                : ForbiddenUiService.Instance,
             messageBoxService: messageBoxService ?? ForbiddenUiService.Instance, settingsDialogService: ForbiddenUiService.Instance,
             bulkOpenPathsDialogService: ForbiddenUiService.Instance);
         await vm.InitializeAsync();
         return new Fixture(vm, reader, tail, large, resources);
+    }
+
+    private static async Task<LogTabViewModel> WaitForTabAsync(MainViewModel vm, Func<LogTabViewModel, bool> match)
+    {
+        var ready = new TaskCompletionSource<LogTabViewModel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Observe(object? sender, NotifyCollectionChangedEventArgs args)
+        {
+            if (vm.Tabs.FirstOrDefault(match) is { } tab)
+                ready.TrySetResult(tab);
+        }
+        vm.Tabs.CollectionChanged += Observe;
+        try
+        {
+            Observe(null, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            return await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { vm.Tabs.CollectionChanged -= Observe; }
     }
 
     private static async Task WaitForPreviewAsync(LogTabViewModel tab)
@@ -858,16 +1203,24 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
     private sealed class GatedTargetRepository : StubLogFileRepository, ILogFileRepository
     {
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _heldRequestCount;
+        private int _openRequestCount;
         public string? HeldFileId { get; set; }
+        public string? HeldOpenPath { get; set; }
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public int HeldRequestCount { get; private set; }
-        public int OpenRequestCount { get; private set; }
+        public int HeldRequestCount => Volatile.Read(ref _heldRequestCount);
+        public int OpenRequestCount => Volatile.Read(ref _openRequestCount);
         public void Release() => _release.TrySetResult();
 
-        Task<LogFileEntry> ILogFileRepository.GetOrCreateByPathAsync(string filePath, DateTime? lastOpenedAtUtc)
+        async Task<LogFileEntry> ILogFileRepository.GetOrCreateByPathAsync(string filePath, DateTime? lastOpenedAtUtc)
         {
-            OpenRequestCount++;
-            return GetOrCreateByPathAsync(filePath, lastOpenedAtUtc);
+            Interlocked.Increment(ref _openRequestCount);
+            if (string.Equals(filePath, HeldOpenPath, StringComparison.OrdinalIgnoreCase))
+            {
+                Started.TrySetResult();
+                await _release.Task;
+            }
+            return await GetOrCreateByPathAsync(filePath, lastOpenedAtUtc);
         }
 
         async Task<IReadOnlyDictionary<string, LogFileEntry>> ILogFileRepository.GetByIdsAsync(IEnumerable<string> ids)
@@ -875,7 +1228,7 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             var requested = ids.ToArray();
             if (HeldFileId != null && requested.Contains(HeldFileId))
             {
-                HeldRequestCount++;
+                Interlocked.Increment(ref _heldRequestCount);
                 Started.TrySetResult();
                 await _release.Task;
             }
@@ -912,6 +1265,10 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
         private TaskCompletionSource? _previewRelease;
         private bool _ignorePreviewCancellation;
         public Exception? PreviewFailure { get; set; }
+        public Exception? IndexAdvanceFailure { get; set; }
+        public Func<int, CancellationToken, Task>? BeforeIndexAdvanceAsync { get; set; }
+        public Func<int, Task>? BeforeViewportReadAsync { get; set; }
+        public bool HoldFullBuild { get; init; }
         public TaskCompletionSource PreviewStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Started { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource BlockedBuildDisposed { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -933,9 +1290,9 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
         }
         public async Task<IInteractiveIndexBuild> CreateIndexBuildAsync(string path, FileEncoding encoding, CancellationToken ct)
         {
-            BuildCounts.AddOrUpdate(path, 1, (_, count) => count + 1);
+            var attempt = BuildCounts.AddOrUpdate(path, 1, (_, count) => count + 1);
             var build = await ((IInteractiveLogReaderService)_reader).CreateIndexBuildAsync(path, encoding, ct);
-            return string.Equals(path, _blockedPath, StringComparison.OrdinalIgnoreCase) ? new GatedBuild(build, this) : build;
+            return string.Equals(path, _blockedPath, StringComparison.OrdinalIgnoreCase) ? new GatedBuild(build, this, attempt) : build;
         }
         public async Task<RecentLogPreview> ReadRecentPreviewAsync(string path, FileEncoding encoding, CancellationToken ct)
         {
@@ -946,16 +1303,29 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
                 throw PreviewFailure;
             return await ((IInteractiveLogReaderService)_reader).ReadRecentPreviewAsync(path, encoding, ct);
         }
-        public Task<LineIndex> BuildIndexAsync(string path, FileEncoding encoding, CancellationToken ct = default) => _reader.BuildIndexAsync(path, encoding, ct);
-        public Task<LineIndex> UpdateIndexAsync(string path, LineIndex index, FileEncoding encoding, CancellationToken ct = default) => _reader.UpdateIndexAsync(path, index, encoding, ct);
-        public Task<IReadOnlyList<string>> ReadLinesAsync(string path, LineIndex index, int start, int count, FileEncoding encoding, CancellationToken ct = default)
+        public async Task<LineIndex> BuildIndexAsync(string path, FileEncoding encoding, CancellationToken ct = default)
         {
-            ViewportReadCounts.AddOrUpdate(path, 1, (_, reads) => reads + 1);
-            return _reader.ReadLinesAsync(path, index, start, count, encoding, ct);
+            if (!HoldFullBuild || !string.Equals(path, _blockedPath, StringComparison.OrdinalIgnoreCase))
+                return await _reader.BuildIndexAsync(path, encoding, ct);
+            Started.TrySetResult();
+            try
+            {
+                await _release.Task.WaitAsync(ct);
+                return await _reader.BuildIndexAsync(path, encoding, ct);
+            }
+            finally { BlockedBuildDisposed.TrySetResult(); }
+        }
+        public Task<LineIndex> UpdateIndexAsync(string path, LineIndex index, FileEncoding encoding, CancellationToken ct = default) => _reader.UpdateIndexAsync(path, index, encoding, ct);
+        public async Task<IReadOnlyList<string>> ReadLinesAsync(string path, LineIndex index, int start, int count, FileEncoding encoding, CancellationToken ct = default)
+        {
+            var read = ViewportReadCounts.AddOrUpdate(path, 1, (_, reads) => reads + 1);
+            if (BeforeViewportReadAsync is { } beforeRead)
+                await beforeRead(read);
+            return await _reader.ReadLinesAsync(path, index, start, count, encoding, ct);
         }
         public Task<string> ReadLineAsync(string path, LineIndex index, int line, FileEncoding encoding, CancellationToken ct = default)
             => _reader.ReadLineAsync(path, index, line, encoding, ct);
-        private sealed class GatedBuild(IInteractiveIndexBuild build, GatedInteractiveReader owner) : IInteractiveIndexBuild
+        private sealed class GatedBuild(IInteractiveIndexBuild build, GatedInteractiveReader owner, int attempt) : IInteractiveIndexBuild
         {
             public InteractiveIndexProgress Progress => build.Progress;
             public bool CanResume => build.CanResume;
@@ -963,6 +1333,10 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             {
                 owner.Started.TrySetResult();
                 await owner._release.Task.WaitAsync(ct);
+                if (owner.BeforeIndexAdvanceAsync is { } beforeAdvance)
+                    await beforeAdvance(attempt, ct);
+                if (owner.IndexAdvanceFailure is { } failure)
+                    throw failure;
                 return await build.AdvanceAsync(bytes, shouldYield, ct);
             }
             public ValueTask SuspendAsync() => build.SuspendAsync();

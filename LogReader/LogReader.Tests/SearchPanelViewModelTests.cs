@@ -4873,7 +4873,7 @@ public partial class SearchPanelViewModelTests : IDisposable
 
         await panel.ExecuteSearchCommand.ExecuteAsync(null);
 
-        Assert.Equal("0 line(s) in 0 file(s)", panel.ResultsHeaderText);
+        Assert.Equal("No matches", panel.ResultsHeaderText);
     }
 
     [Fact]

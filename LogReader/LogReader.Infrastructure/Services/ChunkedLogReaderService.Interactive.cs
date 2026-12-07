@@ -1,5 +1,6 @@
 namespace LogReader.Infrastructure.Services;
 
+using System.Buffers;
 using System.Text;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
@@ -264,18 +265,20 @@ public partial class ChunkedLogReaderService
         if (width == 2 && (start & 1) != 0)
             start++;
         var inspectStart = start > preamble.ContentOffset ? start - width : start;
-        var buffer = new byte[checked((int)(extent - inspectStart))];
+        var length = checked((int)(extent - inspectStart));
+        using var rented = MemoryPool<byte>.Shared.Rent(length);
+        var buffer = rented.Memory[..length];
         stream.Position = inspectStart;
         var copied = 0;
         while (copied < buffer.Length)
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(copied), ct).ConfigureAwait(false);
+            var read = await stream.ReadAsync(buffer[copied..], ct).ConfigureAwait(false);
             if (read == 0) throw new EndOfStreamException("The file ended during preview capture.");
             ObserveRead(read);
             copied += read;
         }
         var boundaryCount = Math.Min(64, buffer.Length);
-        var boundary = buffer.AsMemory(buffer.Length - boundaryCount, boundaryCount);
+        var boundary = buffer[^boundaryCount..];
         var boundaryOffset = extent - boundaryCount;
         ct.ThrowIfCancellationRequested();
         using var current = OpenReadStream(filePath, FileOptions.RandomAccess);
@@ -285,11 +288,13 @@ public partial class ChunkedLogReaderService
             !await InteractiveIndexBuild.MatchesEvidenceAsync(current, boundary, boundaryOffset, ct, ObserveRead).ConfigureAwait(false))
             return Unavailable("Recent lines preview unavailable: the file changed during the read.");
 
-        int CodeUnit(int offset) => width == 1 ? buffer[offset] : encoding == FileEncoding.Utf16
-            ? buffer[offset] | buffer[offset + 1] << 8 : buffer[offset] << 8 | buffer[offset + 1];
+        static int CodeUnit(ReadOnlySpan<byte> bytes, int offset, FileEncoding encoding, int width)
+            => width == 1 ? bytes[offset] : encoding == FileEncoding.Utf16
+                ? bytes[offset] | bytes[offset + 1] << 8 : bytes[offset] << 8 | bytes[offset + 1];
+        var bytes = buffer.Span;
         var first = checked((int)(start - inspectStart));
-        var skipLeading = start > preamble.ContentOffset && CodeUnit(0) is not ('\r' or '\n');
-        if (start > preamble.ContentOffset && CodeUnit(0) == '\r' && CodeUnit(first) == '\n')
+        var skipLeading = start > preamble.ContentOffset && CodeUnit(bytes, 0, encoding, width) is not ('\r' or '\n');
+        if (start > preamble.ContentOffset && CodeUnit(bytes, 0, encoding, width) == '\r' && CodeUnit(bytes, first, encoding, width) == '\n')
             first += width;
         var spans = new Queue<(int Start, int End)>();
         var lineStart = first;
@@ -297,13 +302,13 @@ public partial class ChunkedLogReaderService
         {
             if ((offset & 65535) == 0)
                 ct.ThrowIfCancellationRequested();
-            var code = CodeUnit(offset);
+            var code = CodeUnit(bytes, offset, encoding, width);
             if (code is not ('\r' or '\n'))
                 continue;
             if (!skipLeading)
                 spans.Enqueue((lineStart, offset));
             skipLeading = false;
-            if (code == '\r' && offset + width < buffer.Length && CodeUnit(offset + width) == '\n')
+            if (code == '\r' && offset + width < buffer.Length && CodeUnit(bytes, offset + width, encoding, width) == '\n')
                 offset += width;
             lineStart = offset + width;
             if (spans.Count > InteractiveLogLoadLimits.PreviewLines)
@@ -317,7 +322,8 @@ public partial class ChunkedLogReaderService
         }
         if (spans.Count == 0)
             return Unavailable("Recent lines preview unavailable: no complete line fits in the preview window.");
-        var decoderEncoding = EncodingHelper.GetEncoding(encoding);
+        var decoder = EncodingHelper.GetEncoding(encoding).GetDecoder();
+        var characterBuffer = new char[InteractiveLogLoadLimits.PreviewLineCharacters + 1];
         var lines = new List<RecentLogPreviewLine>();
         var remaining = InteractiveLogLoadLimits.PreviewCharacters;
         foreach (var span in spans.Reverse())
@@ -325,13 +331,14 @@ public partial class ChunkedLogReaderService
             if (remaining == 0)
                 break;
             var limit = Math.Min(remaining, InteractiveLogLoadLimits.PreviewLineCharacters);
-            var characters = new char[limit + 1];
-            decoderEncoding.GetDecoder().Convert(buffer.AsSpan(span.Start, span.End - span.Start), characters,
+            var characters = characterBuffer.AsSpan(0, limit + 1);
+            decoder.Reset();
+            decoder.Convert(bytes[span.Start..span.End], characters,
                 flush: true, out var bytesUsed, out var charsUsed, out var complete);
             var retained = Math.Min(limit, charsUsed);
             if (retained > 0 && char.IsHighSurrogate(characters[retained - 1]))
                 retained--;
-            var text = new string(characters, 0, retained);
+            var text = new string(characters[..retained]);
             lines.Add(new RecentLogPreviewLine(inspectStart + span.Start, text,
                 !complete || bytesUsed < span.End - span.Start || charsUsed > retained));
             remaining -= retained;

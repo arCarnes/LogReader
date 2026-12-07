@@ -428,38 +428,6 @@ public partial class DashboardTreeView : UserControl
         }
     }
 
-    private async void ReloadDashboard_Click(object sender, RoutedEventArgs e)
-    {
-        if (!TryGetGroupFromRenameSource(sender, out var group) ||
-            ViewModel == null ||
-            group.Kind != LogGroupKind.Dashboard)
-        {
-            return;
-        }
-
-        if (!ViewModel.AreDashboardNavigationActionsEnabled)
-            return;
-
-        await ViewModel.RunViewActionAsync(() => ViewModel.ReloadDashboardAsync(group));
-        e.Handled = true;
-    }
-
-    private async void UnloadDashboard_Click(object sender, RoutedEventArgs e)
-    {
-        if (!TryGetGroupFromRenameSource(sender, out var group) ||
-            ViewModel == null ||
-            group.Kind != LogGroupKind.Dashboard)
-        {
-            return;
-        }
-
-        if (!ViewModel.AreDashboardNavigationActionsEnabled)
-            return;
-
-        await ViewModel.RunViewActionAsync(() => ViewModel.UnloadDashboardAsync(group));
-        e.Handled = true;
-    }
-
     private void OpenFileLocation_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem menuItem ||
@@ -589,12 +557,9 @@ public partial class DashboardTreeView : UserControl
             return;
         }
 
-        if (ViewModel.IsLoadAffectingActionFrozen)
-            return;
-
         var tabVm = ViewModel.AdHocMemberTabs.FirstOrDefault(tab =>
             string.Equals(tab.FilePath, fileVm.FilePath, StringComparison.OrdinalIgnoreCase));
-        if (tabVm == null)
+        if (!ViewModel.CloseTabCommand.CanExecute(tabVm))
             return;
 
         await ViewModel.RunViewActionAsync(() => ViewModel.CloseTabCommand.ExecuteAsync(tabVm));

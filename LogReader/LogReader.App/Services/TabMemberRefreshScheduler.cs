@@ -156,6 +156,7 @@ internal sealed class TabMemberRefreshScheduler
         public RefreshBatch(TabMemberRefreshRequest request)
         {
             RequiresFullRefresh = request.RequiresFullRefresh;
+            CheckPublishedRowsOnly = request.CheckPublishedRowsOnly;
             if (request.DashboardIds != null)
                 _dashboardIds.UnionWith(request.DashboardIds);
             if (!RequiresFullRefresh)
@@ -164,10 +165,13 @@ internal sealed class TabMemberRefreshScheduler
 
         public bool RequiresFullRefresh { get; private set; }
 
+        private bool CheckPublishedRowsOnly { get; set; }
+
         public Task CompletionTask => _completion.Task;
 
         public void Merge(TabMemberRefreshRequest request)
         {
+            CheckPublishedRowsOnly &= request.CheckPublishedRowsOnly;
             if (request.DashboardIds != null)
                 _dashboardIds.UnionWith(request.DashboardIds);
             if (RequiresFullRefresh)
@@ -184,7 +188,7 @@ internal sealed class TabMemberRefreshScheduler
         }
 
         public TabMemberRefreshRequest CreateRequest()
-            => new(RequiresFullRefresh, _changedFilePaths, _dashboardIds);
+            => new(RequiresFullRefresh, _changedFilePaths, _dashboardIds, CheckPublishedRowsOnly);
 
         public void Complete()
             => _completion.TrySetResult(true);

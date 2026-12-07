@@ -35,6 +35,41 @@ public sealed class DashboardLoadSchedulerTests
     }
 
     [Fact]
+    public async Task PreviewBlockedOnOneHost_AllowsOtherHostAndLocalWork_AndGetsNextHostSlot()
+    {
+        using var scheduler = new DashboardLoadScheduler();
+        scheduler.SetForeground("A");
+        string[] foreground = ["A"];
+        string[] background = ["B"];
+        using var a1 = await scheduler.AcquireAsync(@"\\host-a\share\1", () => foreground, false, default);
+        using var a2 = await scheduler.AcquireAsync(@"\\host-a\share\2", () => foreground, false, default);
+        using var a3 = await scheduler.AcquireAsync(@"\\host-a\share\3", () => foreground, false, default);
+        using var a4 = await scheduler.AcquireAsync(@"\\host-a\share\4", () => foreground, false, default);
+        using var cancellation = new CancellationTokenSource();
+        var index = scheduler.AcquireAsync(@"\\host-a\share\5", () => foreground, false, default);
+        var canceled = scheduler.AcquireAsync(@"\\host-a\other\canceled", () => foreground, true, cancellation.Token);
+        var preview = scheduler.AcquireAsync(@"\\host-a\other\preview", () => foreground, true, default);
+        var hostB = scheduler.AcquireAsync(@"\\host-b\share\index", () => background, false, default);
+        var local = scheduler.AcquireAsync(@"C:\fixture\index", () => foreground, false, default);
+
+        using var b = await hostB.WaitAsync(TimeSpan.FromSeconds(5));
+        using var c = await local.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(b.ShouldYield());
+        Assert.False(c.ShouldYield());
+        Assert.True(a1.ShouldYield());
+        Assert.False(preview.IsCompleted);
+        Assert.False(index.IsCompleted);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        a1.Dispose();
+        using var admittedPreview = await preview.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(index.IsCompleted);
+        admittedPreview.Dispose();
+        using var admittedIndex = await index.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
     public async Task SwitchingScopes_DemotesRunningWorkAndPromotesWaitingForeground()
     {
         using var scheduler = new DashboardLoadScheduler();
@@ -112,11 +147,27 @@ public sealed class DashboardLoadSchedulerTests
         scheduler.SetForeground("A");
         var tasks = Enumerable.Range(0, 30).Select(i => scheduler.AcquireAsync($@"\\host-{i}\share\file",
             () => new[] { "A" }, false, default)).ToArray();
-        Assert.Equal(24, tasks.Count(task => task.IsCompletedSuccessfully));
-        var active = await Task.WhenAll(tasks.Where(task => task.IsCompletedSuccessfully));
-        scheduler.Dispose();
-        foreach (var lease in active) lease.Dispose();
-        foreach (var task in tasks.Where(task => task.IsCanceled))
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            Assert.Equal(23, tasks.Count(task => task.IsCompletedSuccessfully));
+            using var local = await scheduler.AcquireAsync(@"C:\fixture\first", () => new[] { "A" }, false, default).WaitAsync(timeout);
+            var nextLocal = scheduler.AcquireAsync(@"C:\fixture\second", () => new[] { "A" }, false, default);
+            Assert.False(nextLocal.IsCompleted);
+            local.Dispose();
+            using var next = await nextLocal.WaitAsync(timeout);
+            Assert.Equal(23, tasks.Count(task => task.IsCompletedSuccessfully));
+        }
+        finally
+        {
+            scheduler.Dispose();
+            foreach (var task in tasks)
+            {
+                if (task.IsCompletedSuccessfully)
+                    (await task).Dispose();
+                else
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+            }
+        }
     }
 }

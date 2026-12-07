@@ -249,7 +249,7 @@ public sealed class MainWindowTests : IDisposable
     }
 
     [Fact]
-    public async Task HandleFileDropAsync_DuringDashboardLoad_IsIgnored()
+    public async Task HandleFileDropAsync_DuringAnUnrelatedDashboardLoad_OpensInAdHoc()
     {
         await WpfTestHost.RunAsync(async () =>
         {
@@ -259,12 +259,12 @@ public sealed class MainWindowTests : IDisposable
             var window = CreateWindow(viewModel);
             var data = new DataObject(DataFormats.FileDrop, new[] { @"C:\test\a.log" });
 
-            Assert.Equal(DragDropEffects.None, window.GetDragOverEffects(data));
+            Assert.Equal(DragDropEffects.Copy, window.GetDragOverEffects(data));
 
             var handled = await window.HandleFileDropAsync(data);
 
-            Assert.False(handled);
-            Assert.Empty(viewModel.Tabs);
+            Assert.True(handled);
+            Assert.True(Assert.Single(viewModel.Tabs).IsAdHocScope);
         });
     }
 

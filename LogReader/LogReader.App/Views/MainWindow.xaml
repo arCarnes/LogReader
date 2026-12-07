@@ -32,7 +32,7 @@
 
         <Border x:Name="MainCommandBar" Grid.Row="0" Background="{DynamicResource AppSurfaceBrush}">
             <WrapPanel x:Name="MainCommandPanel">
-                <Button Content="Open Log Files" Command="{Binding OpenFileCommand}" IsEnabled="{Binding AreLoadAffectingActionsEnabled}" Style="{StaticResource ToolBarButton}" ToolTip="Open a log file"/>
+                <Button Content="Open Log Files" Command="{Binding OpenFileCommand}" Style="{StaticResource ToolBarButton}" ToolTip="Open a log file"/>
                 <Button Content="Bulk Open Files" Command="{Binding BulkOpenAdHocFilesCommand}" IsEnabled="{Binding AreLoadAffectingActionsEnabled}" Style="{StaticResource ToolBarButton}" ToolTip="Paste many file paths to open them in Ad Hoc"/>
                 <Border Width="1" Height="20" Margin="6,4" Background="{DynamicResource AppBorderBrush}"/>
                 <Button Content="Export View" Command="{Binding ExportViewCommand}" Style="{StaticResource ToolBarButton}" ToolTip="Export the current dashboard view"/>

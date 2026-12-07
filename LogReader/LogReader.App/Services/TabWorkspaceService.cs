@@ -1,6 +1,7 @@
 namespace LogReader.App.Services;
 
 using System.IO;
+using System.Windows.Threading;
 using LogReader.App.ViewModels;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
@@ -86,7 +87,8 @@ internal sealed class TabWorkspaceService
     private readonly FileSessionRegistry _fileSessionRegistry;
     private readonly LogViewportCapacity _viewportCapacity = new();
     private readonly Dictionary<RecentTabStateKey, RecentTabStateEntry> _recentClosedTabs = new();
-    private readonly Dictionary<RecentTabStateKey, Task<PreparedTabOpen?>> _dashboardPlaceholderCreations = new();
+    private readonly Dictionary<RecentTabStateKey, Task<PreparedTabOpen?>> _placeholderCreations = new();
+    private readonly Dictionary<string, AdHocOpen> _adHocOpens = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _tabOpenOrder = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _tabPinOrder = new(StringComparer.Ordinal);
     private long _nextTabOpenOrder;
@@ -109,6 +111,7 @@ internal sealed class TabWorkspaceService
         _encodingDetectionService = encodingDetectionService;
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
         _fileSessionRegistry = new FileSessionRegistry(logReader, tailService, encodingDetectionService, _uiDispatcher);
+        SetForegroundDashboard(host.CurrentScopeDashboardId);
     }
 
     internal IReadOnlyDictionary<string, long> OpenOrderSnapshot => _tabOpenOrder;
@@ -119,7 +122,8 @@ internal sealed class TabWorkspaceService
 
     internal Task ShutdownTask => _fileSessionRegistry.ShutdownTask;
 
-    internal void SetForegroundDashboard(string? dashboardId) => _fileSessionRegistry.LoadScheduler.SetForeground(dashboardId);
+    internal void SetForegroundDashboard(string? dashboardId)
+        => _fileSessionRegistry.LoadScheduler.SetForeground(dashboardId ?? DashboardLoadScheduler.AdHocScope);
 
     internal void BeginDashboardLoadCycle(string dashboardId) => _fileSessionRegistry.LoadScheduler.BeginCycle(dashboardId);
 
@@ -131,6 +135,8 @@ internal sealed class TabWorkspaceService
 
     public LogTabViewModel? FindOpenTab(string filePath, string? scopeDashboardId)
     {
+        if (scopeDashboardId == null && _logReader is IInteractiveLogReaderService)
+            filePath = Path.GetFullPath(filePath);
         return _host.Tabs.FirstOrDefault(tab =>
             string.Equals(tab.FilePath, filePath, StringComparison.OrdinalIgnoreCase) &&
             MatchesScope(tab, scopeDashboardId));
@@ -185,17 +191,29 @@ internal sealed class TabWorkspaceService
         bool activateTab = true,
         bool deferVisibilityRefresh = false,
         CancellationToken ct = default,
-        Func<bool>? supersededByRollover = null)
+        Func<bool>? supersededByRollover = null,
+        Action<LogTabViewModel>? onAdHocPlaceholder = null)
     {
         if (_host.IsShuttingDown)
             return;
 
         ct.ThrowIfCancellationRequested();
         var existing = FindOpenTab(filePath, scopeDashboardId);
+        if (scopeDashboardId == null && _logReader is IInteractiveLogReaderService)
+        {
+            var path = Path.GetFullPath(filePath);
+            if (existing == null || _adHocOpens.ContainsKey(path))
+            {
+                await OpenSharedAdHocFileAsync(path, settings, activateTab, onAdHocPlaceholder, ct);
+                return;
+            }
+        }
         if (existing != null)
         {
             if (activateTab)
                 _host.SelectedTab = existing;
+            if (scopeDashboardId == null)
+                onAdHocPlaceholder?.Invoke(existing);
 
             if (reloadIfLoadError && existing.HasLoadError)
             {
@@ -220,6 +238,104 @@ internal sealed class TabWorkspaceService
             updateVisibilityAfterAdd: !deferVisibilityRefresh,
             ct: ct,
             supersededByRollover: supersededByRollover);
+    }
+
+    private async Task OpenSharedAdHocFileAsync(string filePath, AppSettings settings, bool activateTab,
+        Action<LogTabViewModel>? onPlaceholder, CancellationToken ct)
+    {
+        while (!_host.IsShuttingDown)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_adHocOpens.TryGetValue(filePath, out var open))
+            {
+                if (open.Placeholder.Task.IsCompletedSuccessfully && open.Placeholder.Task.Result is { } published &&
+                    (published.IsShutdownOrDisposed || !_host.Tabs.Contains(published)))
+                {
+                    // A new explicit open after Close must not wait for the retired tab's read.
+                    _adHocOpens.Remove(filePath);
+                    continue;
+                }
+                if (open.Cancellation.IsCancellationRequested)
+                {
+                    try { await open.Completion.Task.WaitAsync(ct); }
+                    catch (OperationCanceledException) when (open.Completion.Task.IsCanceled && !ct.IsCancellationRequested) { }
+                    continue;
+                }
+                open.Waiters++;
+            }
+            else
+            {
+                if (FindOpenTab(filePath, null) is { } existing)
+                {
+                    Activate(existing);
+                    return;
+                }
+                open = new AdHocOpen { Waiters = 1 };
+                _adHocOpens.Add(filePath, open);
+                _ = RunAsync(open);
+            }
+
+            try
+            {
+                if (await open.Placeholder.Task.WaitAsync(ct) is { } tab)
+                    Activate(tab);
+                await open.Completion.Task.WaitAsync(ct);
+                return;
+            }
+            finally
+            {
+                if (--open.Waiters == 0 && !open.Completion.Task.IsCompleted)
+                {
+                    open.Cancellation.Cancel();
+                    await open.Completion.Task.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext |
+                        ConfigureAwaitOptions.SuppressThrowing);
+                }
+            }
+        }
+
+        void Activate(LogTabViewModel tab)
+        {
+            if (tab.IsShutdownOrDisposed || !_host.Tabs.Contains(tab))
+                return;
+            if (activateTab)
+                _host.SelectedTab = tab;
+            onPlaceholder?.Invoke(tab);
+        }
+
+        async Task RunAsync(AdHocOpen open)
+        {
+            var token = open.Cancellation.Token;
+            try
+            {
+                await OpenFileInternalAsync(filePath, null, settings, FileEncoding.Auto, activateTab: false,
+                    ct: token, onAdHocPlaceholder: tab => open.Placeholder.TrySetResult(tab));
+                open.Completion.TrySetResult();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                open.Completion.TrySetCanceled(token);
+            }
+            catch (Exception ex)
+            {
+                open.Completion.TrySetException(ex);
+                _ = open.Completion.Task.Exception;
+            }
+            finally
+            {
+                if (ReferenceEquals(_adHocOpens.GetValueOrDefault(filePath), open))
+                    _adHocOpens.Remove(filePath);
+                open.Placeholder.TrySetResult(null);
+                open.Cancellation.Dispose();
+            }
+        }
+    }
+
+    private sealed class AdHocOpen
+    {
+        internal CancellationTokenSource Cancellation { get; } = new();
+        internal TaskCompletionSource<LogTabViewModel?> Placeholder { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Waiters { get; set; }
     }
 
     public async Task CloseTabAsync(LogTabViewModel? tab)
@@ -495,26 +611,33 @@ internal sealed class TabWorkspaceService
         bool activateTab = true,
         bool updateVisibilityAfterAdd = true,
         CancellationToken ct = default,
-        Func<bool>? supersededByRollover = null)
+        Func<bool>? supersededByRollover = null,
+        Action<LogTabViewModel>? onAdHocPlaceholder = null)
     {
-        if (scopeDashboardId != null)
+        var showAdHocPreview = scopeDashboardId == null && _logReader is IInteractiveLogReaderService;
+        if (scopeDashboardId != null || showAdHocPreview)
         {
-            using var placeholder = await CreateDashboardPlaceholderAsync(filePath, scopeDashboardId, settings, ct);
+            using var placeholder = await CreateFilePlaceholderAsync(filePath, scopeDashboardId, settings, ct,
+                encoding: encoding, isPinned: isPinned);
             if (placeholder == null)
                 return;
             var tab = placeholder.Tab;
             try
             {
+                if (showAdHocPreview)
+                    onAdHocPlaceholder?.Invoke(tab);
                 await tab.AwaitDashboardLoadAsync(placeholder.LoadAsync(), ct, supersededByRollover);
                 ct.ThrowIfCancellationRequested();
+                if (tab.IsShutdownOrDisposed)
+                    return;
                 if (tab.HasLoadError)
-                    await tab.SetDashboardLoadFailureAsync(tab.ActiveSession.LastErrorMessage ?? tab.DisplayStatusText);
+                    await tab.SetDashboardLoadFailureAsync(tab.ActiveSession.LastErrorMessage ?? tab.DisplayStatusText, ct);
                 else
                     await CompleteDeferredFileOpenAsync(placeholder, ct);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                await tab.SetDashboardLoadFailureAsync(ex.Message);
+                await tab.SetDashboardLoadFailureAsync(ex.Message, ct);
             }
             catch
             {
@@ -537,18 +660,24 @@ internal sealed class TabWorkspaceService
             return;
 
         await FinalizePreparedFileOpenAsync(prepared, activateTab, updateVisibilityAfterAdd, ct);
+
     }
 
     internal Task<PreparedTabOpen?> CreateDashboardPlaceholderAsync(
-        string filePath, string dashboardId, AppSettings settings, CancellationToken ct)
+        string filePath, string dashboardId, AppSettings settings, CancellationToken ct, LogFileEntry? catalogEntry = null)
+        => CreateFilePlaceholderAsync(filePath, dashboardId, settings, ct, catalogEntry);
+
+    private Task<PreparedTabOpen?> CreateFilePlaceholderAsync(
+        string filePath, string? scopeDashboardId, AppSettings settings, CancellationToken ct,
+        LogFileEntry? catalogEntry = null, FileEncoding encoding = FileEncoding.Auto, bool isPinned = false)
     {
         ct.ThrowIfCancellationRequested();
-        var key = new RecentTabStateKey(Path.GetFullPath(filePath), dashboardId);
-        if (_dashboardPlaceholderCreations.TryGetValue(key, out var pending))
+        var key = new RecentTabStateKey(Path.GetFullPath(filePath), scopeDashboardId);
+        if (_placeholderCreations.TryGetValue(key, out var pending))
             return pending.WaitAsync(ct);
 
         var completion = new TaskCompletionSource<PreparedTabOpen?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _dashboardPlaceholderCreations.Add(key, completion.Task);
+        _placeholderCreations.Add(key, completion.Task);
         _ = CreateAsync();
         return completion.Task;
 
@@ -557,9 +686,15 @@ internal sealed class TabWorkspaceService
             PreparedTabOpen? prepared = null;
             try
             {
-                prepared = await PrepareFileOpenAsync(filePath, dashboardId, settings, FileEncoding.Auto, ct: ct, deferLoad: true);
+                prepared = await PrepareFileOpenAsync(filePath, scopeDashboardId, settings, encoding,
+                    isPinned, ct, deferLoad: true, catalogEntry: catalogEntry);
                 if (prepared != null)
+                {
+                    // A queued navigation should run before this tab can trigger a new viewport layout.
+                    if (scopeDashboardId == null && SynchronizationContext.Current is DispatcherSynchronizationContext)
+                        await Dispatcher.Yield(DispatcherPriority.Background);
                     await FinalizePreparedFileOpenAsync(prepared, activateTab: false, ct: ct, deferMaterialization: true);
+                }
                 completion.TrySetResult(prepared);
             }
             catch (OperationCanceledException)
@@ -572,7 +707,7 @@ internal sealed class TabWorkspaceService
                 prepared?.Dispose();
                 completion.TrySetException(ex);
             }
-            finally { _dashboardPlaceholderCreations.Remove(key); }
+            finally { _placeholderCreations.Remove(key); }
         }
     }
 
@@ -583,14 +718,18 @@ internal sealed class TabWorkspaceService
         FileEncoding encoding,
         bool isPinned = false,
         CancellationToken ct = default,
-        bool deferLoad = false)
+        bool deferLoad = false,
+        LogFileEntry? catalogEntry = null)
     {
         if (_host.IsShuttingDown)
             return null;
 
         ct.ThrowIfCancellationRequested();
         var followed = scopeDashboardId == null ? null : _host.FindFollowedDashboardMember(scopeDashboardId, filePath);
-        var entry = followed == null ? await _fileCatalogService.RegisterOpenAsync(filePath, DateTime.UtcNow) : null;
+        var entry = followed == null ? catalogEntry ?? await _fileCatalogService.RegisterOpenAsync(filePath, DateTime.UtcNow) : null;
+        ct.ThrowIfCancellationRequested();
+        if (_host.IsShuttingDown)
+            return null;
         var recentState = GetRecentTabState(filePath, scopeDashboardId);
         var initialEncoding = recentState?.RequestedEncoding ?? encoding;
         var shouldStartPinned = isPinned || recentState?.IsPinned == true;
@@ -623,6 +762,7 @@ internal sealed class TabWorkspaceService
             recentState);
         if (deferLoad)
         {
+            tab.UnrestoredRecentState = recentState;
             tab.SetDashboardContentRestoring(true, recentState?.FilterSnapshot != null || _host.HasStoredFilterState(tab));
             return prepared;
         }
@@ -710,10 +850,17 @@ internal sealed class TabWorkspaceService
             return;
         if (prepared.RecentState != null)
             await prepared.Tab.RestoreRecentStateAsync(prepared.RecentState, ct).WaitAsync(ct);
+        if (prepared.Tab.IsShutdownOrDisposed)
+            return;
         await _host.MaterializeStoredFilterStateAsync(prepared.Tab, ct).WaitAsync(ct);
-        if (prepared.ShouldClearRecentState)
-            ClearRecentTabState(prepared.FilePath, prepared.ScopeDashboardId);
+        if (prepared.Tab.IsShutdownOrDisposed)
+            return;
         await prepared.Tab.CompletePreviewTransitionAsync();
+        if (prepared.ShouldClearRecentState && !prepared.Tab.IsShutdownOrDisposed)
+        {
+            prepared.Tab.UnrestoredRecentState = null;
+            ClearRecentTabState(prepared.FilePath, prepared.ScopeDashboardId);
+        }
     }
 
     private long GetOpenSortKey(LogTabViewModel tab)

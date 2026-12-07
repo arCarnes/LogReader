@@ -187,9 +187,15 @@ public partial class MainViewModel
         await _dashboardWorkspace.RepairDashboardFileIdsAsync(knownPathsByOldId);
     }
 
-    public Task InitializeAsync() => _workspaceServices.InitializeAsync(InitializeCoreAsync);
+    public Task InitializeAsync() => _workspaceServices.InitializeAsync(() => InitializeCoreAsync(checkAvailability: true));
 
-    private async Task InitializeCoreAsync()
+    internal Task InitializeForStartupAsync()
+        => _workspaceServices.InitializeAsync(() => InitializeCoreAsync(checkAvailability: false));
+
+    internal void StartStartupMemberStatusChecks()
+        => _dashboardActivation.StartStartupMemberStatusChecks();
+
+    private async Task InitializeCoreAsync(bool checkAvailability)
     {
         if (IsShuttingDown) return;
         _settings = await _settingsRepo.LoadAsync();
@@ -204,7 +210,10 @@ public partial class MainViewModel
         _dashboardWorkspace.RestoreExpansionState(uiState);
         _uiStatePersistence.Start(_dashboardWorkspace.CaptureExpansionState());
 
-        await _dashboardActivation.RefreshAllMemberFilesAsync();
+        if (checkAvailability)
+            await _dashboardActivation.RefreshAllMemberFilesAsync();
+        else
+            await _dashboardActivation.PublishSavedMemberRowsAsync();
         if (IsShuttingDown) return;
         NotifyFilteredTabsChanged();
         _dashboardWorkspace.ApplyDashboardTreeFilter();

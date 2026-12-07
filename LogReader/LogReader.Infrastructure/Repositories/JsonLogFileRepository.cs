@@ -168,6 +168,30 @@ public class JsonLogFileRepository : ILogFileRepository
         finally { _lock.Release(); }
     }
 
+    public async Task RecordOpenedFilesAsync(IReadOnlyCollection<string> fileIds, DateTime openedAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(fileIds);
+        if (fileIds.Count == 0)
+            return;
+
+        var openedIds = fileIds.ToHashSet(StringComparer.Ordinal);
+        await _lock.WaitAsync();
+        try
+        {
+            var (entries, changed) = await LoadEntriesCoreAsync().ConfigureAwait(false);
+            foreach (var entry in entries)
+            {
+                if (!openedIds.Contains(entry.Id) || entry.LastOpenedAt >= openedAtUtc)
+                    continue;
+                entry.LastOpenedAt = openedAtUtc;
+                changed = true;
+            }
+            if (changed)
+                await SaveEntriesCoreAsync(entries).ConfigureAwait(false);
+        }
+        finally { _lock.Release(); }
+    }
+
     public async Task AddAsync(LogFileEntry entry)
     {
         await _lock.WaitAsync();
@@ -316,7 +340,7 @@ public class JsonLogFileRepository : ILogFileRepository
             CurrentSchemaVersion,
             "log file");
 
-    private static Task SaveEntriesCoreAsync(List<LogFileEntry> entries)
+    internal virtual Task SaveEntriesCoreAsync(List<LogFileEntry> entries)
         => JsonStore.SaveAsync(
             FileName,
             new VersionedRepositoryEnvelope<List<LogFileEntry>>

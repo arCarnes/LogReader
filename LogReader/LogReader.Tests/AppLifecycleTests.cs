@@ -82,6 +82,11 @@ public class AppLifecycleTests : IDisposable
         }
     }
 
+    private sealed class FixedCompositionBuilder(AppComposition composition) : IAppCompositionBuilder
+    {
+        public AppComposition Build(bool enableLifecycleTimer = true) => composition;
+    }
+
     private sealed class StubPersistedStateRecoveryCoordinator : IPersistedStateRecoveryCoordinator
     {
         public PersistedStateRecoveryResult Result { get; set; } = new(
@@ -152,6 +157,8 @@ public class AppLifecycleTests : IDisposable
 
         public event CancelEventHandler? Closing;
 
+        public event EventHandler? ContentRendered;
+
         public void Show()
         {
             ShowCallCount++;
@@ -162,6 +169,8 @@ public class AppLifecycleTests : IDisposable
         public void Close() => CloseCallCount++;
 
         public void RaiseClosing() => Closing?.Invoke(this, new CancelEventArgs());
+
+        public void RaiseContentRendered() => ContentRendered?.Invoke(this, EventArgs.Empty);
     }
 
     private sealed class StubAppWindowFactory : IAppWindowFactory
@@ -243,7 +252,7 @@ public class AppLifecycleTests : IDisposable
         Assert.Equal(1, appInstanceCoordinator.CallCount);
         Assert.Equal(1, storageCoordinator.CallCount);
         Assert.Equal(1, bootstrapper.CallCount);
-        Assert.Equal(1, cleanupCallCount);
+        Assert.Equal(0, cleanupCallCount);
         Assert.Null(messageBoxService.LastMessage);
     }
 
@@ -411,11 +420,165 @@ public class AppLifecycleTests : IDisposable
         Assert.Equal(1, storageCoordinator.CallCount);
         Assert.Equal(2, bootstrapper.CallCount);
         Assert.Equal(1, recoveryCoordinator.CallCount);
-        Assert.Equal(1, cleanupCallCount);
+        Assert.Equal(0, cleanupCallCount);
         Assert.Equal("WeezTail Recovered Saved Data", messageBoxService.LastCaption);
         Assert.Contains("clean defaults", messageBoxService.LastMessage, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("loggroups.corrupt-20260324-120000000.json", messageBoxService.LastMessage, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("invalid topology", messageBoxService.LastMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task AppStartupFlow_PublishesSavedRowsBeforeProbingAndDrainsWhileAProbeIsBlocked(
+        bool saturateRemoteCapacity, bool openDuringStartup)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var timeout = TimeSpan.FromSeconds(5);
+            var blockedPaths = Enumerable.Range(0, saturateRemoteCapacity ? 24 : 4)
+                .Select(i => $@"\\fixture-{i / 4}\offline\saved-{i}.log").ToArray();
+            var otherHostPath = @"\\other-fixture\logs\saved.log";
+            string[] otherHostPaths = saturateRemoteCapacity ? [] : [otherHostPath];
+            var localPaths = Enumerable.Range(0, 128).Select(i => Path.Combine(_testRoot, $"local-{i}.log")).ToArray();
+            var missingPaths = localPaths.Take(17).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var fileRepo = new StubLogFileRepository();
+            var groupRepo = new StubLogGroupRepository();
+            var blockedIds = blockedPaths.Select((_, i) => $"blocked-{i}").ToArray();
+            foreach (var (id, path) in blockedIds.Zip(blockedPaths))
+                await fileRepo.AddAsync(new LogFileEntry { Id = id, FilePath = path, DisplayName = "Saved name" });
+            var localIds = localPaths.Select((_, i) => $"local-{i}").ToArray();
+            foreach (var (id, path) in localIds.Zip(localPaths))
+                await fileRepo.AddAsync(new LogFileEntry { Id = id, FilePath = path });
+            if (openDuringStartup)
+            {
+                var dailyPath = Path.Combine(_testRoot, $"daily-{DateTime.Now:yyyyMMdd}.log");
+                await fileRepo.AddAsync(new LogFileEntry { Id = "daily", FilePath = dailyPath, DailyFilename = new(6, 8, "yyyyMMdd") });
+                localPaths = [.. localPaths, dailyPath];
+                localIds = [.. localIds, "daily"];
+            }
+            if (!saturateRemoteCapacity)
+                await fileRepo.AddAsync(new LogFileEntry { Id = "other-host", FilePath = otherHostPath });
+            await groupRepo.AddAsync(new LogGroup
+            {
+                Name = "Saved dashboard",
+                FileIds = saturateRemoteCapacity ? [.. blockedIds, .. localIds] : [.. blockedIds, .. localIds, "other-host"]
+            });
+
+            var blockedProbesStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blockedProbeCount = 0;
+            var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLocal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var expectedBlockedCount = saturateRemoteCapacity ? 23 : blockedPaths.Length;
+            var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task<Dictionary<string, DashboardFileProbeResult>> ProbeAsync(IReadOnlyDictionary<string, string> paths)
+            {
+                if (paths.Values.Any(blockedPaths.Contains))
+                {
+                    if (Interlocked.Increment(ref blockedProbeCount) == expectedBlockedCount)
+                        blockedProbesStarted.TrySetResult();
+                    await releaseProbe.Task;
+                }
+                else if (openDuringStartup && paths.Values.Any(localPaths.Contains))
+                    await releaseLocal.Task;
+                return paths.ToDictionary(pair => pair.Key, pair => blockedPaths.Contains(pair.Value)
+                    ? DashboardFileProbeResult.Unavailable
+                    : missingPaths.Contains(pair.Value) ? DashboardFileProbeResult.Missing : DashboardFileProbeResult.Found);
+            }
+
+            using var tail = new StubFileTailService();
+            var reader = new StubLogReaderService();
+            var encoding = new StubEncodingDetectionService();
+            DashboardActivationService? activation = null;
+            var workspace = new WorkspaceServicesFactory(fileRepo, groupRepo, reader, tail, encoding, TestUiDispatcher.Current,
+                activationFactory: host => activation = new DashboardActivationService(host, fileRepo, groupRepo, ProbeAsync));
+            var vm = TestMainViewModelFactory.Create(fileRepo, groupRepo, new StubSettingsRepository(), reader,
+                new StubSearchService(), tail, encoding, workspaceFactory: workspace);
+            var windows = new StubAppWindowFactory();
+            var messages = new StubMessageBoxService();
+            var composition = new AppComposition(vm, tail);
+            var startup = App.RunStartupAsync(
+                () => new AppStartupRunner(new StubStartupStorageCoordinator(), new AppBootstrapper(new FixedCompositionBuilder(composition)),
+                    messages, () => cleanupStarted.TrySetResult(), App.BuildStartupFailureMessage, new StubAppInstanceCoordinator()),
+                new AppStartupUiCoordinator(windows, messages, App.BuildStartupFailureMessage), (_, _) => { }, _ => { },
+                () => throw new InvalidOperationException("Startup unexpectedly requested shutdown."), (_, _) => { },
+                new StubStartupShutdownModeCoordinator());
+            var targetedRefresh = Task.CompletedTask;
+            try
+            {
+                await startup.WaitAsync(timeout);
+                Assert.Null(messages.LastMessage);
+                Assert.Equal(1, windows.Window.ShowCallCount);
+                var group = Assert.Single(vm.Groups);
+                var rows = group.MemberFiles;
+                Assert.Equal([.. blockedPaths, .. localPaths, .. otherHostPaths], rows.Select(row => row.FilePath));
+                Assert.Equal("Saved name", rows[0].DisplayName);
+                Assert.All(rows, row => Assert.True(row.IsChecking));
+                Assert.Equal(0, Volatile.Read(ref blockedProbeCount));
+                Assert.False(cleanupStarted.Task.IsCompleted);
+
+                var memberSelectionNotifications = 0;
+                group.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(group.BatchSelectedMemberFileCount))
+                        memberSelectionNotifications++;
+                };
+                var published = rows.Skip(blockedPaths.Length).Select(row =>
+                {
+                    var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    row.PropertyChanged += (_, e) =>
+                    {
+                        if (e.PropertyName == nameof(row.IsChecking) && !row.IsChecking)
+                            ready.TrySetResult();
+                    };
+                    return ready.Task;
+                }).ToArray();
+                windows.Window.RaiseContentRendered();
+                await blockedProbesStarted.Task.WaitAsync(timeout);
+                if (openDuringStartup)
+                {
+                    const int openedIndex = 17;
+                    await vm.OpenFilePathAsync(localPaths[openedIndex]).WaitAsync(timeout);
+                    targetedRefresh = activation!.RefreshQueuedMembersAsync(
+                        new TabMemberRefreshRequest(false, new Dictionary<string, string> { [localIds[openedIndex]] = localPaths[openedIndex] }),
+                        CancellationToken.None);
+                    await targetedRefresh.WaitAsync(timeout);
+                    releaseLocal.TrySetResult();
+                }
+                await Task.WhenAll([.. published, blockedProbesStarted.Task, cleanupStarted.Task]).WaitAsync(timeout);
+                Assert.All(rows.Skip(blockedPaths.Length), row =>
+                {
+                    Assert.False(row.IsChecking);
+                    Assert.Equal(missingPaths.Contains(row.FilePath), row.HasError);
+                });
+                Assert.Equal(missingPaths.Count, group.ErroredMemberFileCount);
+                if (!openDuringStartup)
+                    Assert.Equal(0, memberSelectionNotifications);
+                Assert.Equal(expectedBlockedCount, Volatile.Read(ref blockedProbeCount));
+                Assert.All(rows.Take(blockedPaths.Length), row => Assert.True(row.IsChecking));
+
+                // The status waiter drains even when the OS has yet to return from the probe.
+                vm.Dispose();
+                await vm.ShutdownTask.WaitAsync(timeout);
+                Assert.False(releaseProbe.Task.IsCompleted);
+                releaseProbe.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(activation!.DrainMemberProbesAsync());
+                Assert.All(rows.Take(4), row =>
+                {
+                    Assert.True(row.IsChecking);
+                    Assert.False(row.HasError);
+                });
+            }
+            finally
+            {
+                releaseLocal.TrySetResult();
+                releaseProbe.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(startup, targetedRefresh));
+                vm.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(vm.ShutdownTask, activation!.DrainMemberProbesAsync()));
+            }
+        });
     }
 
     [Fact]

@@ -6129,30 +6129,55 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task SelectedTabChange_SynchronizesSharedViewportCapacityLazily()
-    {
-        var vm = CreateViewModel();
-        await vm.InitializeAsync();
-        await vm.OpenFilePathAsync(@"C:\test\a.log");
-        await vm.OpenFilePathAsync(@"C:\test\b.log");
+    public Task SelectedTabChange_SynchronizesSharedViewportCapacityLazily()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var vm = CreateViewModel();
+            try
+            {
+                await vm.InitializeAsync();
+                await vm.OpenFilePathAsync(@"C:\test\a.log");
+                await vm.OpenFilePathAsync(@"C:\test\b.log");
 
-        var tabA = vm.Tabs.First(tab => tab.FilePath == @"C:\test\a.log");
-        var tabB = vm.Tabs.First(tab => tab.FilePath == @"C:\test\b.log");
-        vm.SelectedTab = tabA;
+                var tabA = vm.Tabs.First(tab => tab.FilePath == @"C:\test\a.log");
+                var tabB = vm.Tabs.First(tab => tab.FilePath == @"C:\test\b.log");
+                vm.SelectedTab = tabA;
 
-        tabA.UpdateViewportLineCount(30);
-        await WaitForConditionAsync(() => tabA.VisibleLines.Count == 30);
+                await WaitForViewportAsync(tabA, () => tabA.UpdateViewportLineCount(30));
 
-        Assert.Equal(30, tabB.ViewportLineCount);
-        Assert.Equal(50, tabB.VisibleLines.Count);
+                Assert.Equal(30, tabB.ViewportLineCount);
+                Assert.Equal(50, tabB.VisibleLines.Count);
 
-        vm.SelectedTab = tabB;
-        await WaitForConditionAsync(() => tabB.VisibleLines.Count == 30);
+                await WaitForViewportAsync(tabB, () => vm.SelectedTab = tabB);
 
-        Assert.Equal(30, tabB.VisibleLines.Count);
-        Assert.Equal(171, tabB.VisibleLines.First().LineNumber);
-        Assert.Equal(200, tabB.VisibleLines.Last().LineNumber);
-    }
+                Assert.Equal(30, tabB.VisibleLines.Count);
+                Assert.Equal(171, tabB.VisibleLines.First().LineNumber);
+                Assert.Equal(200, tabB.VisibleLines.Last().LineNumber);
+            }
+            finally
+            {
+                vm.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(vm.ShutdownTask);
+            }
+
+            static async Task WaitForViewportAsync(LogTabViewModel tab, Action action)
+            {
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Changed(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+                {
+                    if (tab.VisibleLines.Count == 30)
+                        ready.TrySetResult();
+                }
+
+                tab.VisibleLines.CollectionChanged += Changed;
+                try
+                {
+                    action();
+                    await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                finally { tab.VisibleLines.CollectionChanged -= Changed; }
+            }
+        });
 
     [Fact]
     public async Task GlobalAutoScrollEnabled_WhenEnabled_JumpsAllTabsToLogicalBottom()
@@ -6929,7 +6954,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task ReloadDashboardAsync_WhenDashboardInactive_ActivatesScopeAndLoadsAllMembers()
+    public async Task ReloadDashboardAsync_WhenDashboardInactive_LoadsAllMembersInThatScope()
     {
         var fileRepo = new StubLogFileRepository();
         var testDir = Path.Combine(Path.GetTempPath(), "WeezTailMainVmReloadDashboardInactive_" + Guid.NewGuid().ToString("N")[..8]);
@@ -6958,7 +6983,7 @@ public class MainViewModelTests : IDisposable
 
             await vm.ReloadDashboardAsync(dashboard);
 
-            Assert.Equal(dashboard.Id, vm.ActiveDashboardId);
+            Assert.Null(vm.ActiveDashboardId);
             Assert.Equal(2, vm.Tabs.Count);
             Assert.NotNull(FindScopedTab(vm, fileAPath, dashboard.Id));
             Assert.NotNull(FindScopedTab(vm, fileBPath, dashboard.Id));
@@ -7779,7 +7804,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task TabCloseAndPin_DuringDashboardLoad_AreIgnored()
+    public async Task TabClose_DuringDashboardLoad_ClosesOnlyThatTab_WhilePinStillWaits()
     {
         var fileRepo = new StubLogFileRepository();
         var encodingDetectionService = new StubEncodingDetectionService();
@@ -7823,12 +7848,12 @@ public class MainViewModelTests : IDisposable
             await vm.CloseTabCommand.ExecuteAsync(existingTab);
 
             Assert.False(existingTab.IsPinned);
-            Assert.Contains(existingTab, vm.Tabs);
+            Assert.DoesNotContain(existingTab, vm.Tabs);
 
             logReader.ReleaseBlockedBuild();
             await loadTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-            Assert.Equal(2, vm.Tabs.Count);
+            Assert.Equal(slowPath, Assert.Single(vm.Tabs).FilePath);
         }
         finally
         {

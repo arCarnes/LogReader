@@ -208,6 +208,15 @@ internal sealed partial class DashboardActivationService
     public Task OpenDashboardMemberAsync(string dashboardId, string filePath, Func<CancellationToken, Func<bool>, Task> openAsync)
         => _openCoordinator.OpenDashboardMemberAsync(dashboardId, filePath, openAsync);
 
+    public Task? TryReopenClosedMember(string dashboardId, string filePath)
+        => _openCoordinator.TryReopenClosedMember(dashboardId, filePath);
+
+    public Task<bool> WaitForMemberOpenPermissionAsync(string dashboardId, string filePath, CancellationToken ct)
+        => _openCoordinator.WaitForMemberOpenPermissionAsync(dashboardId, filePath, ct);
+
+    public void CancelClosedTabOpen(string dashboardId, string filePath)
+        => _openCoordinator.CancelClosedTabOpen(dashboardId, filePath);
+
     public void LeaveActiveDashboardScope()
     {
         _openCoordinator.LeaveActiveDashboardScope();
@@ -218,8 +227,11 @@ internal sealed partial class DashboardActivationService
         _modifierService.PruneModifierState(_host.Groups);
     }
 
-    public Task OpenGroupFilesAsync(LogGroupViewModel group)
-        => _openCoordinator.OpenGroupFilesAsync(group, _modifierService.GetDashboardModifierLabel(group.Id));
+    public Task OpenGroupFilesAsync(LogGroupViewModel group, string? requestedFileId = null)
+        => _openCoordinator.OpenGroupFilesAsync(group, requestedFileId);
+
+    public void PrioritizeDashboardMember(LogGroupViewModel group, string fileId)
+        => _openCoordinator.PrioritizeDashboardMember(group.Id, fileId);
 
     public async Task<IReadOnlyList<string>> GetGroupFilePathsAsync(string groupId)
     {
@@ -515,18 +527,18 @@ internal sealed partial class DashboardActivationService
         }
     }
 
-    private async Task<IReadOnlyList<string>> ResolveOpenTargetsAsync(LogGroupViewModel group)
+    private async Task<IReadOnlyList<DashboardOpenTarget>> ResolveOpenTargetsAsync(LogGroupViewModel group)
     {
         if (group.MemberFiles.Any(member => member.FollowsDailyFilename))
         {
             await PrepareMemberRowsAsync(new HashSet<string>(StringComparer.Ordinal) { group.Id },
                 resolveModifiers: true, CancellationToken.None);
-            return group.MemberFiles.Where(member => !member.HasPathResolutionError)
-                .Select(member => member.FilePath).Where(path => !string.IsNullOrWhiteSpace(path)).ToList();
+            return group.MemberFiles.Where(member => !member.HasPathResolutionError && !string.IsNullOrWhiteSpace(member.FilePath))
+                .Select(member => new DashboardOpenTarget(member.FilePath)).ToList();
         }
 
         if (_modifierService.HasDashboardModifier(group.Id))
-            return _modifierService.GetDashboardOpenTargets(group.Id);
+            return _modifierService.GetDashboardOpenTargets(group.Id).Select(path => new DashboardOpenTarget(path)).ToList();
 
         var fileIds = ResolveFileIdsInDisplayOrder(group);
         var entriesById = await _fileRepo.GetByIdsAsync(fileIds);
@@ -535,9 +547,9 @@ internal sealed partial class DashboardActivationService
             .Where(entriesById.ContainsKey)
             .Select(fileId => entriesById[fileId])
             .Select(entry => entry.DailyFilename is { } definition
-                ? ResolveDailyOpenPath(entry, definition, today)
-                : entry.FilePath)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
+                ? new DashboardOpenTarget(ResolveDailyOpenPath(entry, definition, today))
+                : new DashboardOpenTarget(entry.FilePath, entry))
+            .Where(target => !string.IsNullOrWhiteSpace(target.FilePath))
             .ToList();
     }
 

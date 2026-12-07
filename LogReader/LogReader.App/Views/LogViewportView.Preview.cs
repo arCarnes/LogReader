@@ -4,37 +4,56 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using LogReader.App.ViewModels;
 
 public partial class LogViewportView
 {
-    private bool _positioningPreview;
+    private ListBox? _positioningPreview;
+    private IReadOnlyList<LogPreviewLineViewModel>? _positioningPreviewRows;
+    private long _previewPositionRevision;
 
     private void PreviewListBox_Loaded(object sender, RoutedEventArgs e)
     {
         if (sender is not ListBox { DataContext: LogTabViewModel tab } list || list.Items.Count == 0)
             return;
-        _positioningPreview = true;
+        if (ReferenceEquals(_positioningPreview, list) && ReferenceEquals(_positioningPreviewRows, tab.PreviewLines))
+            return;
+
+        var revision = ++_previewPositionRevision;
+        var rows = tab.PreviewLines;
+        _positioningPreview = list;
+        _positioningPreviewRows = rows;
         var anchor = !tab.AutoScrollEnabled && tab.PreviewAnchor is { } offset
-            ? tab.PreviewLines.FirstOrDefault(line => line.ByteOffset == offset) : null;
+            ? rows.FirstOrDefault(line => line.ByteOffset == offset) : null;
         list.ScrollIntoView(anchor ?? list.Items[^1]);
-        foreach (var line in tab.PreviewLines.Where(line => tab.PreviewSelectedOffsets.Contains(line.ByteOffset)))
+        foreach (var line in rows.Where(line => tab.PreviewSelectedOffsets.Contains(line.ByteOffset)))
             list.SelectedItems.Add(line);
-        list.UpdateLayout();
-        if (tab.AutoScrollEnabled || tab.PreviewAnchor == null || anchor != null)
-            RememberPreview(list, tab);
-        _positioningPreview = false;
+
+        // Use the next natural layout pass. Forcing layout here can delay input and index handoff.
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (revision != _previewPositionRevision)
+                return;
+            _positioningPreview = null;
+            _positioningPreviewRows = null;
+            if (list.IsLoaded && tab.HasPreview && ReferenceEquals(list.DataContext, tab) &&
+                ReferenceEquals(tab.PreviewLines, rows) && (tab.AutoScrollEnabled || tab.PreviewAnchor == null || anchor != null))
+            {
+                RememberPreview(list, tab);
+            }
+        }, DispatcherPriority.Loaded);
     }
 
     private void PreviewListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_positioningPreview && sender is ListBox { DataContext: LogTabViewModel tab } list && tab.HasPreview)
+        if (sender is ListBox { DataContext: LogTabViewModel tab } list && !ReferenceEquals(_positioningPreview, list) && tab.HasPreview)
             RememberPreview(list, tab);
     }
 
     private void PreviewListBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (_positioningPreview || sender is not ListBox { DataContext: LogTabViewModel tab } list || !tab.HasPreview)
+        if (sender is not ListBox { DataContext: LogTabViewModel tab } list || ReferenceEquals(_positioningPreview, list) || !tab.HasPreview)
             return;
         RememberPreview(list, tab);
         if (e.VerticalChange != 0 && tab.IsIndexReady == false && ViewModel?.GlobalAutoScrollEnabled == true)

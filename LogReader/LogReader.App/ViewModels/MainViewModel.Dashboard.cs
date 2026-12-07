@@ -835,7 +835,7 @@ public partial class MainViewModel
                     string.Equals(member.FileId, fileVm.FileId, StringComparison.Ordinal));
                 if (anchorMember != null)
                     groupVm.SetBatchMemberSelectionAnchor(anchorMember);
-                load = RunViewActionAsync(() => OpenGroupFilesAsync(groupVm));
+                load = RunViewActionAsync(() => OpenGroupFilesAsync(groupVm, fileId));
             }
             var navigationRevision = _scopeNavigationRevision;
             if (!await RefreshDailyFilenamesForNavigationAsync(groupVm))
@@ -844,11 +844,21 @@ public partial class MainViewModel
             {
                 if (FindTabInScope(path, groupVm.Id) == null)
                 {
-                    if (load != null || _dashboardActivation.TryGetInteractiveDashboardLoadTask(groupVm.Id, out load))
-                        await WaitForDashboardMemberPlaceholderAsync(groupVm, path, load);
+                    _dashboardActivation.PrioritizeDashboardMember(groupVm, fileId);
+                    var pendingLoad = _dashboardActivation.TryGetInteractiveDashboardLoadTask(groupVm.Id, out var currentLoad)
+                        ? currentLoad : load;
+                    if (pendingLoad != null)
+                        await WaitForDashboardMemberPlaceholderAsync(groupVm, path, pendingLoad);
                     else
+                    {
+                        await _dashboardActivation.WaitForMemberOpenPermissionAsync(groupVm.Id, path, CancellationToken.None);
+                        if (!IsCurrentNavigation() || CurrentPath() is not { } permittedPath)
+                            return;
+                        if (!SamePath(path, permittedPath))
+                            continue;
                         await OpenFilePathInScopeAsync(path, groupVm.Id,
                             reloadIfLoadError: true, activateTab: false);
+                    }
                 }
 
                 if (!await RefreshDailyFilenamesForNavigationAsync(groupVm))
@@ -873,20 +883,14 @@ public partial class MainViewModel
         });
     }
 
+    private bool CanTransitionDashboard(LogGroupViewModel? group)
+        => !IsShuttingDown && group?.Kind == LogGroupKind.Dashboard && Groups.Contains(group);
+
+    [RelayCommand(CanExecute = nameof(CanTransitionDashboard), AllowConcurrentExecutions = true)]
     internal Task ReloadDashboardAsync(LogGroupViewModel groupVm)
     {
-        if (!AreDashboardNavigationActionsEnabled)
-            return Task.CompletedTask;
-
-        return RunViewActionAsync(async () =>
+        return RunDashboardRowActionAsync(groupVm, "Reloading dashboard…", async () =>
         {
-            if (groupVm.Kind != LogGroupKind.Dashboard)
-                return;
-
-            if (ActiveDashboardId != groupVm.Id)
-                ToggleGroupSelection(groupVm);
-
-            using var loadingLease = BeginWorkspaceLoading("Reloading dashboard...");
             var revision = await _dashboardActivation.RunDashboardTransitionAsync(groupVm.Id,
                 () => BeginDashboardReloadAsync(groupVm.Id));
             if (!_dashboardActivation.IsCurrentDashboardTransition(groupVm.Id, revision))
@@ -897,20 +901,14 @@ public partial class MainViewModel
         });
     }
 
+    [RelayCommand(CanExecute = nameof(CanTransitionDashboard), AllowConcurrentExecutions = true)]
     public Task UnloadDashboardAsync(LogGroupViewModel groupVm)
     {
-        if (!AreDashboardNavigationActionsEnabled)
-            return Task.CompletedTask;
-
-        return RunViewActionAsync(async () =>
+        return RunDashboardRowActionAsync(groupVm, "Unloading dashboard…", async () =>
         {
-            if (groupVm.Kind != LogGroupKind.Dashboard)
-                return;
-
             var dashboardId = groupVm.Id;
             var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
 
-            using var loadingLease = BeginWorkspaceLoading("Unloading dashboard...");
             await _dashboardActivation.RunDashboardTransitionAsync(dashboardId, FlushScopeAsync);
 
             async Task FlushScopeAsync()
@@ -919,6 +917,7 @@ public partial class MainViewModel
                 try
                 {
                     await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
+                    groupVm.SetLoadProgress(new DashboardLoadProgress(groupVm.LoadProgress.Revision, DashboardLoadPhase.Idle, 0, 0, 0, 0));
                     SearchPanel.ResetScopeState(scopeKey);
                     FilterPanel.ResetScopeState(scopeKey);
                     NotifyFilteredTabsChanged();
@@ -934,6 +933,38 @@ public partial class MainViewModel
         });
     }
 
+    private Task RunDashboardRowActionAsync(LogGroupViewModel group, string status, Func<Task> action)
+    {
+        if (!CanTransitionDashboard(group))
+            return Task.CompletedTask;
+
+        return RunViewActionAsync(async () =>
+        {
+            var revision = ++group.TransitionStatusRevision;
+            using var loadingLease = BeginWorkspaceLoading(status);
+            group.TransitionStatus = status;
+            UpdateCloseTabReadiness(group);
+            NotifyDashboardLoadStateChanged();
+            try { await action(); }
+            finally
+            {
+                if (group.TransitionStatusRevision == revision)
+                {
+                    group.TransitionStatus = string.Empty;
+                    UpdateCloseTabReadiness(group);
+                    NotifyDashboardLoadStateChanged();
+                }
+            }
+        });
+    }
+
+    private void UpdateCloseTabReadiness(LogGroupViewModel group)
+    {
+        foreach (var tab in Tabs.Where(tab => tab.ScopeDashboardId == group.Id))
+            tab.CloseWaitReason = group.TransitionStatus;
+        CloseTabCommand.NotifyCanExecuteChanged();
+    }
+
     private async Task BeginDashboardReloadAsync(string dashboardId)
     {
         var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
@@ -941,9 +972,23 @@ public partial class MainViewModel
             dashboardId,
             preserveFilterSnapshots: false);
 
-        var refreshedGroups = await _groupRepo.GetAllAsync();
-        _dashboardWorkspace.ReconcileGroupsCollection(refreshedGroups.ToList());
-        await _dashboardActivation.RefreshAllMemberFilesAsync();
+        var storedGroups = (await _groupRepo.GetAllAsync()).ToDictionary(group => group.Id, StringComparer.Ordinal);
+        if (IsShuttingDown)
+            return;
+        var refreshedGroups = Groups.ToDictionary(group => group.Id, group => group.Model, StringComparer.Ordinal);
+        if (storedGroups.TryGetValue(dashboardId, out var storedGroup))
+        {
+            for (var current = storedGroup; ;)
+            {
+                refreshedGroups[current.Id] = current;
+                if (current.ParentGroupId == null || !storedGroups.TryGetValue(current.ParentGroupId, out current))
+                    break;
+            }
+        }
+        else
+            refreshedGroups.Remove(dashboardId);
+        _dashboardWorkspace.ReconcileGroupsCollection(refreshedGroups.Values.ToList());
+        await _dashboardActivation.PrepareDashboardReloadAsync(dashboardId);
         var refreshedGroup = Groups.FirstOrDefault(group =>
             group.Kind == LogGroupKind.Dashboard &&
             string.Equals(group.Id, dashboardId, StringComparison.Ordinal));
@@ -951,7 +996,8 @@ public partial class MainViewModel
         try
         {
             await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
-            ClearDashboardMemberBatchSelection();
+            if (ActiveDashboardId == dashboardId)
+                ClearDashboardMemberBatchSelection();
             SearchPanel.ResetScopeState(scopeKey);
             FilterPanel.ResetScopeState(scopeKey);
             _tabWorkspace.SeedRecentTabStatesForScope(
@@ -1152,7 +1198,10 @@ public partial class MainViewModel
         NotifyFilteredTabsChanged();
     }
 
-    public async Task OpenGroupFilesAsync(LogGroupViewModel group)
+    public Task OpenGroupFilesAsync(LogGroupViewModel group)
+        => OpenGroupFilesAsync(group, requestedFileId: null);
+
+    private async Task OpenGroupFilesAsync(LogGroupViewModel group, string? requestedFileId)
     {
         if (!AreDashboardNavigationActionsEnabled)
             return;
@@ -1160,7 +1209,7 @@ public partial class MainViewModel
         await ExecuteRecoverableCommandAsync(async () =>
         {
             if (await RefreshDailyFilenamesForNavigationAsync(group) && !IsShuttingDown && Groups.Contains(group))
-                await _dashboardActivation.OpenGroupFilesAsync(group);
+                await _dashboardActivation.OpenGroupFilesAsync(group, requestedFileId);
         });
     }
 

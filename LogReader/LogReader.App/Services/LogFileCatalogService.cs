@@ -79,6 +79,17 @@ internal sealed class LogFileCatalogService
         }
     }
 
+    internal async Task RecordOpenedFilesAsync(IReadOnlyCollection<string> fileIds, DateTime openedAtUtc)
+    {
+        await _mutationGate.WaitAsync();
+        try
+        {
+            await _fileRepository.RecordOpenedFilesAsync(fileIds, openedAtUtc);
+            _openedPendingFileIds.UnionWith(fileIds.Where(_pendingCreatedFileIds.Contains));
+        }
+        finally { _mutationGate.Release(); }
+    }
+
     public async Task<IReadOnlyDictionary<string, LogFileEntry>> EnsureRegisteredAsync(IEnumerable<string> filePaths)
         => (await EnsureRegisteredWithChangesAsync(filePaths)).EntriesByPath;
 

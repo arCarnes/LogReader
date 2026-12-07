@@ -1,9 +1,53 @@
 namespace LogReader.Tests;
 
+using System.Windows.Controls;
+using CommunityToolkit.Mvvm.Input;
 using LogReader.App.Services;
+using LogReader.App.Views;
+using LogReader.Core.Models;
+using LogReader.Infrastructure.Repositories;
 
 public sealed partial class DashboardLoadingResponsivenessTests
 {
+    [Fact]
+    public async Task ReloadDashboard_MaterializesNewPersistedAncestorsAndPreservesTheActiveScope()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var files = new JsonLogFileRepository();
+            var groups = new JsonLogGroupRepository(files);
+            await using var fixture = await CreateAsync(fileRepository: files, groupRepository: groups);
+            fixture.Reader.Release();
+            var vm = fixture.ViewModel;
+            var timeout = TimeSpan.FromSeconds(5);
+            var active = vm.Groups[0];
+            var target = vm.Groups[1];
+            await vm.HandleDashboardGroupInvokedAsync(target).WaitAsync(timeout);
+            var oldTab = vm.SelectedTab;
+            await vm.HandleDashboardGroupInvokedAsync(active).WaitAsync(timeout);
+            var activeTab = vm.SelectedTab;
+
+            var root = new LogGroup { Name = "New root", Kind = LogGroupKind.Branch };
+            var folder = new LogGroup { Name = "New folder", Kind = LogGroupKind.Branch, ParentGroupId = root.Id };
+            await groups.AddAsync(root);
+            await groups.AddAsync(folder);
+            var saved = (await groups.GetByIdAsync(target.Id))!;
+            saved.ParentGroupId = folder.Id;
+            await groups.UpdateAsync(saved);
+
+            await vm.ReloadDashboardAsync(target).WaitAsync(timeout);
+
+            Assert.Same(target, vm.Groups.Single(group => group.Id == target.Id));
+            Assert.Equal(folder.Id, target.Parent?.Id);
+            Assert.Equal(root.Id, target.Parent?.Parent?.Id);
+            var replacement = Assert.Single(vm.Tabs, tab => tab.ScopeDashboardId == target.Id);
+            Assert.NotSame(oldTab, replacement);
+            Assert.True(replacement.IsIndexReady);
+            Assert.Equal(active.Id, vm.ActiveDashboardId);
+            Assert.Same(activeTab, vm.SelectedTab);
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -52,6 +96,60 @@ public sealed partial class DashboardLoadingResponsivenessTests
             Assert.Same(pendingTab, vm.SelectedTab);
             Assert.True(pendingTab!.IsIndexReady);
             Assert.Equal(1, fixture.Reader.BuildCounts[fixture.LargePath]);
+        });
+    }
+
+    [Fact]
+    public async Task ReloadAndUnloadNamedDashboard_PreserveTheActiveDashboardAndItsLoad()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync();
+            var vm = fixture.ViewModel;
+            var active = vm.Groups[0];
+            var target = vm.Groups[1];
+            var timeout = TimeSpan.FromSeconds(5);
+            var window = new MainWindow { DataContext = vm };
+            WpfTestHost.ShowHidden(window);
+            var load = vm.HandleDashboardGroupInvokedAsync(active);
+            ContextMenu? menu = null;
+            try
+            {
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var activeTab = vm.SelectedTab;
+                await WpfTestHost.FlushAsync();
+                var row = Find<Grid>(window, "GroupRowGrid", target)!;
+                menu = row.ContextMenu;
+                menu.PlacementTarget = row;
+                menu.IsOpen = true;
+                await WpfTestHost.FlushAsync();
+                await InvokeAsync("Reload Dashboard", vm.ReloadDashboardCommand);
+                Assert.True(vm.Tabs.Single(tab => tab.ScopeDashboardId == target.Id).IsIndexReady);
+                Assert.Equal(active.Id, vm.ActiveDashboardId);
+                Assert.Same(activeTab, vm.SelectedTab);
+                Assert.False(load.IsCompleted);
+
+                await InvokeAsync("Unload Dashboard", vm.UnloadDashboardCommand);
+                Assert.Equal(active.Id, vm.ActiveDashboardId);
+                Assert.Same(activeTab, Assert.Single(vm.Tabs));
+                Assert.False(load.IsCompleted);
+
+                async Task InvokeAsync(string label, IAsyncRelayCommand command)
+                {
+                    var item = menu!.Items.OfType<MenuItem>().Single(item => Equals(item.Header, label));
+                    Assert.True(item.IsEnabled);
+                    Assert.Same(target, item.CommandParameter);
+                    Assert.Same(command, item.Command);
+                    await command.ExecuteAsync(item.CommandParameter).WaitAsync(timeout);
+                }
+            }
+            finally
+            {
+                if (menu != null) menu.IsOpen = false;
+                fixture.Reader.Release();
+                try { await WpfTestHost.DrainOwnedWorkAsync(load); }
+                finally { window.Close(); }
+            }
         });
     }
 }

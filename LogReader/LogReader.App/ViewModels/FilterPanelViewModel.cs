@@ -135,17 +135,40 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         ? "Clear Open Tabs Filter"
         : "Clear Tab Filter";
 
-    private bool IsExecutionBlocked => TargetMode == SearchFilterTargetMode.CurrentTab
-            ? _mainVm.SelectedTab is { IsIndexReady: false }
-            : _mainVm.GetActiveScopeSnapshot().OpenTabs.Any(item =>
-                !item.Tab.IsIndexReady && !IsSettledDashboardFilterFailure(item.Tab));
+    private string _publishedExecutionWaitReason = string.Empty;
+    private bool _publishedExecutionEnabled = true;
+
+    public string ExecutionWaitReason
+    {
+        get
+        {
+            if (TargetMode == SearchFilterTargetMode.CurrentTab)
+            {
+                if (_mainVm.SelectedTab is { IsIndexReady: false } tab)
+                    return tab.HasLoadError && !tab.IsLoading
+                        ? "Select an indexed tab to apply a filter."
+                        : $"Waiting for {tab.DisplayName} to finish indexing.";
+                return _mainVm.SelectedTab == null && _mainVm.IsCurrentDashboardLoading
+                    ? "Waiting for this dashboard to open a tab."
+                    : string.Empty;
+            }
+
+            if (_mainVm.IsCurrentDashboardLoading)
+                return "Waiting for the tabs in this dashboard to finish opening.";
+            var pending = _mainVm.GetFilteredTabsSnapshot().FirstOrDefault(tab =>
+                !tab.IsIndexReady && !IsSettledDashboardFilterFailure(tab));
+            if (pending is { HasLoadError: true, IsLoading: false })
+                return $"{pending.DisplayName} could not be indexed. Close it or reopen it to filter all open tabs.";
+            return pending == null ? string.Empty : $"Waiting for {pending.DisplayName} to finish indexing.";
+        }
+    }
 
     private bool IsSettledDashboardFilterFailure(LogTabViewModel tab)
         => !tab.IsAdHocScope && tab.HasLoadError && !tab.IsLoading;
 
     public bool AreTargetAndSourceToggleEnabled => true;
 
-    public bool AreExecutionControlsEnabled => !IsExecutionBlocked;
+    public bool AreExecutionControlsEnabled => Volatile.Read(ref _isDisposed) == 0 && ExecutionWaitReason.Length == 0;
 
     internal FilterPanelViewModel(
         ISearchService searchService,
@@ -166,10 +189,10 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         OnSelectedTabChanged(_mainVm.SelectedTab);
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(AreExecutionControlsEnabled))]
     private async Task ApplyFilter()
     {
-        if (IsExecutionBlocked)
+        if (!AreExecutionControlsEnabled)
             return;
 
         if (string.IsNullOrWhiteSpace(Query) &&
@@ -262,10 +285,10 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(AreExecutionControlsEnabled))]
     private async Task ClearFilter()
     {
-        if (IsExecutionBlocked)
+        if (!AreExecutionControlsEnabled)
             return;
 
         Query = string.Empty;
@@ -352,7 +375,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     {
         var scopeSnapshot = _mainVm.GetActiveScopeSnapshot();
         _activeScopeSnapshot = scopeSnapshot;
-        OnPropertyChanged(nameof(AreExecutionControlsEnabled));
+        NotifyExecutionReadinessChanged();
         if (scopeSnapshot.ScopeKey.Equals(_scopeStateStore.ActiveScopeKey) &&
             _scopeStateStore.PendingScopeKey == null)
         {
@@ -377,7 +400,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
 
     public void OnSelectedTabChanged(LogTabViewModel? selectedTab)
     {
-        OnPropertyChanged(nameof(AreExecutionControlsEnabled));
+        NotifyExecutionReadinessChanged();
         if (selectedTab != null)
             ObserveFilterInvalidation(selectedTab);
 
@@ -568,9 +591,26 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
 
     internal void RefreshLoadFreezeState()
     {
-        OnPropertyChanged(nameof(AreTargetAndSourceToggleEnabled));
-        OnPropertyChanged(nameof(AreExecutionControlsEnabled));
+        NotifyExecutionReadinessChanged();
         RefreshVisibleStatusText();
+    }
+
+    private void NotifyExecutionReadinessChanged()
+    {
+        var reason = ExecutionWaitReason;
+        var enabled = Volatile.Read(ref _isDisposed) == 0 && reason.Length == 0;
+        if (_publishedExecutionWaitReason != reason)
+        {
+            _publishedExecutionWaitReason = reason;
+            OnPropertyChanged(nameof(ExecutionWaitReason));
+        }
+        if (_publishedExecutionEnabled != enabled)
+        {
+            _publishedExecutionEnabled = enabled;
+            OnPropertyChanged(nameof(AreExecutionControlsEnabled));
+            ApplyFilterCommand.NotifyCanExecuteChanged();
+            ClearFilterCommand.NotifyCanExecuteChanged();
+        }
     }
 
     private async Task ApplyCurrentTabFilterAsync(
@@ -1717,7 +1757,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(IsCurrentTabTarget));
             OnPropertyChanged(nameof(IsAllOpenTabsTarget));
             OnPropertyChanged(nameof(ClearFilterLabel));
-            OnPropertyChanged(nameof(AreExecutionControlsEnabled));
+            NotifyExecutionReadinessChanged();
             _pendingAllOpenTabsReplayPaths.Clear();
             ClearPendingDashboardRehydration();
             ApplyVisibleOutputInvalidationIfNeeded();

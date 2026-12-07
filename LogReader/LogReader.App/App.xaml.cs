@@ -117,7 +117,8 @@ public partial class App : Application
     {
         startupShutdownModeCoordinator.EnterStartup();
 
-        var result = await startupRunnerFactory().RunAsync();
+        var startupRunner = startupRunnerFactory();
+        var result = await startupRunner.RunAsync();
         if (result.Status != AppStartupStatus.Started || result.MainViewModel == null)
         {
             setComposition(null, null);
@@ -127,7 +128,11 @@ public partial class App : Application
         }
 
         setComposition(result.MainViewModel, result.TailService);
-        var uiResult = startupUiCoordinator.ShowMainWindow(result.MainViewModel, result.TailService, closingHandler);
+        var uiResult = startupUiCoordinator.ShowMainWindow(result.MainViewModel, result.TailService, closingHandler, () =>
+        {
+            result.MainViewModel.StartStartupMemberStatusChecks();
+            _ = startupRunner.CleanupIndexCacheAsync();
+        });
         if (!uiResult.Started)
         {
             setComposition(null, null);

@@ -1,5 +1,6 @@
 namespace LogReader.App.Services;
 
+using System.Diagnostics;
 using System.Windows;
 using LogReader.App.ViewModels;
 using LogReader.Core;
@@ -76,8 +77,6 @@ internal sealed class AppStartupRunner
             if (_storageCoordinator.EnsureStorageReady() == StartupStorageResult.Canceled)
                 return new AppStartupResult(AppStartupStatus.Canceled);
 
-            _cleanupIndexCacheDirectory();
-
             var recoveries = new List<PersistedStateRecoveryResult>();
             while (true)
             {
@@ -113,6 +112,12 @@ internal sealed class AppStartupRunner
             return new AppStartupResult(AppStartupStatus.Failed);
         }
     }
+
+    internal Task CleanupIndexCacheAsync() => Task.Run(() =>
+    {
+        try { _cleanupIndexCacheDirectory(); }
+        catch (Exception ex) { Trace.TraceWarning("Index cache cleanup failed ({0}).", ex.GetType().Name); }
+    });
 
     internal static string BuildRecoveryMessage(
         IReadOnlyList<PersistedStateRecoveryResult> recoveries,

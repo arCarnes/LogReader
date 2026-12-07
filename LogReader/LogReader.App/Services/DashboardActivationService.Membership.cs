@@ -1,6 +1,7 @@
 namespace LogReader.App.Services;
 
 using System.IO;
+using LogReader.Core;
 using LogReader.App.ViewModels;
 using LogReader.Core.Models;
 
@@ -12,11 +13,18 @@ internal sealed partial class DashboardActivationService
     private volatile bool _membershipRefreshShuttingDown;
     private Task _lastMembershipRefresh = Task.CompletedTask;
     private readonly object _membershipPublicationGate = new();
+    private readonly Dictionary<GroupFileMemberViewModel, long> _startupMemberRevisions = new();
 
     internal Func<TabMemberRefreshRequest, Task>? QueueMemberRefresh { get; set; }
     internal IUiDispatcher? MembershipDispatcher { get; set; }
 
     internal Task DrainMembershipRefreshAsync() => _lastMembershipRefresh;
+
+    internal Task DrainMemberProbesAsync()
+    {
+        lock (_refreshGenerationGate)
+            return Task.WhenAll(_pendingProbes.Values);
+    }
 
     internal Task MembershipShutdownTask
         => Task.WhenAll(_membershipRefreshScheduler.ShutdownTask, DrainMembershipAfterCancellationAsync());
@@ -31,6 +39,23 @@ internal sealed partial class DashboardActivationService
     {
         _membershipRefreshShuttingDown = true;
         _membershipRefreshScheduler.Shutdown();
+    }
+
+    internal Task PublishSavedMemberRowsAsync()
+    {
+        var ids = _host.Groups.Where(group => group.Kind == LogGroupKind.Dashboard)
+            .Select(group => group.Id).ToHashSet(StringComparer.Ordinal);
+        return ids.Count == 0 ? Task.CompletedTask : PrepareMemberRowsAsync(ids, resolveModifiers: false, CancellationToken.None);
+    }
+
+    internal void StartStartupMemberStatusChecks()
+    {
+        if (_membershipRefreshShuttingDown || _host.Groups.Count == 0)
+            return;
+
+        var ids = _host.Groups.Select(group => group.Id).ToHashSet(StringComparer.Ordinal);
+        _lastMembershipRefresh = _membershipRefreshScheduler.Queue(
+            new TabMemberRefreshRequest(false, new Dictionary<string, string>(), ids, CheckPublishedRowsOnly: true));
     }
 
     internal async Task ReconcileMembershipAsync(IEnumerable<string> dashboardIds, bool checkNewPaths = true)
@@ -48,7 +73,78 @@ internal sealed partial class DashboardActivationService
     }
 
     private Task RunMembershipRefreshAsync(TabMemberRefreshRequest request, CancellationToken ct)
-        => RefreshQueuedMembersAsync(request, ct);
+        => request.CheckPublishedRowsOnly ? CheckStartupMemberStatusesAsync(request.DashboardIds!, ct)
+            : RefreshQueuedMembersAsync(request, ct);
+
+    private async Task CheckStartupMemberStatusesAsync(IReadOnlySet<string> dashboardIds, CancellationToken ct)
+    {
+        await Task.Yield();
+        ct.ThrowIfCancellationRequested();
+        var activeDashboardId = _host.ActiveDashboardId;
+        var targetsByPath = _host.Groups.Where(group => dashboardIds.Contains(group.Id))
+            .OrderByDescending(group => group.Id == activeDashboardId)
+            .ThenByDescending(group => group.IsTreeVisible && group.IsExpanded)
+            .ThenByDescending(group => group.IsTreeVisible)
+            .SelectMany(group => group.MemberFiles
+                .Where(member => member.IsChecking && !member.HasPathResolutionError && !string.IsNullOrWhiteSpace(member.FilePath))
+                .Select(member => (Group: group, Member: member, Revision: member.PresentationRevision)))
+            .GroupBy(target => NormalizeStatusPath(target.Member.FilePath), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (targetsByPath.Length == 0)
+            return;
+
+        var plan = AdaptiveParallelismPolicy.CreatePlan(AdaptiveParallelismOperation.DashboardLoad,
+            targetsByPath.Select(targets => targets.Key));
+        var groups = plan.Groups.ToDictionary(group => group.Key, StringComparer.Ordinal);
+        var hasLocalPaths = plan.Groups.Any(group => group.Kind == ParallelismGroupKind.LocalRoot);
+        using var global = new SemaphoreSlim(plan.GlobalLimit);
+        using var nonLocal = new SemaphoreSlim(Math.Max(1, plan.GlobalLimit - (hasLocalPaths ? 1 : 0)));
+        foreach (var (group, member, revision) in targetsByPath.SelectMany(targets => targets))
+            _startupMemberRevisions[member] = revision;
+        try
+        {
+            var locations = targetsByPath.Zip(plan.Targets)
+                .GroupBy(pair => pair.Second.TopLevelGroupKey, pair => pair.First, StringComparer.Ordinal);
+            await Task.WhenAll(locations.Select(location => Parallel.ForEachAsync(location,
+                new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = groups[location.Key].Limit },
+                async (targets, token) =>
+                {
+                    if (groups[location.Key].Kind == ParallelismGroupKind.LocalRoot)
+                    {
+                        await CheckPathAsync(targets, token);
+                        return;
+                    }
+
+                    await nonLocal.WaitAsync(token);
+                    try { await CheckPathAsync(targets, token); }
+                    finally { nonLocal.Release(); }
+                })));
+        }
+        finally
+        {
+            await PublishMembershipAsync(_startupMemberRevisions.Clear);
+        }
+
+        async ValueTask CheckPathAsync(IGrouping<string, (LogGroupViewModel Group, GroupFileMemberViewModel Member, long Revision)> targets,
+            CancellationToken token)
+        {
+            var path = targets.First().Member.FilePath;
+            await global.WaitAsync(token);
+            try
+            {
+                var statuses = await ProbeSharedPathsAsync(new Dictionary<string, string> { [path] = path }, token, reuseKnown: true);
+                await PublishMembershipAsync(() =>
+                {
+                    if (_membershipRefreshShuttingDown || token.IsCancellationRequested)
+                        return;
+                    foreach (var (group, member, revision) in targets)
+                        ApplyMemberStatus(group, member, revision, statuses[path]);
+                });
+            }
+            finally { global.Release(); }
+        }
+    }
 
     private Task RefreshDashboardModifierRowsAsync(string dashboardId)
         => RefreshDashboardDateRowsAsync(new HashSet<string>(StringComparer.Ordinal) { dashboardId });
@@ -114,6 +210,8 @@ internal sealed partial class DashboardActivationService
         {
             targets = _host.Groups.Where(group => ids.Contains(group.Id))
                 .SelectMany(group => group.MemberFiles
+                    .Where(member => !_startupMemberRevisions.TryGetValue(member, out var startupRevision) ||
+                        startupRevision != member.PresentationRevision)
                     .Where(member => !member.HasPathResolutionError && !string.IsNullOrWhiteSpace(member.FilePath) &&
                         (member.IsChecking || (force && (request.ChangedFilePaths.ContainsKey(member.FileId) || changedPaths.Contains(member.FilePath)))))
                     .Select(member => (Group: group, Member: member))).ToArray();
@@ -138,16 +236,7 @@ internal sealed partial class DashboardActivationService
                 if (_membershipRefreshShuttingDown)
                     return;
                 foreach (var (group, member) in targets)
-                {
-                    if (!_host.Groups.Contains(group) || !group.MemberFiles.Contains(member) || member.PresentationRevision != revisions[member])
-                        continue;
-                    member.ErrorMessage = _host.Tabs.Any(tab => string.Equals(tab.FilePath, member.FilePath, StringComparison.OrdinalIgnoreCase) &&
-                        !tab.HasLoadError && !tab.HasNoLineIndex)
-                        ? null : statuses[member.FilePath].ErrorMessage;
-                    member.IsChecking = false;
-                    member.PresentationRevision++;
-                    group.NotifyMemberStatusChanged();
-                }
+                    ApplyMemberStatus(group, member, revisions[member], statuses[member.FilePath]);
                 UpdateSelectedMemberFileHighlights();
             });
         }
@@ -158,11 +247,24 @@ internal sealed partial class DashboardActivationService
                 if (_membershipRefreshShuttingDown)
                     return;
                 foreach (var (group, member) in targets)
-                    if (_host.Groups.Contains(group) && group.MemberFiles.Contains(member) && member.PresentationRevision == revisions[member])
+                    if (_host.Groups.Contains(group) && group.ContainsMemberFile(member) && member.PresentationRevision == revisions[member])
                         member.IsChecking = false;
             });
             throw;
         }
+    }
+
+    private void ApplyMemberStatus(LogGroupViewModel group, GroupFileMemberViewModel member, long revision, DashboardFileProbeResult status)
+    {
+        if (!_host.Groups.Contains(group) || !group.ContainsMemberFile(member) || member.PresentationRevision != revision)
+            return;
+        var error = status.ErrorMessage;
+        if (error != null && _host.Tabs.Any(tab => string.Equals(tab.FilePath, member.FilePath, StringComparison.OrdinalIgnoreCase) &&
+            !tab.HasLoadError && !tab.HasNoLineIndex))
+            error = null;
+        group.ApplyMemberProbeError(member, error);
+        member.IsChecking = false;
+        member.PresentationRevision++;
     }
 
     private Task PublishMembershipAsync(Action action)
@@ -176,13 +278,17 @@ internal sealed partial class DashboardActivationService
         return Task.CompletedTask;
     }
 
+    internal Task PrepareDashboardReloadAsync(string dashboardId)
+        => PrepareMemberRowsAsync(new HashSet<string>(StringComparer.Ordinal) { dashboardId },
+            resolveModifiers: true, CancellationToken.None);
+
     private async Task PrepareMemberRowsAsync(IReadOnlySet<string> ids, bool resolveModifiers, CancellationToken ct, DateOnly? referenceDate = null)
     {
         var groups = _host.Groups.Where(group => ids.Contains(group.Id) && group.Kind == LogGroupKind.Dashboard).ToArray();
         var snapshots = groups.ToDictionary(group => group, group => group.Model.FileIds.ToArray());
         var revisions = groups.ToDictionary(group => group, group => _modifierService.GetDashboardRevision(group.Id));
         var today = referenceDate ?? ReadLocalDate();
-        var captured = _modifierService.CaptureRefresh(groups, includeAdHoc: false, today);
+        var resolve = resolveModifiers ? _modifierService.CaptureRefresh(groups, includeAdHoc: false, today).Resolve : null;
         var trackedIds = snapshots.Values.SelectMany(fileIds => fileIds).ToHashSet(StringComparer.Ordinal);
         trackedIds.UnionWith(_host.Tabs.Where(tab => tab.ScopeDashboardId != null && ids.Contains(tab.ScopeDashboardId)).Select(tab => tab.FileId));
         var generation = RegisterTargetedRefreshRequest(trackedIds, ResolveTrackedFileIdSnapshot());
@@ -190,16 +296,16 @@ internal sealed partial class DashboardActivationService
         lock (_refreshGenerationGate)
             nameGeneration = _displayNameGeneration;
         var entries = await _fileRepo.GetByIdsAsync(trackedIds).WaitAsync(ct);
-        var paths = entries.ToDictionary(pair => pair.Key, pair => pair.Value.FilePath, StringComparer.Ordinal);
-        var resolved = resolveModifiers
-            ? await Task.Run(() => captured.Resolve(paths, GetDailyFilenames(entries)), ct).WaitAsync(ct)
-            : null;
+        var resolved = resolve == null ? null : await Task.Run(() => resolve(
+            entries.ToDictionary(pair => pair.Key, pair => pair.Value.FilePath, StringComparer.Ordinal), GetDailyFilenames(entries)), ct).WaitAsync(ct);
 
         await PublishMembershipAsync(() =>
         {
             ct.ThrowIfCancellationRequested();
             if (_membershipRefreshShuttingDown)
                 return;
+            if (resolve == null && referenceDate == null)
+                today = ReadLocalDate();
             var activeDashboardId = _host.ActiveDashboardId;
             var previousActivePaths = activeDashboardId != null &&
                 _modifierService.TryGetDashboardEffectivePaths(activeDashboardId, out var activePaths)
@@ -296,7 +402,7 @@ internal sealed partial class DashboardActivationService
         => RefreshQueuedMembersAsync(new TabMemberRefreshRequest(false, paths), ct);
 
     private async Task<Dictionary<string, DashboardFileProbeResult>> ProbeSharedPathsAsync(
-        IReadOnlyDictionary<string, string> fileIdToPath, CancellationToken ct)
+        IReadOnlyDictionary<string, string> fileIdToPath, CancellationToken ct, bool reuseKnown = false)
     {
         var newProbes = new Dictionary<string, TaskCompletionSource<DashboardFileProbeResult>>(StringComparer.OrdinalIgnoreCase);
         var tasks = new Dictionary<string, Task<DashboardFileProbeResult>>(StringComparer.Ordinal);
@@ -308,6 +414,11 @@ internal sealed partial class DashboardActivationService
                 var key = NormalizeStatusPath(path);
                 if (!_pendingProbes.TryGetValue(key, out var task))
                 {
+                    if (reuseKnown && _statusByPath.TryGetValue(key, out var cached))
+                    {
+                        tasks[id] = Task.FromResult(cached);
+                        continue;
+                    }
                     var completion = new TaskCompletionSource<DashboardFileProbeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
                     newProbes[key] = completion;
                     representatives[id] = path;

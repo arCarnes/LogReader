@@ -6,7 +6,8 @@ using LogReader.App.ViewModels;
 internal sealed record TabMemberRefreshRequest(
     bool RequiresFullRefresh,
     IReadOnlyDictionary<string, string> ChangedFilePaths,
-    IReadOnlySet<string>? DashboardIds = null);
+    IReadOnlySet<string>? DashboardIds = null,
+    bool CheckPublishedRowsOnly = false);
 
 internal sealed class TabCollectionRefreshCoordinator
 {

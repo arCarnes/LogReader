@@ -20,11 +20,13 @@ public class SettingsLayoutTests
     }
 
     [Fact]
-    public void MainWindowXaml_DisablesGlobalOpenButtonsDuringDashboardLoad()
+    public void MainWindowXaml_UsesTheSameOpenCommandForToolbarAndShortcut()
     {
         var xaml = File.ReadAllText(GetRepoFilePath(@"LogReader.App\Views\MainWindow.xaml"));
 
-        Assert.Equal(3, CountOccurrences(xaml, "IsEnabled=\"{Binding AreLoadAffectingActionsEnabled}\""));
+        Assert.Contains("Content=\"Open Log Files\" Command=\"{Binding OpenFileCommand}\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Key=\"O\" Modifiers=\"Ctrl\" Command=\"{Binding OpenFileCommand}\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Command=\"{Binding OpenFileCommand}\" IsEnabled=\"{Binding AreLoadAffectingActionsEnabled}\"", xaml, StringComparison.Ordinal);
         Assert.Contains("Content=\"Import View\" Command=\"{Binding ImportViewCommand}\" IsEnabled=\"{Binding AreLoadAffectingActionsEnabled}\"", xaml, StringComparison.Ordinal);
     }
 
@@ -261,8 +263,8 @@ public class SettingsLayoutTests
     {
         var xaml = File.ReadAllText(GetRepoFilePath(@"LogReader.App\Views\DashboardTreeView.xaml"));
 
-        Assert.Contains("Header=\"Reload Dashboard\" Click=\"ReloadDashboard_Click\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("Header=\"Unload Dashboard\" Click=\"UnloadDashboard_Click\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("Header=\"Reload Dashboard\" Command=\"{Binding DataContext.ReloadDashboardCommand", xaml, StringComparison.Ordinal);
+        Assert.Contains("Header=\"Unload Dashboard\" Command=\"{Binding DataContext.UnloadDashboardCommand", xaml, StringComparison.Ordinal);
         Assert.DoesNotContain("ReloadDashboardFileDashboard_Click", xaml, StringComparison.Ordinal);
         Assert.DoesNotContain("ReloadDashboardFile_Click", xaml, StringComparison.Ordinal);
         Assert.DoesNotContain("Header=\"Reload File\"", xaml, StringComparison.Ordinal);

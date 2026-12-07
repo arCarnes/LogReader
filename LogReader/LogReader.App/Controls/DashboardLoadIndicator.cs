@@ -84,9 +84,9 @@ public sealed class DashboardLoadIndicator : Grid
 
     private void GroupChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (args.PropertyName == nameof(LogGroupViewModel.DashboardLoadStatus))
-            ToolTip = _group?.DashboardLoadStatus;
-        if (args.PropertyName == nameof(LogGroupViewModel.IsDashboardLoading))
+        if (args.PropertyName == nameof(LogGroupViewModel.RowLoadStatus))
+            ToolTip = _group?.RowLoadStatus;
+        if (args.PropertyName == nameof(LogGroupViewModel.IsDashboardBusy))
             UpdateSpinner();
         if (args.PropertyName != nameof(LogGroupViewModel.DashboardReadyRevision) || _group == null)
             return;
@@ -103,14 +103,14 @@ public sealed class DashboardLoadIndicator : Grid
     private void UpdateSpinner()
     {
         _rotation.BeginAnimation(RotateTransform.AngleProperty, null);
-        var loading = IsLoaded && IsVisible && _group?.IsDashboardLoading == true;
+        var loading = IsLoaded && IsVisible && _group?.IsDashboardBusy == true;
         if (loading || !Animate) HighlightTarget?.BeginAnimation(OpacityProperty, null);
         _spinner.Visibility = loading ? Visibility.Visible : Visibility.Hidden;
         IsSpinnerAnimating = loading && Animate;
         if (IsSpinnerAnimating)
             _rotation.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1))
                 { RepeatBehavior = RepeatBehavior.Forever });
-        ToolTip = _group?.DashboardLoadStatus;
+        ToolTip = _group?.RowLoadStatus;
     }
 
     private void AnimationPreferenceChanged(object? sender, PropertyChangedEventArgs args)

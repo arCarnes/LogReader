@@ -40,6 +40,70 @@ public sealed partial class DashboardLoadingResponsivenessTests
     }
 
     [Fact]
+    public Task ClosingTheOnlyLoadingTab_LeavesTheDashboardWhenTheOpenDrains()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(plainReader: true);
+            var vm = fixture.ViewModel;
+            var group = vm.Groups[0];
+            var load = vm.HandleDashboardGroupInvokedAsync(group);
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var loading = Assert.Single(vm.Tabs);
+                await vm.CloseTabCommand.ExecuteAsync(loading).WaitAsync(timeout);
+                Assert.Empty(vm.Tabs);
+                Assert.False(load.IsCompleted);
+                Assert.Equal(group.Id, vm.ActiveDashboardId);
+
+                fixture.Reader.Release();
+                await load.WaitAsync(timeout);
+                Assert.Null(vm.ActiveDashboardId);
+                Assert.False(group.IsSelected);
+                Assert.Empty(vm.FilteredTabs);
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(load);
+            }
+        });
+
+    [Fact]
+    public Task MemberReopen_WaitsForAClosedStandaloneOpenBeforeStartingItsReplacement()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var (fixture, group, member) = await PrepareMemberReopenAsync(plainReader: true);
+            await using var owned = fixture;
+            var vm = fixture.ViewModel;
+            var first = vm.OpenDashboardMemberFileAsync(group, member);
+            var second = Task.CompletedTask;
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var loading = Assert.Single(vm.Tabs, tab => tab.FilePath == member.FilePath);
+                await vm.CloseTabCommand.ExecuteAsync(loading).WaitAsync(timeout);
+                Assert.DoesNotContain(loading, vm.Tabs);
+
+                second = vm.OpenDashboardMemberFileAsync(group, member);
+                Assert.False(second.IsCompleted);
+                fixture.Reader.Release();
+                await Task.WhenAll(first, second).WaitAsync(timeout);
+                var replacement = Assert.Single(vm.Tabs, tab => tab.FilePath == member.FilePath);
+                Assert.NotSame(loading, replacement);
+                Assert.Same(replacement, vm.SelectedTab);
+                Assert.True(replacement.IsIndexReady);
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(first, second));
+            }
+        });
+
+    [Fact]
     public async Task MemberReopen_BackgroundCompletionKeepsTheNewScopeSelection()
     {
         await WpfTestHost.RunAsync(async () =>
@@ -104,6 +168,43 @@ public sealed partial class DashboardLoadingResponsivenessTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DashboardMemberClick_ReopensAClosedMemberWhileAnotherIndexIsBlocked(bool directOpen)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(includeSmallInFirstDashboard: true);
+            var vm = fixture.ViewModel;
+            var group = vm.Groups[0];
+            var member = group.MemberFiles.Single(row => row.FilePath != fixture.LargePath);
+            var load = vm.HandleDashboardGroupInvokedAsync(group);
+            var reopen = Task.CompletedTask;
+            try
+            {
+                var timeout = TimeSpan.FromSeconds(5);
+                await fixture.Reader.Started.Task.WaitAsync(timeout);
+                var original = await WaitForTabAsync(vm, tab => tab.FilePath == member.FilePath);
+                await vm.CloseTabCommand.ExecuteAsync(original).WaitAsync(timeout);
+                Assert.DoesNotContain(original, vm.Tabs);
+                reopen = directOpen ? vm.OpenFilePathAsync(member.FilePath) : vm.OpenDashboardMemberFileAsync(group, member);
+                await reopen.WaitAsync(timeout);
+                var replacement = Assert.Single(vm.Tabs, tab => tab.FilePath == member.FilePath);
+                Assert.NotSame(original, replacement);
+                Assert.Same(replacement, vm.SelectedTab);
+                Assert.False(load.IsCompleted);
+                fixture.Reader.Release();
+                await load.WaitAsync(timeout);
+                Assert.Equal(2, group.LoadProgress.Ready);
+                Assert.Equal(2, group.LoadProgress.Settled);
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(load, reopen));
+            }
+        });
+
     [Fact]
     public async Task DashboardCycle_JoinsAnExistingMemberReopenWithoutDuplicateTabsOrIndexing()
     {
@@ -119,8 +220,7 @@ public sealed partial class DashboardLoadingResponsivenessTests
             var cycle = vm.HandleDashboardGroupInvokedAsync(group);
             Assert.False(cycle.IsCompleted);
             Assert.Equal(2, fixture.Reader.BuildCounts[fixture.LargePath]);
-            var later = vm.FindTabInScope(laterPath, group.Id);
-            Assert.NotNull(later);
+            var later = await WaitForTabAsync(vm, tab => tab.FilePath == laterPath && tab.ScopeDashboardId == group.Id);
             await WaitForIndexReadyAsync(later);
             Assert.False(open.IsCompleted);
             Assert.False(cycle.IsCompleted);
@@ -155,9 +255,9 @@ public sealed partial class DashboardLoadingResponsivenessTests
     }
 
     private async Task<(Fixture Fixture, LogGroupViewModel Group, GroupFileMemberViewModel Member)> PrepareMemberReopenAsync(
-        bool restoreFilter = false)
+        bool restoreFilter = false, bool plainReader = false)
     {
-        var fixture = await CreateAsync(includeMissing: true, includeSmallInFirstDashboard: true);
+        var fixture = await CreateAsync(includeMissing: true, includeSmallInFirstDashboard: true, plainReader: plainReader);
         try
         {
             var vm = fixture.ViewModel;

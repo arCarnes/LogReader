@@ -1,12 +1,15 @@
 namespace LogReader.App.Services;
 
-using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using LogReader.App.ViewModels;
 using LogReader.Core;
 
 internal sealed partial class DashboardOpenCoordinator
 {
+    private static readonly TimeSpan PlaceholderUiBudget = TimeSpan.FromMilliseconds(12);
+
     private readonly Dictionary<string, InteractiveDashboardCycle> _interactiveLoads = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _interactiveRevisions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DashboardTransition> _dashboardTransitions = new(StringComparer.Ordinal);
@@ -110,13 +113,17 @@ internal sealed partial class DashboardOpenCoordinator
         await Task.WhenAll(tasks);
     }
 
-    private Task OpenInteractiveDashboardAsync(LogGroupViewModel group)
+    private Task OpenInteractiveDashboardAsync(LogGroupViewModel group, string? requestedFileId)
     {
         // A click during unload/reload must not start work outside that operation's drain.
         if (_dashboardTransitions.TryGetValue(group.Id, out var transition))
             return transition.Completion.Task;
         if (_interactiveLoads.TryGetValue(group.Id, out var existing))
+        {
+            if (requestedFileId != null)
+                RequestInteractiveMember(existing, requestedFileId);
             return existing.Task;
+        }
         if (group.LoadProgress.Phase is DashboardLoadPhase.Ready or DashboardLoadPhase.ReadyWithErrors or DashboardLoadPhase.Failed)
         {
             var paths = group.MemberFiles.Select(member => member.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -132,95 +139,108 @@ internal sealed partial class DashboardOpenCoordinator
                 return Task.CompletedTask;
             }
         }
-        var cycle = new InteractiveDashboardCycle(group, ++_nextInteractiveRevision);
+        var cycle = new InteractiveDashboardCycle(group, ++_nextInteractiveRevision) { RequestedFileId = requestedFileId };
         _interactiveLoads.Add(group.Id, cycle);
         _interactiveRevisions[group.Id] = cycle.Revision;
-        _host.BeginDashboardLoadCycle(group.Id);
-        PublishCycle(cycle, force: true);
-        cycle.Task = RunInteractiveDashboardAsync(cycle);
+        _ = CompleteInteractiveDashboardAsync(cycle);
         return cycle.Task;
+    }
+
+    private async Task CompleteInteractiveDashboardAsync(InteractiveDashboardCycle cycle)
+    {
+        try
+        {
+            await RunInteractiveDashboardAsync(cycle);
+            cycle.Completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            cycle.Completion.TrySetException(ex);
+            _ = cycle.Task.Exception;
+        }
     }
 
     private async Task RunInteractiveDashboardAsync(InteractiveDashboardCycle cycle)
     {
         var ct = cycle.Cancellation.Token;
         var pending = new List<Task>();
+        var attempts = new Dictionary<string, InteractivePathAttempt>(StringComparer.OrdinalIgnoreCase);
+        var reopens = new Dictionary<string, Task>(StringComparer.OrdinalIgnoreCase);
+        var openedFileIds = new HashSet<string>(StringComparer.Ordinal);
+        var openedAtUtc = DateTime.UtcNow;
+        var batchRecorded = false;
+        Dictionary<string, DashboardOpenTarget> targetsByPath = null!;
+        var drainedCount = 0;
+        var canceled = false;
+        ExceptionDispatchInfo? failure = null;
         try
         {
-            var targets = (await _resolveOpenTargetsAsync(cycle.Group)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            _host.BeginDashboardLoadCycle(cycle.Group.Id);
+            PublishCycle(cycle, force: true);
+            ct.ThrowIfCancellationRequested();
+            var targets = (await _resolveOpenTargetsAsync(cycle.Group))
+                .DistinctBy(target => Path.GetFullPath(target.FilePath), StringComparer.OrdinalIgnoreCase).ToArray();
             ct.ThrowIfCancellationRequested();
             cycle.TargetCount = targets.Length;
             cycle.TargetsResolved = true;
             PublishCycle(cycle, force: true);
-            var preparedTargets = new TabWorkspaceService.PreparedTabOpen?[targets.Length];
-            var memberOpenTargets = new Task?[targets.Length];
-            for (var targetIndex = 0; targetIndex < targets.Length; targetIndex++)
-            {
-                var path = targets[targetIndex];
-                ct.ThrowIfCancellationRequested();
-                if (TryGetMemberOpenTask(cycle.Group.Id, path, out var memberOpen))
-                {
-                    memberOpenTargets[targetIndex] = memberOpen;
-                    continue;
-                }
-                var existing = _host.FindTabInScope(path, cycle.Group.Id);
-                if (existing != null)
-                {
-                    if (existing.IsIndexReady) cycle.ReadyCount++;
-                    else if (existing.HasLoadError) cycle.FailedCount++;
-                    cycle.SettledCount++;
-                    continue;
-                }
-                var prepared = await _host.CreateDashboardPlaceholderAsync(path, cycle.Group.Id, ct);
-                if (prepared == null)
-                {
-                    cycle.FailedCount++;
-                    cycle.SettledCount++;
-                    continue;
-                }
-                if (_host.ActiveDashboardId == cycle.Group.Id)
-                    _host.EnsureSelectedTabInCurrentScope();
-                preparedTargets[targetIndex] = prepared;
-            }
-            var workOrder = AdaptiveParallelismScheduler.BuildInterleavedWorkOrder(
-                AdaptiveParallelismPolicy.CreatePlan(AdaptiveParallelismOperation.DashboardLoad, targets));
-            foreach (var targetIndex in workOrder)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (preparedTargets[targetIndex] is { } prepared)
-                {
-                    // A rollover replaces the progress cycle while unchanged paths keep their opens.
-                    var memberOpen = OpenDashboardMemberAsync(cycle.Group.Id, prepared.FilePath,
-                        (memberCt, superseded) => FinishFileAsync(prepared, memberCt, superseded), hasPreparedPlaceholder: true);
-                    pending.Add(FinishMemberOpenAsync(prepared.FilePath, memberOpen, startedByCycle: true));
-                }
-                else if (memberOpenTargets[targetIndex] is { } memberOpen)
-                    pending.Add(FinishMemberOpenAsync(targets[targetIndex], memberOpen));
-            }
-            await Task.WhenAll(pending);
-            ct.ThrowIfCancellationRequested();
-            PublishCycle(cycle, terminal: true);
-            if (cycle.TargetCount == 0)
-                _host.ExitDashboardScopeIfCurrentDashboardFinishedEmpty(cycle.Group.Id);
-        }
-        catch (OperationCanceledException)
-        {
-            PublishCycle(cycle, terminal: true, canceled: true);
-        }
-        catch
-        {
-            PublishCycle(cycle, terminal: true);
-            throw;
-        }
-        finally
-        {
+            targetsByPath = targets.ToDictionary(target => Path.GetFullPath(target.FilePath), StringComparer.OrdinalIgnoreCase);
+            var plan = AdaptiveParallelismPolicy.CreatePlan(AdaptiveParallelismOperation.DashboardLoad,
+                targets.Select(target => target.FilePath));
+            targets = AdaptiveParallelismScheduler.BuildInterleavedWorkOrder(plan)
+                .Select(index => targets[index]).ToArray();
+            cycle.StartRequestedPath = StartRequestedPath;
+            cycle.ReopenClosedPath = TryReopenPath;
+            var requestedPath = GetRequestedPath(cycle, cycle.RequestedFileId);
+            if (requestedPath != null && targetsByPath.TryGetValue(requestedPath, out var requested))
+                targets = [requested, .. targets.Where(target => !ReferenceEquals(target, requested))];
+
             try
             {
-                if (pending.Count > 0)
+                var firstPlaceholder = true;
+                var uiWorkStarted = Stopwatch.GetTimestamp();
+                for (var targetIndex = 0; targetIndex < targets.Length; targetIndex++)
                 {
-                    try { await Task.WhenAll(pending); }
-                    catch (OperationCanceledException) { }
+                    ct.ThrowIfCancellationRequested();
+                    var target = targets[targetIndex];
+                    var path = Path.GetFullPath(target.FilePath);
+                    if (attempts.ContainsKey(path) || !await StartPlaceholder(target).Preparation.Task)
+                        continue;
+
+                    // Keep rendering and input responsive when metadata is ready for many tabs at once.
+                    if (targetIndex + 1 < targets.Length && (firstPlaceholder || Stopwatch.GetElapsedTime(uiWorkStarted) >= PlaceholderUiBudget))
+                    {
+                        await _host.YieldDashboardPlaceholderCreationAsync();
+                        uiWorkStarted = Stopwatch.GetTimestamp();
+                    }
+                    firstPlaceholder = false;
                 }
+            }
+            finally
+            {
+                batchRecorded = true;
+                if (openedFileIds.Count > 0)
+                    pending.Add(RecordOpensAsync(openedFileIds.ToArray(), openedAtUtc));
+            }
+            await DrainPendingAsync();
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException) { canceled = true; }
+        catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); }
+        finally
+        {
+            cycle.StartRequestedPath = null;
+            cycle.ReopenClosedPath = null;
+            try
+            {
+                try { await DrainPendingAsync(); }
+                catch (OperationCanceledException) { canceled = true; }
+                catch (Exception ex) { failure ??= ExceptionDispatchInfo.Capture(ex); }
+
+                canceled |= ct.IsCancellationRequested;
+                PublishCycle(cycle, terminal: true, canceled: canceled, faulted: failure != null);
+                if (!canceled && (cycle.ClosedPaths.Count > 0 || (failure == null && cycle.TargetCount == 0)))
+                    _host.ExitDashboardScopeIfCurrentDashboardFinishedEmpty(cycle.Group.Id);
             }
             finally
             {
@@ -230,20 +250,176 @@ internal sealed partial class DashboardOpenCoordinator
                 cycle.Cancellation.Dispose();
             }
         }
+        failure?.Throw();
 
-        async Task FinishMemberOpenAsync(string path, Task memberOpen, bool startedByCycle = false)
+        async Task DrainPendingAsync()
+        {
+            ExceptionDispatchInfo? drainFailure = null;
+            while (drainedCount < pending.Count)
+            {
+                var outstanding = pending.Skip(drainedCount).ToArray();
+                drainedCount = pending.Count;
+                try { await Task.WhenAll(outstanding); }
+                catch (Exception ex) { drainFailure ??= ExceptionDispatchInfo.Capture(ex); }
+            }
+            drainFailure?.Throw();
+        }
+
+        void StartRequestedPath(string path)
+        {
+            if (ct.IsCancellationRequested || !targetsByPath.TryGetValue(path, out var target))
+                return;
+            if (cycle.ClosedPaths.Contains(path))
+                _ = TryReopenPath(path);
+            else if (!attempts.ContainsKey(path))
+                StartPlaceholder(target);
+        }
+
+        Task? TryReopenPath(string path)
+        {
+            if (ct.IsCancellationRequested || !cycle.ClosedPaths.Contains(path) || !targetsByPath.TryGetValue(path, out var target))
+                return null;
+            if (reopens.TryGetValue(path, out var existing))
+                return existing;
+
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            reopens.Add(path, completion.Task);
+            pending.Add(completion.Task);
+            _ = CompleteReopenAsync(target, path, completion);
+            return completion.Task;
+        }
+
+        async Task CompleteReopenAsync(DashboardOpenTarget target, string path, TaskCompletionSource completion)
+        {
+            try
+            {
+                if (attempts.TryGetValue(path, out var previous))
+                {
+                    await previous.Preparation.Task;
+                    await previous.LoadCompletion.WaitAsync(ct);
+                }
+                await WaitForMemberOpenPermissionAsync(cycle.Group.Id, path, ct);
+                ct.ThrowIfCancellationRequested();
+                cycle.ClosedPaths.Remove(path);
+                reopens.Remove(path);
+                if (cycle.FinishedPaths.Remove(path))
+                    cycle.SettledCount--;
+                var attempt = StartPlaceholder(target);
+                await attempt.Preparation.Task;
+                await attempt.LoadCompletion;
+                completion.TrySetResult();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The dashboard owns this cancellation. A direct-open caller can still follow a rollover.
+                completion.TrySetResult();
+            }
+            catch (Exception ex) { completion.TrySetException(ex); }
+            finally
+            {
+                if (reopens.GetValueOrDefault(path) == completion.Task)
+                    reopens.Remove(path);
+            }
+        }
+
+        InteractivePathAttempt StartPlaceholder(DashboardOpenTarget target)
+        {
+            var path = Path.GetFullPath(target.FilePath);
+            // Register admission before publishing a tab, which can run selection callbacks synchronously.
+            var attempt = new InteractivePathAttempt();
+            attempts[path] = attempt;
+            pending.Add(attempt.Preparation.Task);
+            _ = PrepareAsync();
+            return attempt;
+
+            async Task PrepareAsync()
+            {
+                try
+                {
+                    attempt.Preparation.TrySetResult(await PreparePlaceholderAsync(target, path, attempt));
+                }
+                catch (Exception ex)
+                {
+                    if (ex is not OperationCanceledException)
+                        SettleFile(path, succeeded: false);
+                    attempt.Preparation.TrySetException(ex);
+                }
+            }
+        }
+
+        async Task<bool> PreparePlaceholderAsync(DashboardOpenTarget target, string path, InteractivePathAttempt attempt)
+        {
+            if (cycle.ClosedPaths.Contains(path))
+            {
+                SettleFile(path, succeeded: false, failed: false);
+                return false;
+            }
+            if (TryGetMemberOpenTask(cycle.Group.Id, path, out var memberOpen))
+            {
+                attempt.LoadCompletion = FinishMemberOpenAsync(target.FilePath, path, memberOpen);
+                pending.Add(attempt.LoadCompletion);
+                return false;
+            }
+            var existing = _host.FindTabInScope(target.FilePath, cycle.Group.Id);
+            if (existing != null)
+            {
+                SettleFile(path, existing.IsIndexReady, existing.HasLoadError);
+                return false;
+            }
+            var prepared = await _host.CreateDashboardPlaceholderAsync(target, cycle.Group.Id, ct);
+            if (prepared == null)
+            {
+                SettleFile(path, succeeded: false);
+                return false;
+            }
+            if (cycle.ClosedPaths.Contains(path) || prepared.Tab.IsShutdownOrDisposed)
+            {
+                prepared.Dispose();
+                SettleFile(path, succeeded: false, failed: false);
+                return false;
+            }
+            if (target.CatalogEntry?.Id == prepared.Tab.FileId)
+            {
+                if (batchRecorded)
+                    pending.Add(RecordOpensAsync([prepared.Tab.FileId], DateTime.UtcNow));
+                else
+                    openedFileIds.Add(prepared.Tab.FileId);
+            }
+            if (_host.ActiveDashboardId == cycle.Group.Id && _host.SelectedTab?.ScopeDashboardId != cycle.Group.Id)
+                _host.EnsureSelectedTabInCurrentScope();
+            if (ct.IsCancellationRequested)
+            {
+                prepared.Dispose();
+                ct.ThrowIfCancellationRequested();
+            }
+
+            // A rollover replaces the progress cycle while unchanged paths keep their opens.
+            memberOpen = OpenDashboardMemberAsync(cycle.Group.Id, path,
+                (memberCt, superseded) => FinishFileAsync(prepared, memberCt, superseded), hasPreparedPlaceholder: true);
+            attempt.LoadCompletion = FinishMemberOpenAsync(target.FilePath, path, memberOpen, startedByCycle: true);
+            pending.Add(attempt.LoadCompletion);
+            return true;
+        }
+
+        async Task RecordOpensAsync(IReadOnlyCollection<string> fileIds, DateTime openedAt)
+        {
+            try { await _host.RecordDashboardOpensAsync(fileIds, openedAt); }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Could not record dashboard file open times ({0}, HRESULT 0x{1:X8}).", ex.GetType().Name, ex.HResult);
+            }
+        }
+
+        async Task FinishMemberOpenAsync(string filePath, string path, Task memberOpen, bool startedByCycle = false)
         {
             if (!startedByCycle)
                 MarkWorkStarted();
-            var tab = _host.FindTabInScope(path, cycle.Group.Id);
-            if (tab != null)
-                tab.PropertyChanged += ProgressChanged;
             var succeeded = false;
             try
             {
                 await memberOpen.WaitAsync(ct);
                 ct.ThrowIfCancellationRequested();
-                succeeded = _host.FindTabInScope(path, cycle.Group.Id)?.IsIndexReady == true;
+                succeeded = _host.FindTabInScope(filePath, cycle.Group.Id)?.IsIndexReady == true;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -253,16 +429,8 @@ internal sealed partial class DashboardOpenCoordinator
             }
             finally
             {
-                if (tab != null)
-                    tab.PropertyChanged -= ProgressChanged;
-                SettleFile(succeeded);
+                SettleFile(path, succeeded);
             }
-        }
-
-        void ProgressChanged(object? sender, PropertyChangedEventArgs args)
-        {
-            if (args.PropertyName == nameof(LogTabViewModel.LoadingProgressText))
-                PublishCycle(cycle);
         }
 
         void MarkWorkStarted()
@@ -273,12 +441,18 @@ internal sealed partial class DashboardOpenCoordinator
             PublishCycle(cycle, force: true);
         }
 
-        void SettleFile(bool succeeded)
+        void SettleFile(string path, bool succeeded, bool failed = true)
         {
             if (ct.IsCancellationRequested)
                 return;
-            if (succeeded) cycle.ReadyCount++; else cycle.FailedCount++;
-            cycle.SettledCount++;
+            if (cycle.FinishedPaths.Add(path))
+                cycle.SettledCount++;
+            if (!cycle.ClosedPaths.Contains(path) && (succeeded || failed))
+            {
+                cycle.SettledPaths[path] = succeeded;
+                if (succeeded) cycle.ReadyCount++;
+                else cycle.FailedCount++;
+            }
             // A first completed file may be the only progress while another location is stalled.
             PublishCycle(cycle, force: cycle.SettledCount == 1);
         }
@@ -288,7 +462,10 @@ internal sealed partial class DashboardOpenCoordinator
             var tab = prepared.Tab;
             try
             {
-                var probe = await tab.ActiveSession.RunInteractiveReadAsync(() => _probeFileAsync(prepared.FilePath, memberCt), memberCt);
+                // The tab can close without releasing the scheduler lease on a still-running filesystem call.
+                var admittedProbe = tab.ActiveSession.RunInteractiveReadAsync(() => _probeFileAsync(prepared.FilePath, memberCt), memberCt);
+                var probe = await DashboardFileProbe.WaitForResultAsync(admittedProbe, memberCt);
+                memberCt.ThrowIfCancellationRequested();
                 if (!probe.IsFound)
                     throw new IOException($"Could not read '{tab.DisplayName}'.");
                 MarkWorkStarted();
@@ -300,13 +477,15 @@ internal sealed partial class DashboardOpenCoordinator
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                await tab.SetDashboardLoadFailureAsync(ex.Message);
+                memberCt.ThrowIfCancellationRequested();
+                await tab.SetDashboardLoadFailureAsync(ex.Message, memberCt);
             }
             finally { prepared.Dispose(); }
         }
     }
 
-    private void PublishCycle(InteractiveDashboardCycle cycle, bool terminal = false, bool canceled = false, bool force = false)
+    private void PublishCycle(InteractiveDashboardCycle cycle, bool terminal = false, bool canceled = false,
+        bool force = false, bool faulted = false)
     {
         if (cycle.Cancellation.IsCancellationRequested && !canceled || _interactiveRevisions.GetValueOrDefault(cycle.Group.Id) != cycle.Revision)
             return;
@@ -317,10 +496,10 @@ internal sealed partial class DashboardOpenCoordinator
         var group = _host.Groups.FirstOrDefault(item => item.Id == cycle.Group.Id) ?? cycle.Group;
         var phase = !terminal ? !cycle.TargetsResolved ? DashboardLoadPhase.Resolving
             : cycle.WorkStarted ? DashboardLoadPhase.Working : DashboardLoadPhase.Queued
-            : canceled ? DashboardLoadPhase.Canceled : GetTerminalPhase(cycle.ReadyCount, cycle.FailedCount);
+            : canceled ? DashboardLoadPhase.Canceled
+            : GetTerminalPhase(cycle.ReadyCount, cycle.FailedCount, faulted);
         PublishProgress(group, new DashboardLoadProgress(cycle.Revision, phase, cycle.TargetCount,
-            cycle.ReadyCount, cycle.SettledCount, cycle.FailedCount,
-            _host.SelectedTab?.ScopeDashboardId == group.Id ? _host.SelectedTab.ActiveSession.IndexProgress : null));
+            cycle.ReadyCount, cycle.SettledCount, cycle.FailedCount));
         if (terminal && !canceled && cycle.ReadyCount > 0 && _host.ActiveDashboardId != group.Id)
             group.DashboardReadyRevision = cycle.Revision;
         UpdateAggregateLoadingState();
@@ -341,20 +520,16 @@ internal sealed partial class DashboardOpenCoordinator
             paths.Count, ready, ready + failed, failed));
     }
 
-    private static DashboardLoadPhase GetTerminalPhase(int ready, int failed)
-        => ready == 0 ? DashboardLoadPhase.Failed : failed > 0 ? DashboardLoadPhase.ReadyWithErrors : DashboardLoadPhase.Ready;
+    private static DashboardLoadPhase GetTerminalPhase(int ready, int failed, bool faulted = false)
+        => failed == 0 && !faulted ? DashboardLoadPhase.Ready
+            : ready == 0 ? DashboardLoadPhase.Failed : DashboardLoadPhase.ReadyWithErrors;
 
     private void PublishProgress(LogGroupViewModel group, DashboardLoadProgress progress)
     {
         group.SetLoadProgress(progress);
         _host.NotifyDashboardLoadStateChanged();
         if (_host.ActiveDashboardId == group.Id)
-        {
-            var tabProgress = _host.SelectedTab?.LoadingProgressText;
-            _host.DashboardLoadingStatusText = progress.IsLoading && tabProgress != null
-                ? group.DashboardLoadStatus + $" — {tabProgress}"
-                : group.DashboardLoadStatus;
-        }
+            _host.DashboardLoadingStatusText = group.DashboardLoadStatus;
     }
 
     private void UpdateAggregateLoadingState()
@@ -375,18 +550,31 @@ internal sealed partial class DashboardOpenCoordinator
         public Func<string, bool>? SupersededPath { get; set; }
     }
 
+    private sealed class InteractivePathAttempt
+    {
+        public TaskCompletionSource<bool> Preparation { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task LoadCompletion { get; set; } = Task.CompletedTask;
+    }
+
     private sealed class InteractiveDashboardCycle
     {
         public InteractiveDashboardCycle(LogGroupViewModel group, long revision) => (Group, Revision) = (group, revision);
         public LogGroupViewModel Group { get; }
         public long Revision { get; }
+        public string? RequestedFileId { get; set; }
+        public Action<string>? StartRequestedPath { get; set; }
+        public Func<string, Task?>? ReopenClosedPath { get; set; }
         public CancellationTokenSource Cancellation { get; } = new();
         public Func<string, bool>? IsSupersededPath { get; set; }
-        public Task Task { get; set; } = Task.CompletedTask;
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Task => Completion.Task;
         public int TargetCount { get; set; }
         public int ReadyCount { get; set; }
         public int SettledCount { get; set; }
         public int FailedCount { get; set; }
+        public HashSet<string> ClosedPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> FinishedPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, bool> SettledPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
         public bool TargetsResolved { get; set; }
         public bool WorkStarted { get; set; }
         public long LastPublication { get; set; }

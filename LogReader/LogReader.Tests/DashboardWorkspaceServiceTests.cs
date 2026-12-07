@@ -2317,7 +2317,7 @@ public partial class DashboardWorkspaceServiceTests
                 Groups.Add(group);
         }
 
-        public Task<TabWorkspaceService.PreparedTabOpen?> CreateDashboardPlaceholderAsync(string path, string dashboardId, CancellationToken ct)
+        public Task<TabWorkspaceService.PreparedTabOpen?> CreateDashboardPlaceholderAsync(DashboardOpenTarget target, string dashboardId, CancellationToken ct)
             => throw new NotSupportedException("This fixture does not load dashboard files.");
 
         public Task CompleteDashboardPlaceholderAsync(TabWorkspaceService.PreparedTabOpen prepared, CancellationToken ct)

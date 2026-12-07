@@ -16,6 +16,7 @@ public partial class LogGroupViewModel : ObservableObject
     private const double GuideRailOffset = 9d;
     private readonly Func<LogGroup, Task> _saveCallback;
     private int _erroredMemberFileCount;
+    private HashSet<GroupFileMemberViewModel>? _memberFileSet;
     internal DashboardLoadProgress LoadProgress { get; private set; } = new(0, DashboardLoadPhase.Idle, 0, 0, 0, 0);
 
     internal void SetLoadProgress(DashboardLoadProgress progress)
@@ -23,7 +24,19 @@ public partial class LogGroupViewModel : ObservableObject
         LoadProgress = progress;
         IsDashboardLoading = progress.IsLoading;
         DashboardLoadStatus = progress.Status;
+        OnPropertyChanged(nameof(RowLoadStatus));
     }
+
+    internal long TransitionStatusRevision { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDashboardBusy))]
+    [NotifyPropertyChangedFor(nameof(RowLoadStatus))]
+    private string _transitionStatus = string.Empty;
+
+    public bool IsDashboardBusy => IsDashboardLoading || TransitionStatus.Length != 0;
+    public string RowLoadStatus => IsDashboardLoading ? DashboardLoadStatus : TransitionStatus.Length != 0 ? TransitionStatus
+        : LoadProgress.Phase == DashboardLoadPhase.Idle ? string.Empty : DashboardLoadStatus;
 
     public LogGroup Model { get; }
     public string Id => Model.Id;
@@ -44,6 +57,7 @@ public partial class LogGroupViewModel : ObservableObject
     private bool _isSelected;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDashboardBusy))]
     private bool _isDashboardLoading;
 
     [ObservableProperty]
@@ -209,6 +223,20 @@ public partial class LogGroupViewModel : ObservableObject
         if (_batchSelectionAnchorFileId != null && !desired.Any(member => member.FileId == _batchSelectionAnchorFileId))
             _batchSelectionAnchorFileId = null;
         NotifyMemberStatusChanged();
+    }
+
+    internal bool ContainsMemberFile(GroupFileMemberViewModel member)
+        => (_memberFileSet ??= MemberFiles.ToHashSet()).Contains(member);
+
+    internal void ApplyMemberProbeError(GroupFileMemberViewModel member, string? error)
+    {
+        var members = _memberFileSet;
+        var hadError = member.HasError;
+        member.ErrorMessage = error;
+        if (!ReferenceEquals(members, _memberFileSet))
+            NotifyMemberStatusChanged();
+        else if (hadError != member.HasError)
+            UpdateErroredMemberFileCount(_erroredMemberFileCount + (member.HasError ? 1 : -1));
     }
 
     internal void NotifyMemberStatusChanged()
@@ -627,8 +655,12 @@ public partial class LogGroupViewModel : ObservableObject
 
     private void OnStructureCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        var memberFilesChanged = ReferenceEquals(sender, MemberFiles);
+        if (memberFilesChanged)
+            _memberFileSet = null;
+
         OnPropertyChanged(nameof(CanExpand));
-        if (!ReferenceEquals(sender, MemberFiles))
+        if (!memberFilesChanged)
             return;
 
         if (e.Action != NotifyCollectionChangedAction.Reset)
