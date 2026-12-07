@@ -76,10 +76,9 @@ public sealed class DashboardLoadIndicator : Grid
     {
         if (_group != null) _group.PropertyChanged -= GroupChanged;
         _group = null;
-        _rotation.BeginAnimation(RotateTransform.AngleProperty, null);
+        SetSpinnerAnimating(false);
         HighlightTarget?.BeginAnimation(OpacityProperty, null);
         _spinner.Visibility = Visibility.Hidden;
-        IsSpinnerAnimating = false;
     }
 
     private void GroupChanged(object? sender, PropertyChangedEventArgs args)
@@ -102,15 +101,21 @@ public sealed class DashboardLoadIndicator : Grid
 
     private void UpdateSpinner()
     {
-        _rotation.BeginAnimation(RotateTransform.AngleProperty, null);
         var loading = IsLoaded && IsVisible && _group?.IsDashboardBusy == true;
-        if (loading || !Animate) HighlightTarget?.BeginAnimation(OpacityProperty, null);
+        var animate = Animate;
+        if (loading || !animate) HighlightTarget?.BeginAnimation(OpacityProperty, null);
         _spinner.Visibility = loading ? Visibility.Visible : Visibility.Hidden;
-        IsSpinnerAnimating = loading && Animate;
-        if (IsSpinnerAnimating)
-            _rotation.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1))
-                { RepeatBehavior = RepeatBehavior.Forever });
+        SetSpinnerAnimating(loading && animate);
         ToolTip = _group?.RowLoadStatus;
+    }
+
+    private void SetSpinnerAnimating(bool animate)
+    {
+        if (IsSpinnerAnimating == animate) return;
+        _rotation.BeginAnimation(RotateTransform.AngleProperty, animate
+            ? new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1)) { RepeatBehavior = RepeatBehavior.Forever }
+            : null);
+        IsSpinnerAnimating = animate;
     }
 
     private void AnimationPreferenceChanged(object? sender, PropertyChangedEventArgs args)

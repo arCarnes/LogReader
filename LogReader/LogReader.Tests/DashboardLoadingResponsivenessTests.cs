@@ -568,6 +568,50 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
     }
 
     [Fact]
+    public async Task RowSpinner_KeepsRotatingAcrossDashboardBusyTransitions()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var group = new LogGroupViewModel(new LogGroup { Name = "Fixture" }, _ => Task.CompletedTask);
+            var cue = new DashboardLoadIndicator { DataContext = group, AnimationPreferenceOverride = true };
+            var spinner = cue.Children[0];
+            var rotation = Assert.IsType<RotateTransform>(spinner.RenderTransform);
+            var window = ShowWindow(cue);
+            try
+            {
+                group.TransitionStatus = "Reloading dashboard";
+                await WaitForRotationAsync();
+                var angle = rotation.Angle;
+
+                group.IsDashboardLoading = true;
+                group.TransitionStatus = string.Empty;
+                Assert.Equal(angle, rotation.Angle);
+                await WaitForRotationAsync();
+
+                group.IsDashboardLoading = false;
+                Assert.Equal(Visibility.Hidden, spinner.Visibility);
+                Assert.False(rotation.HasAnimatedProperties);
+            }
+            finally { window.Close(); }
+
+            async Task WaitForRotationAsync()
+            {
+                var angle = rotation.Angle;
+                var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnRendering(object? sender, EventArgs args)
+                {
+                    if (rotation.Angle != angle)
+                        moved.TrySetResult();
+                }
+
+                CompositionTarget.Rendering += OnRendering;
+                try { await moved.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
+                finally { CompositionTarget.Rendering -= OnRendering; }
+            }
+        });
+    }
+
+    [Fact]
     public async Task RapidThreeDashboardSwitches_DoNotRestartOrStealSelection()
     {
         await WpfTestHost.RunAsync(async () =>
