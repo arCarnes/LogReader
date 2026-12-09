@@ -4,69 +4,32 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using LogReader.Core.Models;
 
-public static class DailyFilenameResolver
+public static partial class DailyFilenameResolver
 {
-    private const string DateGroup = "date";
     private static readonly char[] InvalidDateCharacters = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     private static readonly DateOnly[] FormatSamples = [new(2000, 2, 29), new(2026, 12, 31), new(2101, 1, 2)];
 
-    public static string? ValidateRule(ReplacementPattern rule)
+    public static IReadOnlyList<DailyFilename> Detect(string path)
     {
-        if (string.IsNullOrEmpty(rule.DailyFilenameDateFormat))
-            return null;
+        if (path.Length > ConfiguredLogLimits.DefaultMaxPhysicalPathCharacters)
+            return [];
 
-        if (!rule.IsRegex)
-            return "Daily filename format requires Regex.";
-
-        if (!IsDailyDateFormat(rule.DailyFilenameDateFormat))
-            return "Use a complete, filename-safe date format such as yyyyMMdd or yyyy-MM-dd.";
-
-        try
+        var filename = Path.GetFileName(path);
+        var candidates = new List<DailyFilename>();
+        foreach (var match in FilenameDates().EnumerateMatches(filename))
         {
-            return CreateRegex(rule.FindPattern).GroupNumberFromName(DateGroup) >= 0
-                ? null
-                : "Find must contain a named date capture, such as (?<date>[0-9]{8}).";
-        }
-        catch (ArgumentException)
-        {
-            return "Find must be a valid regular expression.";
-        }
-    }
-
-    public static DailyFilename? Match(string path, ReplacementPattern rule)
-    {
-        if (string.IsNullOrEmpty(rule.DailyFilenameDateFormat) ||
-            path.Length > ConfiguredLogLimits.DefaultMaxPhysicalPathCharacters ||
-            ValidateRule(rule) != null)
-            return null;
-
-        var filenameStart = path.Length - Path.GetFileName(path).Length;
-        try
-        {
-            DailyFilename? definition = null;
-            var regex = CreateRegex(rule.FindPattern);
-            for (var match = regex.Match(path); match.Success; match = match.NextMatch())
+            var format = filename[match.Index + 4] switch
             {
-                var captures = match.Groups[DateGroup].Captures;
-                if (captures.Count == 0)
-                    continue;
-
-                if (definition != null || captures.Count != 1 || captures[0].Index < filenameStart)
-                    return null;
-
-                var capture = captures[0];
-                if (!TryParseDate(capture.Value, rule.DailyFilenameDateFormat, out _))
-                    return null;
-
-                definition = new(capture.Index - filenameStart, capture.Length, rule.DailyFilenameDateFormat);
-            }
-
-            return definition;
+                '-' => "yyyy-MM-dd",
+                '_' => "yyyy_MM_dd",
+                '.' => "yyyy.MM.dd",
+                _ => "yyyyMMdd"
+            };
+            if (TryParseDate(filename.Substring(match.Index, match.Length), format, out _))
+                candidates.Add(new(match.Index, match.Length, format));
         }
-        catch (RegexMatchTimeoutException)
-        {
-            return null;
-        }
+
+        return candidates;
     }
 
     public static bool IsValid(string path, DailyFilename definition)
@@ -93,8 +56,8 @@ public static class DailyFilenameResolver
         return true;
     }
 
-    private static Regex CreateRegex(string pattern)
-        => new(pattern, DateRollingRegex.Options, RegexPatternFactory.MatchTimeout);
+    [GeneratedRegex(@"(?<![0-9])[0-9]{4}(?<separator>[-_.]?)[0-9]{2}\k<separator>[0-9]{2}(?![0-9])")]
+    private static partial Regex FilenameDates();
 
     private static bool IsDailyDateFormat(string? format)
         => !string.IsNullOrWhiteSpace(format) && FormatSamples.All(date => TryFormatDate(date, format, out _));

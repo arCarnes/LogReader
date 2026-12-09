@@ -1,7 +1,6 @@
 namespace LogReader.App.ViewModels;
 
 using System.Collections.Specialized;
-using System.Windows;
 using LogReader.App.Services;
 using LogReader.Core;
 using LogReader.Core.Models;
@@ -36,33 +35,9 @@ public partial class MainViewModel
 
         if (entry.DailyFilename != null)
             await SetDailyFilenameAsync(fileId, null);
-        else
-            await OfferDailyFilenameAsync(entry, showNoMatch: true);
-    }
-
-    private async Task OfferDailyFilenameAsync(LogFileEntry entry, bool showNoMatch)
-    {
-        var today = DailyFilenameDateProvider();
-        var choices = new List<DailyFilenameChoice>();
-        foreach (var rule in _settings.DateRollingPatterns ?? [])
-        {
-            var definition = DailyFilenameResolver.Match(entry.FilePath, rule);
-            if (definition != null &&
-                DailyFilenameResolver.TryResolve(entry.FilePath, definition, today, out var todayPath) &&
-                DailyFilenameResolver.TryResolve(entry.FilePath, definition, today.AddDays(-1), out var previousPath))
-                choices.Add(new(rule.Name, todayPath, previousPath, definition));
-        }
-
-        if (choices.Count == 0)
-        {
-            if (showNoMatch)
-                _messageBoxService.Show("Add a date rolling regex with a named date capture and a daily filename format that matches this file.",
-                    "Follow Daily Filename", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
-        if (_messageBoxService.ChooseDailyFilename(choices) is { } selection)
-            await SetDailyFilenameAsync(entry.Id, choices[selection].Definition);
+        else if (_messageBoxService.ConfigureDailyFilename(entry.FilePath, DailyFilenameDateProvider(),
+                     DailyFilenameResolver.Detect(entry.FilePath)) is { } definition)
+            await SetDailyFilenameAsync(fileId, definition);
     }
 
     internal async Task SetDailyFilenameAsync(string fileId, DailyFilename? definition)
