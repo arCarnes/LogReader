@@ -73,4 +73,39 @@ public class DailyFilenameWindowTests
 
             return Task.CompletedTask;
         });
+
+    [Fact]
+    public Task ManualDate_LongPreviewsScrollWithActionsInView()
+        => WpfTestHost.RunAsync(() =>
+        {
+            const int dateStart = 156;
+            var path = $@"C:\{new string('W', 75)}\{new string('W', dateStart - 1)}.02-Dec-2026.log";
+            var window = new DailyFilenameWindow(path, Today, []);
+            try
+            {
+                window.Filename.Select(dateStart, 11);
+                window.ManualDateFormat.Text = "dd-MMM-yyyy";
+
+                var content = Assert.IsAssignableFrom<FrameworkElement>(window.Content);
+                var availableSize = new Size(524, 450);
+                content.Measure(availableSize);
+                content.Arrange(new Rect(availableSize));
+                content.UpdateLayout();
+
+                Assert.Equal(SystemParameters.WorkArea.Height, window.MaxHeight);
+                Assert.True(window.FollowButton.IsEnabled);
+                Assert.True(window.ContentScrollViewer.ScrollableHeight > 0);
+                window.ContentScrollViewer.ScrollToBottom();
+                content.UpdateLayout();
+                Assert.Equal(window.ContentScrollViewer.ScrollableHeight, window.ContentScrollViewer.VerticalOffset);
+
+                var actions = Assert.IsAssignableFrom<FrameworkElement>(window.FollowButton.Parent);
+                var actionsTop = actions.TranslatePoint(new Point(), content).Y;
+                Assert.True(actions.ActualHeight > 0);
+                Assert.InRange(actionsTop + actions.ActualHeight, actions.ActualHeight, availableSize.Height);
+            }
+            finally { window.Close(); }
+
+            return Task.CompletedTask;
+        });
 }

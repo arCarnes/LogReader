@@ -9,36 +9,44 @@
         Foreground="{DynamicResource AppTextBrush}"
         Title="Follow Daily Filename" Width="540" SizeToContent="Height"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False">
-    <StackPanel Margin="16">
-        <StackPanel x:Name="DetectedDatePanel" Margin="0,0,0,12">
-            <TextBlock Text="Date to replace" FontWeight="SemiBold"/>
-            <ComboBox x:Name="DatePicker" Margin="0,6,0,0"
-                      AutomationProperties.Name="Date to replace" SelectionChanged="InputChanged"/>
-        </StackPanel>
-        <StackPanel x:Name="ManualDatePanel" Margin="0,0,0,12" Visibility="Collapsed">
-            <TextBlock Text="Select the date in the filename" FontWeight="SemiBold"/>
-            <TextBox x:Name="Filename" Margin="0,4,0,10" IsReadOnly="True" TextWrapping="Wrap"
-                     IsInactiveSelectionHighlightEnabled="True" SelectionChanged="InputChanged"
-                     AutomationProperties.Name="Filename date selection"/>
-            <TextBlock Text="Date format"/>
-            <TextBox x:Name="ManualDateFormat" Margin="0,4,0,4" TextChanged="InputChanged"
-                     AutomationProperties.Name="Date format"/>
-            <TextBlock Text="Example: yyyy-MM-dd for 2026-12-09" Foreground="{DynamicResource AppMutedTextBrush}"/>
-        </StackPanel>
-        <TextBlock x:Name="PreviewError" Margin="0,0,0,10" Visibility="Collapsed" TextWrapping="Wrap"
-                   Foreground="{DynamicResource AppErrorBrush}" AutomationProperties.LiveSetting="Polite"/>
-        <TextBlock Text="Today"/>
-        <TextBox x:Name="TodayPath" Margin="0,4,0,10" IsReadOnly="True" TextWrapping="Wrap"
-                 AutomationProperties.Name="Today's file path"/>
-        <TextBlock Text="T-1"/>
-        <TextBox x:Name="PreviousPath" Margin="0,4,0,10" IsReadOnly="True" TextWrapping="Wrap"
-                 AutomationProperties.Name="Previous day's file path"/>
-        <TextBlock Text="This setting applies wherever this saved file is used."
-                   TextWrapping="Wrap" Foreground="{DynamicResource AppMutedTextBrush}"/>
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <ScrollViewer x:Name="ContentScrollViewer" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+                <StackPanel x:Name="DetectedDatePanel" Margin="0,0,0,12">
+                    <TextBlock Text="Date to replace" FontWeight="SemiBold"/>
+                    <ComboBox x:Name="DatePicker" Margin="0,6,0,0"
+                              AutomationProperties.Name="Date to replace" SelectionChanged="InputChanged"/>
+                </StackPanel>
+                <StackPanel x:Name="ManualDatePanel" Margin="0,0,0,12" Visibility="Collapsed">
+                    <TextBlock Text="Select the date in the filename" FontWeight="SemiBold"/>
+                    <TextBox x:Name="Filename" Margin="0,4,0,10" IsReadOnly="True" TextWrapping="Wrap"
+                             IsInactiveSelectionHighlightEnabled="True" SelectionChanged="InputChanged"
+                             AutomationProperties.Name="Filename date selection"/>
+                    <TextBlock Text="Date format"/>
+                    <TextBox x:Name="ManualDateFormat" Margin="0,4,0,4" TextChanged="InputChanged"
+                             AutomationProperties.Name="Date format"/>
+                    <TextBlock Text="Example: yyyy-MM-dd for 2026-12-09" Foreground="{DynamicResource AppMutedTextBrush}"/>
+                </StackPanel>
+                <TextBlock x:Name="PreviewError" Margin="0,0,0,10" Visibility="Collapsed" TextWrapping="Wrap"
+                           Foreground="{DynamicResource AppErrorBrush}" AutomationProperties.LiveSetting="Polite"/>
+                <TextBlock Text="Today"/>
+                <TextBox x:Name="TodayPath" Margin="0,4,0,10" IsReadOnly="True" TextWrapping="Wrap"
+                         AutomationProperties.Name="Today's file path"/>
+                <TextBlock Text="T-1"/>
+                <TextBox x:Name="PreviousPath" Margin="0,4,0,10" IsReadOnly="True" TextWrapping="Wrap"
+                         AutomationProperties.Name="Previous day's file path"/>
+                <TextBlock Text="This setting applies wherever this saved file is used."
+                           TextWrapping="Wrap" Foreground="{DynamicResource AppMutedTextBrush}"/>
+            </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
             <Button x:Name="FollowButton" Content="Follow" Width="80" Margin="0,0,8,0" IsEnabled="False"
                     IsDefault="True" Click="Follow_Click"/>
             <Button Content="Cancel" Width="80" IsCancel="True"/>
         </StackPanel>
-    </StackPanel>
+    </Grid>
 </Window>

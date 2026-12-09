@@ -220,10 +220,8 @@ internal sealed class MessageBoxService : IMessageBoxService
 {
     DailyFilename? IMessageBoxService.ConfigureDailyFilename(string filePath, DateOnly today, IReadOnlyList<DailyFilename> detectedDates)
     {
-        var window = new DailyFilenameWindow(filePath, today, detectedDates);
         var owner = Application.Current?.MainWindow;
-        if (owner?.IsVisible == true)
-            window.Owner = owner;
+        var window = new DailyFilenameWindow(filePath, today, detectedDates, owner?.IsVisible == true ? owner : null);
         return window.ShowDialog() == true ? window.SelectedDefinition : null;
     }
 

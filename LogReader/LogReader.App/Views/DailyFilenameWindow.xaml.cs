@@ -2,8 +2,11 @@ namespace LogReader.App.Views;
 
 using System.IO;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 using LogReader.Core;
 using LogReader.Core.Models;
+using Screen = System.Windows.Forms.Screen;
 
 public partial class DailyFilenameWindow : Window
 {
@@ -12,12 +15,23 @@ public partial class DailyFilenameWindow : Window
     private readonly IReadOnlyList<DailyFilename> _detectedDates;
     private bool _ready;
 
-    internal DailyFilenameWindow(string filePath, DateOnly today, IReadOnlyList<DailyFilename> detectedDates)
+    internal DailyFilenameWindow(string filePath, DateOnly today, IReadOnlyList<DailyFilename> detectedDates, Window? owner = null)
     {
         _filePath = filePath;
         _today = today;
         _detectedDates = detectedDates;
         InitializeComponent();
+
+        if (owner != null)
+        {
+            Owner = owner;
+            var monitor = Screen.FromHandle(new WindowInteropHelper(owner).Handle);
+            MaxHeight = monitor.WorkingArea.Height / VisualTreeHelper.GetDpi(owner).DpiScaleY;
+        }
+        else
+        {
+            MaxHeight = SystemParameters.WorkArea.Height;
+        }
 
         var filename = Path.GetFileName(filePath);
         Filename.Text = filename;
