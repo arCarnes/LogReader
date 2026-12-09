@@ -82,11 +82,9 @@ public interface IFolderDialogService
     FolderDialogResult ShowFolderDialog(FolderDialogRequest request);
 }
 
-internal sealed record DailyFilenameChoice(string Name, string TodayPath, string PreviousPath, DailyFilename Definition);
-
 public interface IMessageBoxService
 {
-    internal int? ChooseDailyFilename(IReadOnlyList<DailyFilenameChoice> choices) => null;
+    internal DailyFilename? ConfigureDailyFilename(string filePath, DateOnly today, IReadOnlyList<DailyFilename> detectedDates) => null;
 
     MessageBoxResult Show(string message, string caption, MessageBoxButton buttons, MessageBoxImage image);
 
@@ -220,13 +218,11 @@ internal sealed class FolderDialogService : IFolderDialogService
 
 internal sealed class MessageBoxService : IMessageBoxService
 {
-    int? IMessageBoxService.ChooseDailyFilename(IReadOnlyList<DailyFilenameChoice> choices)
+    DailyFilename? IMessageBoxService.ConfigureDailyFilename(string filePath, DateOnly today, IReadOnlyList<DailyFilename> detectedDates)
     {
-        var window = new DailyFilenameWindow(choices);
         var owner = Application.Current?.MainWindow;
-        if (owner?.IsVisible == true)
-            window.Owner = owner;
-        return window.ShowDialog() == true ? window.SelectedIndex : null;
+        var window = new DailyFilenameWindow(filePath, today, detectedDates, owner?.IsVisible == true ? owner : null);
+        return window.ShowDialog() == true ? window.SelectedDefinition : null;
     }
 
     public MessageBoxResult Show(string message, string caption, MessageBoxButton buttons, MessageBoxImage image)

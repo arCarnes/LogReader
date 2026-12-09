@@ -1745,14 +1745,24 @@ public sealed class MainViewModelDailyFilenameTests
             Assert.Equal("File not found", followed.ErrorMessage);
         });
 
-    [Fact]
-    public Task AddSingleFile_WithLegacyNullDateRules_PersistsMembershipWithoutOfferingFollow()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task AddSingleFile_WithLegacyDateSettings_PersistsMembershipWithoutOfferingFollow(bool hasRule)
         => WpfTestHost.RunAsync(async () =>
         {
             await using var workspace = new DailyWorkspace();
             var path = workspace.WriteLog("file.20261202.log");
             Directory.CreateDirectory(AppPaths.DataDirectory);
-            await File.WriteAllTextAsync(Path.Combine(AppPaths.DataDirectory, "settings.json"), """{"dateRollingPatterns":null}""");
+            var settings = hasRule
+                ? """
+                    { "dateRollingPatterns": [ {
+                      "id": "legacy", "name": "Legacy", "isRegex": true, "findPattern": "(?<date>[0-9]{8})",
+                      "replacePattern": "{yyyyMMdd}", "dailyFilenameDateFormat": "yyyyMMdd"
+                    } ] }
+                    """
+                : """{"dateRollingPatterns":null}""";
+            await File.WriteAllTextAsync(Path.Combine(AppPaths.DataDirectory, "settings.json"), settings);
             ILogFileRepository files = new JsonLogFileRepository();
             var groups = new JsonLogGroupRepository(files);
             await groups.AddAsync(Dashboard("Empty"));
@@ -1769,6 +1779,57 @@ public sealed class MainViewModelDailyFilenameTests
             Assert.Equal(entry.Id, Assert.Single(saved.FileIds));
             Assert.Equal(0, messages.OfferCount);
             Assert.Empty(messages.Messages);
+        });
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public Task FollowCommand_UsesConfirmedDefinitionForTodayAndDateShift(bool manual, bool confirm)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var seed = workspace.WriteLog(manual ? "file.27-Nov-2026.log" : "file.20261127.log");
+            var todayPath = workspace.WriteLog(manual ? "file.02-Dec-2026.log" : "file.20261202.log");
+            var previousPath = workspace.WriteLog(manual ? "file.01-Dec-2026.log" : "file.20261201.log");
+            var definition = manual ? new DailyFilename(5, 11, "dd-MMM-yyyy") : new(5, 8, "yyyyMMdd");
+            ILogFileRepository files = new JsonLogFileRepository();
+            var entry = new LogFileEntry { FilePath = seed };
+            await files.AddAsync(entry);
+            var groups = new JsonLogGroupRepository(files);
+            await groups.AddAsync(Dashboard("Followed", entry));
+            var messages = new DailyOfferRecorder
+            {
+                Configure = (filePath, today, detectedDates) =>
+                {
+                    Assert.Equal(seed, filePath);
+                    Assert.Equal(new DateOnly(2026, 12, 2), today);
+                    if (manual)
+                        Assert.Empty(detectedDates);
+                    else
+                        Assert.Equal(definition, Assert.Single(detectedDates));
+                    return confirm ? definition : null;
+                }
+            };
+            var vm = workspace.Create(files, groups, messages: messages);
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var dashboard = Assert.Single(vm.Groups);
+
+            await vm.ToggleDailyFilenameAsync(entry.Id).WaitAsync(WaitLimit);
+
+            var saved = Assert.IsType<LogFileEntry>(await files.GetByPathAsync(seed));
+            Assert.Equal(confirm ? definition : null, saved.DailyFilename);
+            Assert.Equal(confirm ? todayPath : seed, Member(dashboard, entry).FilePath);
+            Assert.Equal(1, messages.OfferCount);
+            Assert.Empty(messages.Messages);
+            if (confirm)
+            {
+                await vm.ApplyDashboardModifierAsync(dashboard, 1, Array.Empty<ReplacementPattern>()).WaitAsync(WaitLimit);
+                Assert.Equal(previousPath, Member(dashboard, entry).FilePath);
+                await vm.ToggleDailyFilenameAsync(entry.Id).WaitAsync(WaitLimit);
+                Assert.Null((await files.GetByPathAsync(seed))!.DailyFilename);
+                Assert.Equal(1, messages.OfferCount);
+            }
         });
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1866,11 +1927,12 @@ public sealed class MainViewModelDailyFilenameTests
     {
         public int OfferCount { get; private set; }
         public List<string> Messages { get; } = [];
+        public Func<string, DateOnly, IReadOnlyList<DailyFilename>, DailyFilename?>? Configure { get; init; }
 
-        int? IMessageBoxService.ChooseDailyFilename(IReadOnlyList<DailyFilenameChoice> choices)
+        DailyFilename? IMessageBoxService.ConfigureDailyFilename(string filePath, DateOnly today, IReadOnlyList<DailyFilename> detectedDates)
         {
             OfferCount++;
-            return null;
+            return Configure?.Invoke(filePath, today, detectedDates);
         }
 
         public MessageBoxResult Show(string message, string caption, MessageBoxButton buttons, MessageBoxImage image)

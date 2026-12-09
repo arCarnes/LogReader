@@ -377,14 +377,6 @@ public partial class MainViewModel
 
         await ExecuteDashboardMemberMutationAsync(() =>
             _dashboardWorkspace.AddFilesToDashboardAsync(groupVm, result.FileNames));
-        if (result.FileNames.Count == 1 &&
-            _settings.DateRollingPatterns?.Any(rule => !string.IsNullOrEmpty(rule.DailyFilenameDateFormat)) == true)
-        {
-            var entries = await _fileCatalogService.GetByPathsAsync(result.FileNames);
-            if (entries.TryGetValue(result.FileNames[0], out var entry) && groupVm.Model.FileIds.Contains(entry.Id) &&
-                entry.DailyFilename == null)
-                await OfferDailyFilenameAsync(entry, showNoMatch: false);
-        }
     }
 
     [RelayCommand]

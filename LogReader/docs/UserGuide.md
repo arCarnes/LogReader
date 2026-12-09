@@ -276,11 +276,11 @@ Open `Settings` and use the `Date Rolling Patterns` section.
 - Use the arrow buttons to reorder patterns.
 - These patterns power the dashboard and `Ad Hoc` `Date Shift` actions.
 
-### Follow a daily filename
+## Follow a Daily Filename
 
-For logs whose active filename contains the date, enable **Regex** and set **Daily filename format** on a matching rule. For `file.20261202.log`, use `(?<=\.)(?<date>[0-9]{8})(?=\.log$)` in **Find**, `{yyyyMMdd}` in **Replace**, and `yyyyMMdd` as the format.
+Right-click a dashboard file and select **Follow Daily Filename...**. WeezTail detects dates in `yyyyMMdd`, `yyyy-MM-dd`, `yyyy_MM_dd`, and `yyyy.MM.dd` formats. If it finds more than one date, choose the one that changes each day. For other formats, choose **Select manually…**, select the date characters in the filename, and enter a matching .NET format, such as `dd-MMM-yyyy` for `02-Dec-2026`.
 
-When adding a single matching file to a dashboard, confirm the Today and T-1 previews. For an existing member, right-click it and select **Follow Daily Filename**. The setting applies to every dashboard using that saved file. **Stop Following Daily Filename** restores the saved path for Today.
+Check the Today and T-1 previews, then select **Follow**. The setting applies to every dashboard using that saved file. **Stop Following Daily Filename** restores the saved path for Today.
 
 Open dashboard tabs switch to the new date on the next lifecycle check, typically within 30 seconds. If the writer has yet to create the file, the dashboard shows it as missing and an open tab retries. Ordinary files use their saved path for Today and any matching archive rules for historical dates.
 

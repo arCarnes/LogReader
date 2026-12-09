@@ -76,6 +76,8 @@ public class SettingsLayoutTests
         var xaml = File.ReadAllText(GetRepoFilePath(@"LogReader.App\Views\SettingsWindow.xaml"));
 
         Assert.Contains("Date Rolling Replacement Patterns", xaml, StringComparison.Ordinal);
+        Assert.Contains("AutomationProperties.Name=\"Regex\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Daily filename format", xaml, StringComparison.Ordinal);
         Assert.Contains("+ Add Pattern", xaml, StringComparison.Ordinal);
         Assert.Contains("Content=\"Import...\"", xaml, StringComparison.Ordinal);
         Assert.Contains("Command=\"{Binding ImportSettingsCommand}\"", xaml, StringComparison.Ordinal);

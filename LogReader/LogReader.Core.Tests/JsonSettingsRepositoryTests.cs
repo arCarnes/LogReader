@@ -3,6 +3,7 @@ namespace LogReader.Core.Tests;
 using LogReader.Core;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Repositories;
+using System.Collections.Immutable;
 using System.Text.Json;
 
 public class JsonSettingsRepositoryTests : IAsyncLifetime
@@ -122,6 +123,51 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.Equal("#FFE082", data.GetProperty("searchMatchHighlightColor").GetString());
         Assert.Equal(new[] { "#FF4D4D", "#00AA66" }, data.GetProperty("colorPickerCustomColors").EnumerateArray().Select(color => color.GetString()));
         Assert.Single(data.GetProperty("dateRollingPatterns").EnumerateArray());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyDailyFilenameFormat_RetainsArchivePatternsOnLoadAndExport(bool import)
+    {
+        var repo = new JsonSettingsRepository();
+        var path = JsonStore.GetFilePath("settings.json");
+        await File.WriteAllTextAsync(path, """
+            {
+              "schemaVersion": 1,
+              "data": {
+                "dateRollingPatterns": [
+                  {
+                    "id": "regex", "name": "Daily and archive", "isRegex": true,
+                    "findPattern": "(?:\\.(?<date>[0-9]{8}))?\\.log$", "replacePattern": ".{yyyyMMdd}.log",
+                    "dailyFilenameDateFormat": "yyyyMMdd"
+                  },
+                  {
+                    "id": "literal", "name": "Archive fallback",
+                    "findPattern": "service.log.worker.log", "replacePattern": "service.log.worker.log.{yyyyMMdd}"
+                  }
+                ]
+              }
+            }
+            """);
+
+        var settings = import ? await repo.LoadFromFileAsync(path) : await repo.LoadAsync();
+        var patterns = settings.DateRollingPatterns.Select(ConfiguredDatePathPattern.FromModel).ToImmutableArray();
+        Assert.Equal(["regex", "literal"], patterns.Select(pattern => pattern.Id));
+        Assert.True(patterns[0].IsRegex);
+        var basePath = Path.Combine(_testDir, "service.log.worker.log");
+        Assert.True(ConfiguredDatePathResolver.TryResolveCandidates(basePath, patterns, new(2026, 12, 3), 1,
+            out var candidates, out _, out _));
+        Assert.Equal<string>([Path.Combine(_testDir, "service.log.worker.20261202.log"), basePath + ".20261202"], candidates);
+
+        var exportPath = Path.Combine(_testDir, "export.json");
+        await repo.SaveToFileAsync(exportPath, settings);
+        using var exported = JsonDocument.Parse(await File.ReadAllTextAsync(exportPath));
+        var data = JsonRepositoryAssertions.AssertVersionedEnvelope(exported);
+        var exportedPatterns = data.GetProperty("dateRollingPatterns");
+        Assert.DoesNotContain(exportedPatterns.EnumerateArray(), pattern => pattern.TryGetProperty("dailyFilenameDateFormat", out _));
+        Assert.Equal("Daily and archive", exportedPatterns[0].GetProperty("name").GetString());
+        Assert.True(exportedPatterns[0].GetProperty("isRegex").GetBoolean());
     }
 
     [Theory]
