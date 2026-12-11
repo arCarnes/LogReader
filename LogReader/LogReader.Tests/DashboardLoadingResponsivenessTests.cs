@@ -559,6 +559,7 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             cue.AnimationPreferenceOverride = false;
             group.IsDashboardLoading = true;
             Assert.False(cue.IsSpinnerAnimating);
+            Assert.Equal(Visibility.Visible, cue.Children[0].Visibility);
             group.DashboardReadyRevision = 2;
             Assert.Equal(1, cue.CompletionAnimationCount);
             window.Close();
@@ -574,6 +575,7 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
         {
             var group = new LogGroupViewModel(new LogGroup { Name = "Fixture" }, _ => Task.CompletedTask);
             var cue = new DashboardLoadIndicator { DataContext = group, AnimationPreferenceOverride = true };
+            cue.Resources["AppTextBrush"] = Brushes.Black;
             var spinner = cue.Children[0];
             var rotation = Assert.IsType<RotateTransform>(spinner.RenderTransform);
             var window = ShowWindow(cue);
@@ -596,17 +598,32 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
 
             async Task WaitForRotationAsync()
             {
+                var before = CaptureSpinner();
                 var angle = rotation.Angle;
                 var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 void OnRendering(object? sender, EventArgs args)
                 {
-                    if (rotation.Angle != angle)
+                    if (Math.Abs(rotation.Angle - angle) is >= 45 and <= 315)
                         moved.TrySetResult();
                 }
 
                 CompositionTarget.Rendering += OnRendering;
                 try { await moved.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
                 finally { CompositionTarget.Rendering -= OnRendering; }
+                Assert.False(before.SequenceEqual(CaptureSpinner()), "Rotation should visibly change the rendered spinner.");
+            }
+
+            byte[] CaptureSpinner()
+            {
+                window.UpdateLayout();
+                var bounds = cue.TransformToAncestor(window).TransformBounds(new Rect(cue.RenderSize));
+                var region = new Int32Rect((int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height);
+                var bitmap = new RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(window);
+                var stride = region.Width * 4;
+                var pixels = new byte[stride * region.Height];
+                bitmap.CopyPixels(region, pixels, stride, 0);
+                return pixels;
             }
         });
     }
@@ -880,29 +897,35 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             var vm = fixture.ViewModel;
             var view = new DashboardTreeView { DataContext = vm };
             var window = ShowWindow(view);
-            var cue = Find<DashboardLoadIndicator>(view, string.Empty)!;
-            Assert.NotNull(cue);
-            Assert.NotNull(cue.HighlightTarget);
-            cue.AnimationPreferenceOverride = true;
-            var size = cue.RenderSize;
-            var group = (LogGroupViewModel)cue.DataContext;
-            group.IsDashboardLoading = true;
-            window.UpdateLayout();
-            Assert.True(cue.IsSpinnerAnimating);
-            Assert.Equal(size, cue.RenderSize);
-            SaveRender(window, "dashboard-loading-light.png");
-            var appearance = new WpfLogAppearanceService();
-            appearance.Apply(new AppSettings { IsDarkMode = true });
-            SaveRender(window, "dashboard-loading-dark.png");
-            group.IsDashboardLoading = false;
-            group.DashboardReadyRevision = 1;
-            Assert.Equal(1, cue.CompletionAnimationCount);
-            await Task.Delay(60); // Capture a live animation frame in the isolated render fixture.
-            SaveRender(window, "dashboard-ready-dark.png");
-            appearance.Apply(new AppSettings());
-            SaveRender(window, "dashboard-ready-light.png");
-            Assert.Equal(size, cue.RenderSize);
-            window.Close();
+            try
+            {
+                var cue = Find<DashboardLoadIndicator>(view, string.Empty)!;
+                Assert.NotNull(cue);
+                Assert.NotNull(cue.HighlightTarget);
+                cue.AnimationPreferenceOverride = true;
+                var size = cue.RenderSize;
+                var group = (LogGroupViewModel)cue.DataContext;
+                group.IsDashboardLoading = true;
+                window.UpdateLayout();
+                Assert.True(cue.IsSpinnerAnimating);
+                Assert.Equal(size, cue.RenderSize);
+                var spinner = Assert.IsAssignableFrom<System.Windows.Shapes.Shape>(cue.Children[0]);
+                Assert.Same(cue.FindResource("AppTextBrush"), spinner.Stroke);
+                SaveRender(window, "dashboard-loading-light.png");
+                var appearance = new WpfLogAppearanceService();
+                appearance.Apply(new AppSettings { IsDarkMode = true });
+                Assert.Same(cue.FindResource("AppTextBrush"), spinner.Stroke);
+                SaveRender(window, "dashboard-loading-dark.png");
+                group.IsDashboardLoading = false;
+                group.DashboardReadyRevision = 1;
+                Assert.Equal(1, cue.CompletionAnimationCount);
+                await Task.Delay(60); // Capture a live animation frame in the isolated render fixture.
+                SaveRender(window, "dashboard-ready-dark.png");
+                appearance.Apply(new AppSettings());
+                SaveRender(window, "dashboard-ready-light.png");
+                Assert.Equal(size, cue.RenderSize);
+            }
+            finally { window.Close(); }
         });
     }
 
