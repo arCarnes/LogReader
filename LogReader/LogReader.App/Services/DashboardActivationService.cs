@@ -393,6 +393,33 @@ internal sealed partial class DashboardActivationService
         }
     }
 
+    private bool UsesResolvedMemberPaths => HasActiveModifiers ||
+        _host.Groups.Any(group => group.MemberFiles.Any(member => member.FollowsDailyFilename));
+
+    internal void UpdateMemberFileSize(LogTabViewModel tab)
+    {
+        var usesResolvedPaths = UsesResolvedMemberPaths;
+        var openTabs = _host.Tabs.Where(candidate => usesResolvedPaths
+            ? string.Equals(candidate.FilePath, tab.FilePath, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(candidate.FileId, tab.FileId, StringComparison.Ordinal)).ToArray();
+        if (usesResolvedPaths && !ReferenceEquals(openTabs.FirstOrDefault(), tab))
+            return;
+
+        var fileSizeText = GroupFileMemberViewModel.CreateFileSizeText(tab);
+        foreach (var group in _host.Groups)
+        {
+            if (!usesResolvedPaths && !ReferenceEquals(ResolveOpenTabForGroup(openTabs, group.Id), tab))
+                continue;
+
+            foreach (var member in group.MemberFiles)
+            {
+                if ((usesResolvedPaths || string.Equals(member.FileId, tab.FileId, StringComparison.Ordinal)) &&
+                    string.Equals(member.FilePath, tab.FilePath, StringComparison.OrdinalIgnoreCase))
+                    member.FileSizeText = fileSizeText;
+            }
+        }
+    }
+
     public Task RefreshMemberFilesForFileIdsAsync(
         IReadOnlyDictionary<string, string> changedFilePathsById,
         CancellationToken cancellationToken = default)
@@ -402,8 +429,7 @@ internal sealed partial class DashboardActivationService
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (HasActiveModifiers || HasEditedDailyFilenames(changedFilePathsById.Keys) ||
-            _host.Groups.Any(group => group.MemberFiles.Any(member => member.FollowsDailyFilename)))
+        if (UsesResolvedMemberPaths || HasEditedDailyFilenames(changedFilePathsById.Keys))
             return RefreshChangedModifierMembersAsync(changedFilePathsById, cancellationToken);
 
         var trackedFileIds = ResolveTrackedFileIdSnapshot();
@@ -460,7 +486,7 @@ internal sealed partial class DashboardActivationService
                 foreach (var fileId in group.Model.FileIds.Where(eligibleFileIds.Contains))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var openTab = ResolveOpenTabForGroup(openTabsByFileId, group.Id, fileId);
+                    var openTab = ResolveOpenTabForGroup(openTabsByFileId.GetValueOrDefault(fileId), group.Id);
                     changedFilePathsById.TryGetValue(fileId, out var storedFilePath);
                     if (!fileStatusById.TryGetValue(fileId, out var fileStatus))
                         fileStatus = DashboardFileProbeResult.Missing;
@@ -726,14 +752,8 @@ internal sealed partial class DashboardActivationService
     }
 
     private static LogTabViewModel? ResolveOpenTabForGroup(
-        IReadOnlyDictionary<string, List<LogTabViewModel>> openTabsByFileId,
-        string groupId,
-        string fileId)
-    {
-        if (!openTabsByFileId.TryGetValue(fileId, out var openTabs) || openTabs.Count == 0)
-            return null;
-
-        return openTabs.FirstOrDefault(tab => string.Equals(tab.ScopeDashboardId, groupId, StringComparison.Ordinal))
-            ?? openTabs.FirstOrDefault(tab => tab.IsAdHocScope);
-    }
+        IReadOnlyList<LogTabViewModel>? openTabs,
+        string groupId)
+        => openTabs?.FirstOrDefault(tab => string.Equals(tab.ScopeDashboardId, groupId, StringComparison.Ordinal))
+            ?? openTabs?.FirstOrDefault(tab => tab.IsAdHocScope);
 }

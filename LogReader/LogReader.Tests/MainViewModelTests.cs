@@ -3405,44 +3405,51 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task PartialDashboardMemberRefresh_MetadataChangeWithDuplicateOpenTabs_UsesSameScopeTab()
-    {
-        var fileRepo = new CountingLogFileRepository();
-        var vm = CreateViewModel(fileRepo: fileRepo);
-        await vm.InitializeAsync();
+    public Task PartialDashboardMemberRefresh_FileIdChangeWithDuplicateOpenTabs_UsesSameScopeTab()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var fileRepo = new CountingLogFileRepository();
+            var vm = CreateViewModel(fileRepo: fileRepo);
+            var waitLimit = TimeSpan.FromSeconds(5);
+            try
+            {
+                await vm.InitializeAsync();
 
-        await vm.OpenFilePathAsync(@"C:\test\shared-adhoc.log");
-        await vm.CreateGroupCommand.ExecuteAsync(null);
-        await vm.CreateGroupCommand.ExecuteAsync(null);
+                await vm.OpenFilePathAsync(@"C:\test\shared-adhoc.log");
+                await vm.CreateGroupCommand.ExecuteAsync(null);
+                await vm.CreateGroupCommand.ExecuteAsync(null);
 
-        var dashboardA = vm.Groups[0];
-        var dashboardB = vm.Groups[1];
-        var adHocTab = FindScopedTab(vm, @"C:\test\shared-adhoc.log", scopeDashboardId: null);
-        dashboardA.Model.FileIds.Add(adHocTab.FileId);
-        dashboardB.Model.FileIds.Add(adHocTab.FileId);
-        RefreshDashboardMemberFiles(dashboardA, (adHocTab.FileId, adHocTab.FilePath));
-        RefreshDashboardMemberFiles(dashboardB, (adHocTab.FileId, adHocTab.FilePath));
+                var dashboardA = vm.Groups[0];
+                var dashboardB = vm.Groups[1];
+                var adHocTab = FindScopedTab(vm, @"C:\test\shared-adhoc.log", scopeDashboardId: null);
+                dashboardA.Model.FileIds.Add(adHocTab.FileId);
+                dashboardB.Model.FileIds.Add(adHocTab.FileId);
+                RefreshDashboardMemberFiles(dashboardA, (adHocTab.FileId, adHocTab.FilePath));
+                RefreshDashboardMemberFiles(dashboardB, (adHocTab.FileId, adHocTab.FilePath));
 
-        var host = CreateDashboardHost(vm);
-        await host.OpenFilePathInScopeAsync(@"C:\test\shared-a.log", dashboardA.Id);
-        var dashboardTabA = FindScopedTab(vm, @"C:\test\shared-a.log", dashboardA.Id);
-        dashboardTabA.UpdateFileId(adHocTab.FileId);
+                var host = CreateDashboardHost(vm);
+                await host.OpenFilePathInScopeAsync(@"C:\test\shared-a.log", dashboardA.Id);
+                var dashboardTabA = FindScopedTab(vm, @"C:\test\shared-a.log", dashboardA.Id);
+                dashboardTabA.UpdateFileId(adHocTab.FileId);
 
-        await host.OpenFilePathInScopeAsync(@"C:\test\shared-b.log", dashboardB.Id);
-        var dashboardTabB = FindScopedTab(vm, @"C:\test\shared-b.log", dashboardB.Id);
-        dashboardTabB.UpdateFileId(adHocTab.FileId);
+                await host.OpenFilePathInScopeAsync(@"C:\test\shared-b.log", dashboardB.Id);
+                var dashboardTabB = FindScopedTab(vm, @"C:\test\shared-b.log", dashboardB.Id);
+                dashboardTabB.UpdateFileId(adHocTab.FileId);
 
-        dashboardTabA.TotalLines = 1;
-
-        await WaitForConditionAsync(() =>
-            dashboardA.MemberFiles.Count == 1 &&
-            dashboardB.MemberFiles.Count == 1 &&
-            dashboardA.MemberFiles[0].FilePath == dashboardTabA.FilePath &&
-            dashboardB.MemberFiles[0].FilePath == dashboardTabB.FilePath);
-
-        Assert.Equal(adHocTab.FileId, dashboardA.MemberFiles[0].FileId);
-        Assert.Equal(adHocTab.FileId, dashboardB.MemberFiles[0].FileId);
-    }
+                await vm.DrainDashboardMemberRefreshAsync().WaitAsync(waitLimit);
+                var memberA = Assert.Single(dashboardA.MemberFiles);
+                var memberB = Assert.Single(dashboardB.MemberFiles);
+                Assert.Equal(dashboardTabA.FilePath, memberA.FilePath);
+                Assert.Equal(dashboardTabB.FilePath, memberB.FilePath);
+                Assert.Equal(adHocTab.FileId, memberA.FileId);
+                Assert.Equal(adHocTab.FileId, memberB.FileId);
+            }
+            finally
+            {
+                vm.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(vm.ShutdownTask);
+            }
+        });
 
     [Fact]
     public async Task PartialDashboardMemberRefresh_TabCloseWithDuplicateOpenTabs_FallsBackWithoutFullRefresh()

@@ -1832,6 +1832,72 @@ public sealed class MainViewModelDailyFilenameTests
             }
         });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task TailMetadataUpdates_ShowNewSizeWithoutCheckingTheFileAgain(bool followDailyFilename)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var path = workspace.WriteLog("file.20261202.log");
+            var entry = followDailyFilename ? Follow(path) : new LogFileEntry { FilePath = path };
+            var files = new StubLogFileRepository();
+            await files.AddAsync(entry);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("Active", entry));
+            var probeCount = 0;
+            var probeMissing = 0;
+            var vm = workspace.Create(files, groups, probeMembers: paths =>
+            {
+                Interlocked.Increment(ref probeCount);
+                var status = Volatile.Read(ref probeMissing) == 0
+                    ? DashboardFileProbeResult.Found
+                    : DashboardFileProbeResult.Missing;
+                return Task.FromResult(paths.ToDictionary(pair => pair.Key, _ => status));
+            });
+
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var dashboard = Assert.Single(vm.Groups);
+            await vm.HandleDashboardGroupInvokedAsync(dashboard).WaitAsync(WaitLimit);
+            await vm.DrainDashboardMemberRefreshAsync().WaitAsync(WaitLimit);
+            var tab = Assert.IsType<LogTabViewModel>(vm.SelectedTab);
+            Assert.True(tab.IsIndexReady);
+            var row = Assert.Single(dashboard.MemberFiles);
+            Assert.False(row.IsChecking);
+            var baselineProbes = Volatile.Read(ref probeCount);
+            var checkingAppeared = false;
+            void ObserveChecking(object? sender, PropertyChangedEventArgs args)
+            {
+                if (args.PropertyName == nameof(row.IsChecking) && row.IsChecking)
+                    checkingAppeared = true;
+            }
+
+            row.PropertyChanged += ObserveChecking;
+            try
+            {
+                for (var append = 1; append <= 2; append++)
+                {
+                    tab.ActiveSession.FileSizeBytes = (2L + append) * 1024 * 1024 * 1024;
+                    tab.ActiveSession.LastModifiedLocal = new DateTime(2026, 12, 2, 12, 0, append);
+                    tab.ActiveSession.SetTotalLinesForTesting(tab.TotalLines + 1);
+                    await vm.DrainDashboardMemberRefreshAsync().WaitAsync(WaitLimit);
+                    Assert.Same(row, Assert.Single(dashboard.MemberFiles));
+                    Assert.Equal(GroupFileMemberViewModel.CreateFileSizeText(tab), row.FileSizeText);
+                }
+
+                Assert.False(checkingAppeared);
+                Assert.Equal(baselineProbes, Volatile.Read(ref probeCount));
+
+                Volatile.Write(ref probeMissing, 1);
+                await tab.ActiveSession.SetDashboardLoadFailureAsync("File unavailable");
+                await vm.DrainDashboardMemberRefreshAsync().WaitAsync(WaitLimit);
+                Assert.True(Volatile.Read(ref probeCount) > baselineProbes);
+                if (followDailyFilename)
+                    Assert.Equal(DashboardFileProbeResult.Missing.ErrorMessage, row.ErrorMessage);
+            }
+            finally { row.PropertyChanged -= ObserveChecking; }
+        });
+
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class GatedGroupRead : StubLogGroupRepository, ILogGroupRepository
