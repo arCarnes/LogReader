@@ -1,6 +1,7 @@
 namespace LogReader.Infrastructure.Services;
 
 using System.Buffers;
+using System.Diagnostics;
 using System.Text;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
@@ -26,9 +27,11 @@ public partial class ChunkedLogReaderService
 
     private sealed class InteractiveIndexBuild : IInteractiveIndexBuild
     {
+        private const int LargeReadBufferSize = 1024 * 1024;
         private readonly ChunkedLogReaderService _owner;
         private readonly string _path;
         private readonly FileEncoding _encoding;
+        private readonly InteractiveIndexDiagnostics? _diagnostics = InteractiveIndexDiagnostics.Current;
         private readonly byte[] _buffer = new byte[BufferSize];
         private readonly byte[] _prefix = new byte[64];
         private readonly byte[] _boundary = new byte[64];
@@ -61,7 +64,7 @@ public partial class ChunkedLogReaderService
             await SuspendAsync().ConfigureAwait(false);
             _index?.Dispose();
             _index = null;
-            _stream = OpenReadStream(_path, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            _stream = OpenScanStream();
             _extent = GetSnapshotLength(_stream.Length, _encoding);
             _initialWriteTime = _owner.GetLastWriteTimeUtcOrDefault(_stream);
             _observedLength = _stream.Length;
@@ -80,7 +83,7 @@ public partial class ChunkedLogReaderService
             {
                 FilePath = _path,
                 GenerationToken = _owner.GetGenerationTokenOrUnknown(_stream),
-                LineOffsets = new MappedLineOffsets(int.MaxValue, spillDuringBuild: true)
+                LineOffsets = new MappedLineOffsets(int.MaxValue, spillDuringBuild: true, diagnostics: _diagnostics)
             };
             _index.LineOffsets.Add(_position);
         }
@@ -89,7 +92,7 @@ public partial class ChunkedLogReaderService
         {
             // The initial admitted handle needs the same continuity check as a reopened
             // handle: the file may have changed after creation but before the first scan.
-            var reopened = _stream ?? OpenReadStream(_path, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var reopened = _stream ?? OpenScanStream();
             _stream = reopened; // Own it even if metadata inspection throws before validation.
             var token = _owner.GetGenerationTokenOrUnknown(reopened);
             var writeTime = _owner.GetLastWriteTimeUtcOrDefault(reopened);
@@ -109,7 +112,7 @@ public partial class ChunkedLogReaderService
             catch
             {
                 _stream = null;
-                await reopened.DisposeAsync().ConfigureAwait(false);
+                await CloseScanStreamAsync(reopened).ConfigureAwait(false);
                 throw;
             }
             if (compatible)
@@ -121,7 +124,7 @@ public partial class ChunkedLogReaderService
                 return;
             }
             _stream = null;
-            await reopened.DisposeAsync().ConfigureAwait(false);
+            await CloseScanStreamAsync(reopened).ConfigureAwait(false);
             await StartAsync(ct).ConfigureAwait(false);
         }
 
@@ -147,7 +150,11 @@ public partial class ChunkedLogReaderService
             return await ReadEvidenceAsync(stream, actual, offset, ct, observeRead).ConfigureAwait(false) && actual.AsSpan().SequenceEqual(expected.Span);
         }
 
-        public async ValueTask<bool> AdvanceAsync(int maximumBytes, Func<bool> shouldYield, CancellationToken ct)
+        public ValueTask<bool> AdvanceAsync(int maximumBytes, Func<bool> shouldYield, CancellationToken ct)
+            => AdvanceAsync(maximumBytes, shouldYield, null, ct);
+
+        public async ValueTask<bool> AdvanceAsync(int maximumBytes, Func<bool> shouldYield, Func<bool>? canReadLargeBlocks,
+            CancellationToken ct)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (maximumBytes is < 1 or > InteractiveLogLoadLimits.ScanQuantumBytes)
@@ -157,26 +164,48 @@ public partial class ChunkedLogReaderService
             ct.ThrowIfCancellationRequested();
             if (shouldYield())
                 return false;
-            await ResumeAsync(ct).ConfigureAwait(false);
-            var scanned = 0;
-            while (_position < _extent && scanned < maximumBytes)
+            var turnStarted = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+            byte[]? rented = null;
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                if (shouldYield())
-                    return false;
-                var read = await ReadWithinSnapshotAsync(_stream!, _buffer.AsMemory(0,
-                    Math.Min(BufferSize, maximumBytes - scanned)), _extent, ct).ConfigureAwait(false);
-                if (read == 0)
+                await ResumeAsync(ct).ConfigureAwait(false);
+                _diagnostics?.Record(InteractiveIndexOperation.ResumeValidation, turnStarted);
+                var scanned = 0;
+                // Only rent for an eligible turn. Recheck before each read so newly queued work
+                // can shrink the next block without changing the turn or its checkpoint.
+                if (_position < _extent && maximumBytes > BufferSize && canReadLargeBlocks?.Invoke() == true)
+                    rented = ArrayPool<byte>.Shared.Rent(LargeReadBufferSize);
+                var buffer = rented ?? _buffer;
+                while (_position < _extent && scanned < maximumBytes)
                 {
-                    await StartAsync(ct).ConfigureAwait(false);
-                    return false;
+                    ct.ThrowIfCancellationRequested();
+                    if (shouldYield())
+                        return false;
+                    var readLimit = rented != null && canReadLargeBlocks?.Invoke() == true ? LargeReadBufferSize : BufferSize;
+                    var readStarted = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+                    var read = await ReadWithinSnapshotAsync(_stream!, buffer.AsMemory(0,
+                        Math.Min(readLimit, maximumBytes - scanned)), _extent, ct).ConfigureAwait(false);
+                    _diagnostics?.Record(InteractiveIndexOperation.Read, readStarted, read);
+                    if (read == 0)
+                    {
+                        await StartAsync(ct).ConfigureAwait(false);
+                        return false;
+                    }
+                    var scanStarted = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+                    ScanNewlines(buffer, read, _encoding, _position, _index!.LineOffsets, ref _newlineState);
+                    _diagnostics?.Record(InteractiveIndexOperation.NewlineScan, scanStarted);
+                    _position += read;
+                    _boundaryCount = Math.Min(read, _boundary.Length);
+                    buffer.AsSpan(read - _boundaryCount, _boundaryCount).CopyTo(_boundary);
+                    _boundaryOffset = _position - _boundaryCount;
+                    scanned += read;
                 }
-                ScanNewlines(_buffer, read, _encoding, _position, _index!.LineOffsets, ref _newlineState);
-                _position += read;
-                _boundaryCount = Math.Min(read, _boundary.Length);
-                _buffer.AsSpan(read - _boundaryCount, _boundaryCount).CopyTo(_boundary);
-                _boundaryOffset = _position - _boundaryCount;
-                scanned += read;
+            }
+            finally
+            {
+                if (rented != null)
+                    ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+                _diagnostics?.Record(InteractiveIndexOperation.ScanTurn, turnStarted);
             }
             if (_position < _extent)
                 return false;
@@ -204,7 +233,22 @@ public partial class ChunkedLogReaderService
             if (stream == null)
                 return;
             _stream = null;
+            await CloseScanStreamAsync(stream).ConfigureAwait(false);
+        }
+
+        private async ValueTask CloseScanStreamAsync(FileStream stream)
+        {
+            var closeStarted = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
             await stream.DisposeAsync().ConfigureAwait(false);
+            _diagnostics?.Record(InteractiveIndexOperation.Close, closeStarted);
+        }
+
+        private FileStream OpenScanStream()
+        {
+            var started = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+            var stream = OpenReadStream(_path, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            _diagnostics?.Record(InteractiveIndexOperation.Open, started);
+            return stream;
         }
 
         public LineIndex TakeCompletedIndex()

@@ -9,6 +9,85 @@ using LogReader.Tests.UncPerformance;
 [Collection(nameof(ExclusiveTestCollection))]
 public sealed class UncPerformanceDesktopTests
 {
+    [Fact]
+    [Trait("Category", "InteractiveDesktop")]
+    public async Task LargeLogWindow_NativeDragAndWheelRenderExactIndexedDestinations()
+    {
+        InteractiveDesktop.RequireAvailable();
+        var root = Path.Combine(Path.GetTempPath(), "WeezTail-gesture-ui-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var drained = false;
+        try
+        {
+            const string label = "gesture-smoke";
+            var path = Path.Combine(root, label + ".log");
+            var expected = LargeLogFixtures.Generate(path, 8L * LargeLogFixtures.MiB, FileEncoding.Utf8, default);
+            var file = await FixtureStore.CaptureLargeAsync(label, path, FileEncoding.Utf8, true, null, default);
+            var fixture = new LargeLogFile(file, null, expected.Lines, expected.OffsetDigest, expected.DenseStart,
+                expected.WitnessLines);
+            var gestures = new List<ScrollGestureMeasurements.Gesture>();
+            await UiWorkflowMeasurements.RunLargeScopeAsync("local-smoke", [fixture], false, false,
+                Path.Combine(root, "State"), default, gestures: gestures, dragCount: 1, holdIndexForPreview: true);
+            drained = true;
+
+            Assert.Collection(gestures,
+                drag =>
+                {
+                    Assert.Equal("thumb-drag", drag.Name);
+                    Assert.Equal(100, drag.Inputs.Count(input => input.Kind == "move"));
+                    Assert.Contains(drag.Frames, frame => frame.ViewportLine > 0 && frame.ViewportLine < drag.FinalLine);
+                    Assert.Equal(drag.FinalLine, drag.Frames[^1].ViewportLine);
+                },
+                wheel => AssertWheel(wheel, "wheel-spaced"),
+                wheel => AssertWheel(wheel, "wheel-rapid"));
+        }
+        finally { if (drained) Directory.Delete(root, true); }
+
+        static void AssertWheel(ScrollGestureMeasurements.Gesture gesture, string name)
+        {
+            Assert.Equal(name, gesture.Name);
+            Assert.Equal(10, gesture.Inputs.Count);
+            if (name == "wheel-spaced")
+                Assert.Equal(10, gesture.WheelEvents.Count);
+            else
+                Assert.InRange(gesture.WheelEvents.Count, 1, 10);
+            Assert.Equal(gesture.FinalLine, gesture.Frames[^1].ViewportLine);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "InteractiveDesktop")]
+    public async Task LargeLogWindow_PublishesPreviewAndPreservesFullDump(bool contend)
+    {
+        InteractiveDesktop.RequireAvailable();
+        var root = Path.Combine(Path.GetTempPath(), "WeezTail-large-ui-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var drained = false;
+        try
+        {
+            var fixtures = new List<LargeLogFile>();
+            for (var i = 0; i < (contend ? 3 : 1); i++)
+            {
+                var label = $"long-dumps-{i}";
+                var path = Path.Combine(root, label + ".log");
+                var expected = LargeLogFixtures.Generate(path, 8L * LargeLogFixtures.MiB, FileEncoding.Utf8, default);
+                var file = await FixtureStore.CaptureLargeAsync(label, path, FileEncoding.Utf8, true, null, default);
+                fixtures.Add(new LargeLogFile(file, null, expected.Lines, expected.OffsetDigest, expected.DenseStart,
+                    expected.WitnessLines));
+            }
+            var samples = await UiWorkflowMeasurements.RunLargeScopeAsync("local-smoke", fixtures.ToArray(), false, contend,
+                Path.Combine(root, "State"), default, holdIndexForPreview: true);
+            drained = true;
+            Assert.Equal(fixtures.Sum(fixture => (long)fixture.Lines), samples.Single(sample => sample.Operation == "dashboard-load").Units);
+            Assert.Equal("preview", samples.Single(sample => sample.Operation == "raw-preview").PublicationKind);
+            if (!contend)
+                Assert.True(samples.Single(sample => sample.Operation == "scroll-dump").Units > 0);
+        }
+        finally { if (drained) Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(100)]

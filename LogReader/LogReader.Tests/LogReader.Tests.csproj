@@ -20,7 +20,10 @@
   <ItemGroup>
     <Compile Remove="UncPerformanceHarness\**\*.cs" />
     <Compile Include="UncPerformanceHarness\UiWorkflowMeasurements.cs" />
+    <Compile Include="UncPerformanceHarness\LargeLogMeasurements.cs" />
+    <Compile Include="UncPerformanceHarness\ScrollGestureMeasurements.cs" />
     <Compile Include="..\LogReader.Core.Tests\UncPerformanceHarness\FixtureStore.cs" Link="UncPerformanceFixtureStore.cs" />
+    <Compile Include="..\LogReader.Core.Tests\UncPerformanceHarness\LargeLogFixtures.cs" Link="LargeLogFixtures.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -128,6 +128,16 @@ internal sealed class DashboardLoadScheduler : IDisposable
 
     private bool IsAtUncLimit(Work work) => work.UsesUnc && _activeUnc >= UncLimit;
 
+    private bool CanReadLargeUncBlocks(Work work)
+    {
+        if (work.UncHostKey is not { } host || work.Preview)
+            return false;
+
+        lock (_gate)
+            return !_disposed && !work.Token.IsCancellationRequested && _activeGroups.GetValueOrDefault(host) == 1 &&
+                _pending.All(waiter => waiter.Token.IsCancellationRequested);
+    }
+
     private bool IsBackgroundLaneActive(Work work) => work.UsesUnc ? _backgroundUncActive : _backgroundLocalActive;
 
     private void SetBackgroundLaneActive(Work work, bool active)
@@ -167,12 +177,13 @@ internal sealed class DashboardLoadScheduler : IDisposable
         public Work(IReadOnlyList<ParallelismGroupPlan> groups, Func<IReadOnlyList<string>> scopes, bool preview, CancellationToken token)
         {
             (Groups, Scopes, Preview, Token) = (groups, scopes, preview, token);
-            UsesUnc = groups.Any(group => group.Kind == ParallelismGroupKind.UncHost);
+            UncHostKey = groups.FirstOrDefault(group => group.Kind == ParallelismGroupKind.UncHost)?.Key;
         }
         public IReadOnlyList<ParallelismGroupPlan> Groups { get; }
         public Func<IReadOnlyList<string>> Scopes { get; }
         public bool Preview { get; }
-        public bool UsesUnc { get; }
+        public string? UncHostKey { get; }
+        public bool UsesUnc => UncHostKey != null;
         public CancellationToken Token { get; }
         public long Order { get; set; }
         public CancellationTokenRegistration Registration { get; set; }
@@ -187,6 +198,7 @@ internal sealed class DashboardLoadScheduler : IDisposable
         internal Lease(DashboardLoadScheduler owner, Work work, bool background)
             => (_owner, _work, _background) = (owner, work, background);
         public bool ShouldYield() => _owner?.ShouldYield(_work, _background) ?? true;
+        internal bool CanReadLargeUncBlocks() => _owner?.CanReadLargeUncBlocks(_work) == true;
         public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release(_work, _background);
     }
 }

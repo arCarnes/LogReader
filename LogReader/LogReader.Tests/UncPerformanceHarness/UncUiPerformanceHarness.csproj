@@ -18,6 +18,7 @@
     <Compile Include="..\UiTestDoubles.cs" Link="UiTestDoubles.cs" />
     <Compile Include="..\InteractiveDesktop.cs" Link="InteractiveDesktop.cs" />
     <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\FixtureStore.cs" Link="FixtureStore.cs" />
+    <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\LargeLogFixtures.cs" Link="LargeLogFixtures.cs" />
   </ItemGroup>
 
 </Project>

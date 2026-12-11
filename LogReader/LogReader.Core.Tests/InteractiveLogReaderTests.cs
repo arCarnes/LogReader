@@ -117,15 +117,18 @@ public sealed class InteractiveLogReaderTests : IDisposable
         Assert.True(closedByBuild);
     }
 
-    [Fact]
-    public async Task SuspendedIndex_AppendKeepsFrozenExtent()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InteractiveIndex_AppendKeepsFrozenExtent(bool suspend)
     {
         var path = await WriteAsync(new string('x', 100000) + "\nlast", FileEncoding.Utf8);
         var reader = (IInteractiveLogReaderService)new ChunkedLogReaderService();
         await using var build = await reader.CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
         var extent = build.Progress.TotalBytes;
         await build.AdvanceAsync(65536, () => false, default);
-        await build.SuspendAsync();
+        if (suspend)
+            await build.SuspendAsync();
         await File.AppendAllTextAsync(path, "\nappended");
         while (!await build.AdvanceAsync(65536, () => false, default)) { }
         using var index = build.TakeCompletedIndex();
@@ -135,15 +138,18 @@ public sealed class InteractiveLogReaderTests : IDisposable
     }
 
     [Theory]
-    [InlineData(FileEncoding.Utf8)]
-    [InlineData(FileEncoding.Utf16)]
-    public async Task SuspendedIndex_SameSizeRewriteOutsideEvidence_RestartsWithCurrentOffsets(FileEncoding encoding)
+    [InlineData(FileEncoding.Utf8, true)]
+    [InlineData(FileEncoding.Utf16, true)]
+    [InlineData(FileEncoding.Utf8, false)]
+    [InlineData(FileEncoding.Utf16, false)]
+    public async Task InteractiveIndex_SameSizeRewriteOutsideEvidence_RestartsWithCurrentOffsets(FileEncoding encoding, bool suspend)
     {
         var path = await WriteAsync(new string('x', 100000), encoding);
         var reader = new ChunkedLogReaderService();
         await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, encoding, default);
         Assert.False(await build.AdvanceAsync(65536, () => false, default));
-        await build.SuspendAsync();
+        if (suspend)
+            await build.SuspendAsync();
         FileGenerationToken generation;
         using (var original = File.OpenRead(path))
             generation = FileGenerationTokenProvider.Capture(original);
@@ -174,14 +180,17 @@ public sealed class InteractiveLogReaderTests : IDisposable
             await reader.ReadLinesAsync(path, actual, 0, actual.LineCount, encoding));
     }
 
-    [Fact]
-    public async Task SuspendedIndex_ReplacementRestartsAndNeverReturnsOldOffsets()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InteractiveIndex_ReplacementRestartsAndNeverReturnsOldOffsets(bool suspend)
     {
         var path = await WriteAsync(new string('x', 100000) + "\nold", FileEncoding.Utf8);
         var reader = (IInteractiveLogReaderService)new ChunkedLogReaderService();
         await using var build = await reader.CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
         await build.AdvanceAsync(65536, () => false, default);
-        await build.SuspendAsync();
+        if (suspend)
+            await build.SuspendAsync();
         File.Move(path, path + ".old");
         await File.WriteAllTextAsync(path, "new\nfile");
         while (!await build.AdvanceAsync(65536, () => false, default)) { }
@@ -323,14 +332,17 @@ public sealed class InteractiveLogReaderTests : IDisposable
         Assert.InRange(preview.BytesRead, 1, InteractiveLogLoadLimits.PreviewBytes + InteractiveLogLoadLimits.PreviewValidationBytes);
     }
 
-    [Fact]
-    public async Task SuspendedIndex_ShrinkRestartsWithoutPublishingOldOffsets()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InteractiveIndex_ShrinkRestartsWithoutPublishingOldOffsets(bool suspend)
     {
         var path = await WriteAsync(new string('x', 100000) + "\nold", FileEncoding.Utf8);
         var reader = (IInteractiveLogReaderService)new ChunkedLogReaderService();
         await using var build = await reader.CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
         await build.AdvanceAsync(65536, () => false, default);
-        await build.SuspendAsync();
+        if (suspend)
+            await build.SuspendAsync();
         await File.WriteAllTextAsync(path, "short\nfile");
         while (!await build.AdvanceAsync(65536, () => false, default)) { }
         using var index = build.TakeCompletedIndex();
@@ -351,6 +363,45 @@ public sealed class InteractiveLogReaderTests : IDisposable
         await build.SuspendAsync();
         Assert.True(await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes, () => false, default));
         Assert.Equal(1, build.Progress.Attempt);
+    }
+
+    [Theory]
+    [InlineData(FileEncoding.Utf8, 1)]
+    [InlineData(FileEncoding.Utf16, 2)]
+    public async Task AdaptiveRead_FallsBackAtNextBlockAndPreservesOffsetsAfterSuspension(FileEncoding encoding, int bytesPerCharacter)
+    {
+        const int largeBlock = 1024 * 1024;
+        const int smallBlock = 64 * 1024;
+        var dump = new string('p', 10_000);
+        // Split CRLF at the large block boundary and the dump at the small block boundary.
+        var path = await WriteAsync(new string('x', largeBlock / bytesPerCharacter - 1) + "\r\n" +
+            new string('y', smallBlock / bytesPerCharacter - 5002) + "\n" + dump + "\nlast", encoding);
+        var reader = new ChunkedLogReaderService();
+        using var expected = await reader.BuildIndexAsync(path, encoding);
+        using var diagnostics = new InteractiveIndexDiagnostics();
+        await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, encoding, default);
+        var start = build.Progress.ProcessedBytes;
+        var handoff = start + largeBlock + smallBlock;
+        var readStarts = new List<long>();
+        Assert.False(await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes, () =>
+        {
+            readStarts.Add(build.Progress.ProcessedBytes);
+            return build.Progress.ProcessedBytes >= handoff;
+        }, () => build.Progress.ProcessedBytes == start, default));
+        Assert.Equal(new[] { start, start + largeBlock, handoff }, readStarts.Distinct());
+        Assert.Equal(2, diagnostics.GetCallCount(InteractiveIndexOperation.Read));
+        Assert.Equal(2, diagnostics.GetCallCount(InteractiveIndexOperation.NewlineScan));
+        Assert.Equal(1, diagnostics.GetCallCount(InteractiveIndexOperation.ScanTurn));
+
+        await build.SuspendAsync();
+        Assert.Equal(0, diagnostics.ActiveScanHandles);
+        Assert.True(await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes, () => false, () => true, default));
+        Assert.Equal(0, diagnostics.ActiveScanHandles);
+        Assert.Equal(1, build.Progress.Attempt);
+        using var actual = build.TakeCompletedIndex();
+        Assert.Equal(expected.LineCount, actual.LineCount);
+        for (var i = 0; i < actual.LineCount; i++) Assert.Equal(expected.LineOffsets[i], actual.LineOffsets[i]);
+        Assert.Equal(dump, await reader.ReadLineAsync(path, actual, 2, encoding));
     }
 
     [Fact]
