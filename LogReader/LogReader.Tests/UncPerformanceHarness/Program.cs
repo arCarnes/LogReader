@@ -4,10 +4,14 @@ using LogReader.Tests.UncPerformance;
 try
 {
     if (Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyConfigurationAttribute>()?.Configuration != "Release" ||
-        args.Length != 3 || args[0] != "ui-sample")
-        throw new ArgumentException("Use a Release build: ui-sample <private-manifest> <new-local-report>.");
+        args.Length != 3 || args[0] is not ("ui-sample" or "ui-large-sample" or "ui-large-diagnostic" or "ui-large-gestures"))
+        throw new ArgumentException("Use a Release build: ui-sample, ui-large-sample, ui-large-diagnostic, or ui-large-gestures <private-manifest> <new-local-report>.");
     using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-    await UiWorkflowMeasurements.RunAsync(args[1], args[2], cancellation.Token);
+    if (args[0] != "ui-sample")
+        await UiWorkflowMeasurements.RunLargeAsync(args[1], args[2], args[0] == "ui-large-diagnostic", cancellation.Token,
+            measureGestures: args[0] == "ui-large-gestures");
+    else
+        await UiWorkflowMeasurements.RunAsync(args[1], args[2], cancellation.Token);
     return 0;
 }
 catch (Exception ex)

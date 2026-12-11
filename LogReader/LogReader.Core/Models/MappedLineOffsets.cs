@@ -2,6 +2,8 @@ using System.IO.MemoryMappedFiles;
 
 namespace LogReader.Core.Models;
 
+using System.Diagnostics;
+
 /// <summary>
 /// A collection of Int64 line offsets that transitions from an in-memory list
 /// (build mode) to a memory-mapped temp file (frozen mode) to reduce GC pressure.
@@ -15,6 +17,7 @@ public sealed class MappedLineOffsets : IDisposable
     private readonly Func<LineIndexCacheOwner> _cacheOwnerProvider;
     private int _maximumCount;
     private bool _spillDuringBuild;
+    private InteractiveIndexDiagnostics? _diagnostics;
 
     // Build-mode state
     private List<long>? _buildList;
@@ -49,9 +52,10 @@ public sealed class MappedLineOffsets : IDisposable
         maximumCount)
     { }
 
-    internal MappedLineOffsets(int maximumCount, bool spillDuringBuild) : this(maximumCount)
+    internal MappedLineOffsets(int maximumCount, bool spillDuringBuild, InteractiveIndexDiagnostics? diagnostics = null) : this(maximumCount)
     {
         _spillDuringBuild = spillDuringBuild;
+        _diagnostics = diagnostics;
     }
 
     internal bool IsFrozen => _buildList == null;
@@ -163,6 +167,7 @@ public sealed class MappedLineOffsets : IDisposable
             return;
         }
 
+        var diagnosticStart = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
         var cacheOwner = _cacheOwnerProvider();
         AppPaths.EnsureDirectory(cacheOwner.DirectoryPath);
         _tempFilePath = Path.Combine(cacheOwner.DirectoryPath, $"idx_{Guid.NewGuid():N}.bin");
@@ -208,6 +213,7 @@ public sealed class MappedLineOffsets : IDisposable
         _frozenCount = count;
         _overflow = new List<long>();
         _buildList = null;
+        _diagnostics?.Record(InteractiveIndexOperation.OffsetWriteAndMap, diagnosticStart);
     }
 
     public void Dispose()
@@ -256,6 +262,7 @@ public sealed class MappedLineOffsets : IDisposable
         if (_buildList != null || _overflow == null || _overflow.Count == 0)
             return;
 
+        var diagnosticStart = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
         var expandedCount = checked(_frozenCount + _overflow.Count);
         var byteLength = checked(expandedCount * 8L);
 
@@ -315,5 +322,6 @@ public sealed class MappedLineOffsets : IDisposable
 
         oldAccessor?.Dispose();
         oldMmf?.Dispose();
+        _diagnostics?.Record(InteractiveIndexOperation.OffsetWriteAndMap, diagnosticStart);
     }
 }

@@ -105,6 +105,28 @@ internal static class FixtureStore
             ValidateRemotePath(path);
         else
             RejectReparsePoint(path);
+        return await CaptureFileAsync(label, path, encoding, hashContent, MaximumInvocationBytes, ct);
+    }
+
+    internal static Task<FixtureFile> CaptureLargeAsync(string label, string path, FileEncoding encoding,
+        bool hashContent, string? uncDirectory, CancellationToken ct)
+    {
+        if (uncDirectory == null)
+            path = RequireLocalPath(path);
+        else
+        {
+            path = RequireDescendant(uncDirectory, path);
+            if (!string.Equals(System.IO.Path.GetDirectoryName(path), uncDirectory, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Large-log fixtures must be direct children of the run directory.");
+            RejectReparsePoint(uncDirectory);
+            RejectReparsePoint(path);
+        }
+        return CaptureFileAsync(label, path, encoding, hashContent, 3584L * 1024 * 1024, ct);
+    }
+
+    private static async Task<FixtureFile> CaptureFileAsync(string label, string path, FileEncoding encoding,
+        bool hashContent, long maximumHashBytes, CancellationToken ct)
+    {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var identity = FileGenerationTokenProvider.Capture(stream);
@@ -112,7 +134,7 @@ internal static class FixtureStore
             throw new IOException("Fixture identity could not be established.");
         var bytes = stream.Length;
         var writeTicks = File.GetLastWriteTimeUtc(path).Ticks;
-        var hash = hashContent && bytes <= MaximumInvocationBytes
+        var hash = hashContent && bytes <= maximumHashBytes
             ? Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)) : string.Empty;
         if (stream.Length != bytes || File.GetLastWriteTimeUtc(path).Ticks != writeTicks)
             throw new IOException("Fixture changed during evidence capture.");

@@ -5,6 +5,46 @@ using LogReader.App.Services;
 public sealed class DashboardLoadSchedulerTests
 {
     [Fact]
+    public async Task UncLargeReads_RequireOneActiveHostOperationAndNoPendingWork()
+    {
+        using var scheduler = new DashboardLoadScheduler();
+        string[] scope = ["foreground"];
+        scheduler.SetForeground(scope[0]);
+        using var scan = await scheduler.AcquireAsync(@"\\host\share\scan", () => scope, false, default);
+        Assert.True(scan.CanReadLargeUncBlocks());
+
+        using (var remotePreview = await scheduler.AcquireAsync(@"\\other\share\preview", () => scope, true, default))
+        {
+            Assert.False(remotePreview.CanReadLargeUncBlocks());
+            Assert.True(scan.CanReadLargeUncBlocks());
+        }
+
+        using (var sameHost = await scheduler.AcquireAsync(@"\\HOST\other\scan", () => scope, false, default))
+        {
+            Assert.False(scan.CanReadLargeUncBlocks());
+            Assert.False(sameHost.CanReadLargeUncBlocks());
+        }
+        Assert.True(scan.CanReadLargeUncBlocks());
+
+        using var local1 = await scheduler.AcquireAsync(@"C:\fixture\first", () => scope, false, default);
+        using var local2 = await scheduler.AcquireAsync(@"C:\fixture\second", () => scope, false, default);
+        Assert.False(local1.CanReadLargeUncBlocks());
+        using var cancellation = new CancellationTokenSource();
+        var pending = scheduler.AcquireAsync(@"C:\fixture\preview", () => scope, true, cancellation.Token);
+        try
+        {
+            Assert.False(pending.IsCompleted);
+            Assert.False(scan.CanReadLargeUncBlocks());
+        }
+        finally
+        {
+            cancellation.Cancel();
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.True(scan.CanReadLargeUncBlocks());
+    }
+
+    [Fact]
     public async Task AllScopes_ShareTheSameRootCapacity()
     {
         using var scheduler = new DashboardLoadScheduler();

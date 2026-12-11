@@ -708,13 +708,16 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             var encodingChanges = 0;
             try
             {
+                var diagnostics = InteractiveIndexDiagnostics.Current;
                 while (true)
                 {
                     bool completed;
                     var created = false;
                     var fallback = false;
+                    var waitStarted = diagnostics != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     using (var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct).ConfigureAwait(false))
                     {
+                        diagnostics?.Record(InteractiveIndexOperation.AdmissionWait, waitStarted);
                         try
                         {
                             if (build == null)
@@ -728,7 +731,8 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                                     fallback = true;
                                 }
                             }
-                            completed = !created && build != null && await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes, lease.ShouldYield, ct).ConfigureAwait(false);
+                            completed = !created && build != null && await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes,
+                                lease.ShouldYield, lease.CanReadLargeUncBlocks, ct).ConfigureAwait(false);
                             if (!completed && build != null)
                                 await build.SuspendAsync().ConfigureAwait(false);
                         }

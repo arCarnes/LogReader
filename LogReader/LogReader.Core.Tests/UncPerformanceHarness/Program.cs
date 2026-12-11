@@ -22,6 +22,21 @@ try
         await McpWorkflowMeasurements.RunAsync(args[1], args[2], args[3], ct);
         return 0;
     }
+    if (args.Length is 2 or 3 && args[0] == "prepare-large")
+    {
+        await LargeLogFixtures.PrepareAsync(args[1], args.Length == 3 ? args[2] : null, ct);
+        return 0;
+    }
+    if (args.Length == 2 && args[0] == "verify-large")
+    {
+        await LargeLogFixtures.VerifyAsync(await LargeLogFixtures.ReadAsync(args[1], ct), true, ct);
+        return 0;
+    }
+    if (args.Length == 3 && args[0] == "large-scan")
+    {
+        await LargeLogComponentMeasurement.RunAsync(args[1], args[2], ct);
+        return 0;
+    }
     if (args.Length == 3 && args[0] == "prepare" && args[2] is "local" or "unc")
     {
         var prepared = await FixtureStore.PrepareAsync(Path.GetFullPath(args[1]), args[2] == "unc", ct);

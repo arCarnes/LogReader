@@ -1,10 +1,50 @@
 namespace LogReader.Core.Tests;
 
 using LogReader.Core.Tests.UncPerformance;
+using LogReader.Core;
+using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
+using LogReader.Infrastructure.Services;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 
 public sealed class UncPerformanceFixtureTests
 {
+    [Theory]
+    [InlineData(FileEncoding.Utf8)]
+    [InlineData(FileEncoding.Utf16)]
+    public async Task LargeLogRecipe_PreservesOffsetsAndFullDumpsAcrossInteractiveTurns(FileEncoding encoding)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "WeezTail-large-fixture-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = Path.Combine(root, "fixture.log");
+            const int length = 8 * LargeLogFixtures.MiB;
+            var expected = LargeLogFixtures.Generate(path, length, encoding, default);
+            using var scope = AppPaths.BeginTestScope(rootPath: root, localCacheDirectory: Path.Combine(root, "Cache"));
+            var reader = new ChunkedLogReaderService();
+            await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, encoding, default);
+            while (!await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes, () => false, default))
+                await build.SuspendAsync();
+            using var index = build.TakeCompletedIndex();
+            Assert.Equal(length, index.FileSize);
+            Assert.Equal(expected.Lines, index.LineCount);
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var bytes = new byte[sizeof(long)];
+            for (var line = 0; line < index.LineCount; line++)
+            {
+                BinaryPrimitives.WriteInt64LittleEndian(bytes, index.LineOffsets[line]);
+                digest.AppendData(bytes);
+            }
+            Assert.Equal(expected.OffsetDigest, Convert.ToHexString(digest.GetHashAndReset()));
+            foreach (var line in expected.WitnessLines)
+                Assert.Equal(LargeLogFixtures.Dump, await reader.ReadLineAsync(path, index, line, encoding));
+            Assert.Equal("unfinished final property", await reader.ReadLineAsync(path, index, index.LineCount - 1, encoding));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(@"\\mint-serv\Plex Media\Test\file.log")]
     [InlineData(@"\\MINT-SERV\plex media\test\child\file.log")]

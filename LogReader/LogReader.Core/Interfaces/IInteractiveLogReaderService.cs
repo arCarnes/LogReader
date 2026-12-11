@@ -18,6 +18,9 @@ internal interface IInteractiveIndexBuild : IAsyncDisposable
 
     ValueTask<bool> AdvanceAsync(int maximumBytes, Func<bool> shouldYield, CancellationToken ct);
 
+    ValueTask<bool> AdvanceAsync(int maximumBytes, Func<bool> shouldYield, Func<bool> canReadLargeBlocks, CancellationToken ct)
+        => AdvanceAsync(maximumBytes, shouldYield, ct);
+
     ValueTask SuspendAsync();
 
     LineIndex TakeCompletedIndex();

@@ -17,7 +17,7 @@ using LogReader.Core.Tests.UncPerformance;
 using LogReader.Infrastructure.Repositories;
 using LogReader.Infrastructure.Services;
 
-internal static class UiWorkflowMeasurements
+internal static partial class UiWorkflowMeasurements
 {
     internal static string Stage { get; private set; } = "setup";
     internal sealed record Sample(string Fixture, string Operation, int Files, long SourceBytes,
