@@ -35,11 +35,11 @@ public sealed class DashboardLoadIndicator : Grid
         IsHitTestVisible = false;
         _spinner = new Ellipse
         {
-            Width = 10, Height = 10, StrokeThickness = 1.5,
-            StrokeDashArray = new DoubleCollection { 2, 5 }, RenderTransform = _rotation,
-            RenderTransformOrigin = new Point(.5, .5), Visibility = Visibility.Hidden
+            Width = 12, Height = 12, StrokeThickness = 2,
+            StrokeDashArray = new DoubleCollection { 11, 16 }, StrokeDashCap = PenLineCap.Round,
+            RenderTransform = _rotation, RenderTransformOrigin = new Point(.5, .5), Visibility = Visibility.Hidden
         };
-        _spinner.SetResourceReference(Shape.StrokeProperty, "AppFocusBorderBrush");
+        _spinner.SetResourceReference(Shape.StrokeProperty, "AppTextBrush");
         Children.Add(_spinner);
         Loaded += (_, _) =>
         {

@@ -214,9 +214,13 @@ public partial class MainViewModel
         if (e.PropertyName == nameof(LogTabViewModel.ViewportRefreshToken))
             ClearDashboardMemberBatchSelection();
 
-        if (e.PropertyName is nameof(LogTabViewModel.HasLoadError) or nameof(LogTabViewModel.TotalLines) or
-            nameof(LogTabViewModel.FileSizeBytes) or
-            nameof(LogTabViewModel.LastModifiedLocal))
+        if (e.PropertyName == nameof(LogTabViewModel.FileSizeBytes))
+        {
+            _dashboardActivation.UpdateMemberFileSize(tab);
+            OnPropertyChanged(nameof(AdHocMemberFiles));
+        }
+        else if (e.PropertyName is nameof(LogTabViewModel.FileId) or
+            nameof(LogTabViewModel.HasLoadError))
         {
             OnPropertyChanged(nameof(AdHocMemberFiles));
             var request = new TabMemberRefreshRequest(
