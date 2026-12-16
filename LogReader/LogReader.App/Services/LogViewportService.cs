@@ -15,10 +15,11 @@ internal sealed class LogViewportService
         Superseded
     }
     internal readonly record struct TailAppendResult(TailAppendOutcome Outcome, long RequestVersion);
-    private const int InPlaceScrollShiftThreshold = 8;
+    internal const int InPlaceScrollShiftThreshold = 8;
     private readonly record struct FilteredViewportReadBatch(int StartLineNumber, int Count);
     private readonly record struct VisibleLineSnapshot(int LineNumber, string Text, string? HighlightColor, string? TextColor);
-    private sealed record PreparedViewport(int StartLine, int LineCount, IReadOnlyList<LogLineViewModel> VisibleLines);
+    private sealed record PreparedViewport(int StartLine, int LineCount, IReadOnlyList<LogLineViewModel> VisibleLines,
+        int DisplayShift = 0);
     private readonly record struct ViewportRequestSnapshot(
         int ClampedStartLine,
         int Count,
@@ -177,7 +178,7 @@ internal sealed class LogViewportService
 
     public async Task<bool> LoadViewportAsync(int startLine, int count, CancellationToken ct = default,
         LogTabViewModel.AutomaticViewportGuard? automaticGuard = null, long? expectedRequestVersion = null,
-        bool forceFullRead = false)
+        bool forceFullRead = false, bool preserveOverlap = false)
     {
         if (_owner.IsShutdownOrDisposed)
             return false;
@@ -187,11 +188,11 @@ internal sealed class LogViewportService
         if (snapshot == null)
             return false;
 
-        return await LoadViewportRequestAsync(snapshot.Value, ct, automaticGuard).ConfigureAwait(false);
+        return await LoadViewportRequestAsync(snapshot.Value, ct, automaticGuard, preserveOverlap).ConfigureAwait(false);
     }
 
     private async Task<bool> LoadViewportRequestAsync(ViewportRequestSnapshot snapshot, CancellationToken ct,
-        LogTabViewModel.AutomaticViewportGuard? automaticGuard)
+        LogTabViewModel.AutomaticViewportGuard? automaticGuard, bool preserveOverlap = false)
     {
         try
         {
@@ -207,7 +208,7 @@ internal sealed class LogViewportService
 
                 return (
                     Canceled: false,
-                    Applied: ApplyPreparedViewport(snapshot.RequestVersion, preparedViewport, automaticGuard));
+                    Applied: ApplyPreparedViewport(snapshot.RequestVersion, preparedViewport, automaticGuard, preserveOverlap));
             }).ConfigureAwait(false);
 
             if (applyResult.Canceled)
@@ -264,7 +265,8 @@ internal sealed class LogViewportService
                 var viewportApplied = await LoadViewportAsync(
                     startLine,
                     ViewportLineCount,
-                    navigationCts.Token).ConfigureAwait(false);
+                    navigationCts.Token,
+                    preserveOverlap: true).ConfigureAwait(false);
                 if (!viewportApplied)
                     return false;
             }
@@ -651,7 +653,7 @@ internal sealed class LogViewportService
                 nextVisibleLines.Add(ToViewModel(snapshot.VisibleLines[i]));
         }
 
-        return new PreparedViewport(snapshot.ClampedStartLine, snapshot.Count, nextVisibleLines);
+        return new PreparedViewport(snapshot.ClampedStartLine, snapshot.Count, nextVisibleLines, delta);
 
         static bool countIsInvalid(ViewportRequestSnapshot localSnapshot)
             => localSnapshot.Count <= 0 || localSnapshot.VisibleLines.Count != localSnapshot.Count;
@@ -722,8 +724,9 @@ internal sealed class LogViewportService
                 nextVisibleLines.Add(ToViewModel(snapshot.VisibleLines[i]));
         }
 
-        return nextVisibleLines.Count == targetVisibleCount
-            ? new PreparedViewport(snapshot.ClampedStartLine, snapshot.Count, nextVisibleLines)
+        return nextVisibleLines.Count == targetVisibleCount &&
+            nextVisibleLines.Select(line => line.LineNumber).SequenceEqual(targetLineNumbers)
+            ? new PreparedViewport(snapshot.ClampedStartLine, snapshot.Count, nextVisibleLines, delta)
             : null;
     }
 
@@ -751,7 +754,7 @@ internal sealed class LogViewportService
             .ToList();
 
     private bool ApplyPreparedViewport(long requestVersion, PreparedViewport preparedViewport,
-        LogTabViewModel.AutomaticViewportGuard? automaticGuard = null)
+        LogTabViewModel.AutomaticViewportGuard? automaticGuard = null, bool preserveOverlap = false)
     {
         if (!_owner.IsAutomaticViewportGuardValid(automaticGuard) || !IsCurrentViewportRequest(requestVersion))
             return false;
@@ -759,7 +762,7 @@ internal sealed class LogViewportService
         _viewportStartLine = preparedViewport.StartLine;
         Volatile.Write(ref _appliedViewportLineCount, preparedViewport.LineCount);
         Interlocked.CompareExchange(ref _requestedViewportLineCount, 0, preparedViewport.LineCount);
-        _owner.ApplyVisibleLines(preparedViewport.VisibleLines);
+        _owner.ApplyVisibleLines(preparedViewport.VisibleLines, preserveOverlap ? preparedViewport.DisplayShift : 0);
         SetScrollPosition(preparedViewport.StartLine);
         return true;
     }

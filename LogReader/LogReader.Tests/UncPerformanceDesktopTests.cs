@@ -56,10 +56,11 @@ public sealed class UncPerformanceDesktopTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
     [Trait("Category", "InteractiveDesktop")]
-    public async Task LargeLogWindow_PublishesPreviewAndPreservesFullDump(bool contend)
+    public async Task LargeLogWindow_PublishesPreviewAndPreservesFullDump(bool contend, bool indexDuringScroll)
     {
         InteractiveDesktop.RequireAvailable();
         var root = Path.Combine(Path.GetTempPath(), "WeezTail-large-ui-" + Guid.NewGuid().ToString("N"));
@@ -68,7 +69,7 @@ public sealed class UncPerformanceDesktopTests
         try
         {
             var fixtures = new List<LargeLogFile>();
-            for (var i = 0; i < (contend ? 3 : 1); i++)
+            for (var i = 0; i < (contend ? 3 : indexDuringScroll ? 2 : 1); i++)
             {
                 var label = $"long-dumps-{i}";
                 var path = Path.Combine(root, label + ".log");
@@ -77,13 +78,25 @@ public sealed class UncPerformanceDesktopTests
                 fixtures.Add(new LargeLogFile(file, null, expected.Lines, expected.OffsetDigest, expected.DenseStart,
                     expected.WitnessLines));
             }
-            var samples = await UiWorkflowMeasurements.RunLargeScopeAsync("local-smoke", fixtures.ToArray(), false, contend,
-                Path.Combine(root, "State"), default, holdIndexForPreview: true);
+            var inputs = indexDuringScroll ? [fixtures[0]] : fixtures.ToArray();
+            var samples = await UiWorkflowMeasurements.RunLargeScopeAsync("local-smoke", inputs, false, contend,
+                Path.Combine(root, "State"), default, holdIndexForPreview: true, measureScrollSteps: !contend,
+                concurrentIndexInput: indexDuringScroll ? fixtures[1] : null);
             drained = true;
-            Assert.Equal(fixtures.Sum(fixture => (long)fixture.Lines), samples.Single(sample => sample.Operation == "dashboard-load").Units);
+            Assert.Equal(inputs.Sum(fixture => (long)fixture.Lines), samples.Single(sample => sample.Operation == "dashboard-load").Units);
             Assert.Equal("preview", samples.Single(sample => sample.Operation == "raw-preview").PublicationKind);
             if (!contend)
                 Assert.True(samples.Single(sample => sample.Operation == "scroll-dump").Units > 0);
+            if (indexDuringScroll)
+            {
+                foreach (var operation in new[] { "scroll-short", "scroll-dump", "render-scroll-short", "render-scroll-dump" })
+                {
+                    var sample = samples.Single(sample => sample.Operation == operation);
+                    Assert.InRange(Assert.IsType<double>(sample.BackgroundIndexOverlapMilliseconds), 0, sample.Milliseconds);
+                }
+                foreach (var operation in new[] { "page-down", "page-up", "render-page-down", "render-page-up" })
+                    Assert.Equal(0d, samples.Single(sample => sample.Operation == operation).BackgroundIndexOverlapMilliseconds);
+            }
         }
         finally { if (drained) Directory.Delete(root, true); }
     }

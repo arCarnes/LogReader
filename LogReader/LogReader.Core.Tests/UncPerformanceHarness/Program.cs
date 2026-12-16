@@ -17,14 +17,20 @@ try
     var ct = cancellation.Token;
     if (Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyConfigurationAttribute>()?.Configuration != "Release")
         throw new InvalidOperationException("Measurements require a Release build.");
+    if (args.Length == 2 && args[0] == "index-batches")
+    {
+        await IndexBatchMeasurements.RunAsync(args[1], ct);
+        return 0;
+    }
     if (args.Length == 4 && args[0] == "mcp-sample")
     {
         await McpWorkflowMeasurements.RunAsync(args[1], args[2], args[3], ct);
         return 0;
     }
-    if (args.Length is 2 or 3 && args[0] == "prepare-large")
+    if (args.Length is 2 or 3 && args[0] is "prepare-large" or "prepare-large-utf16")
     {
-        await LargeLogFixtures.PrepareAsync(args[1], args.Length == 3 ? args[2] : null, ct);
+        await LargeLogFixtures.PrepareAsync(args[1], args.Length == 3 ? args[2] : null, ct,
+            utf16Only: args[0] == "prepare-large-utf16");
         return 0;
     }
     if (args.Length == 2 && args[0] == "verify-large")
@@ -48,7 +54,7 @@ try
         return 0;
     }
     if (args.Length != 3 || args[0] != "sample")
-        throw new ArgumentException("Usage: prepare <new-local-fixture-directory> <local|unc> OR sample <private-manifest> <new-local-report>");
+        throw new ArgumentException("Usage: prepare <new-local-fixture-directory> <local|unc> OR sample <private-manifest> <new-local-report> OR index-batches <new-local-report>");
 
     var manifestPath = Path.GetFullPath(args[1]);
     var output = Path.GetFullPath(args[2]);

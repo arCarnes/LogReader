@@ -2,6 +2,7 @@ namespace LogReader.App.ViewModels;
 
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.ExceptionServices;
 using System.Windows;
@@ -16,6 +17,7 @@ using LogReader.Core.Models;
 public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessionClient
 {
     private const int ScrollPositionViewportRefreshIntervalMs = 33;
+    private const int SmallScrollPositionViewportRefreshIntervalMs = 16;
     private const int WarmSessionResumePollingMs = 250;
 
     public sealed partial class EncodingOptionItem : ObservableObject
@@ -40,7 +42,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     private int _viewportRefreshToken;
     private int? _queuedScrollPositionRefreshStartLine;
     private TaskCompletionSource? _scrollPositionRefreshDrainCompletion;
-    private DateTime _lastScrollPositionViewportRefreshUtc = DateTime.MinValue;
+    private long _lastScrollPositionViewportRefreshStart;
+    private bool _lastScrollWasSmall;
     private FileSessionLease _sessionLease;
     private FileSession _session;
     private long _filterMutationVersion;
@@ -520,13 +523,11 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                         return;
                     }
 
-                    var elapsedSinceLastRefresh = DateTime.UtcNow - _lastScrollPositionViewportRefreshUtc;
-                    refreshDelay = TimeSpan.FromMilliseconds(ScrollPositionViewportRefreshIntervalMs) -
-                                   elapsedSinceLastRefresh;
+                    refreshDelay = GetScrollRefreshDelay(_queuedScrollPositionRefreshStartLine.Value);
                 }
 
                 if (refreshDelay > TimeSpan.Zero)
-                    await Task.Delay(refreshDelay).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, refreshDelay.TotalMilliseconds))).ConfigureAwait(false);
 
                 Task? navigationTask = null;
                 await InvokeOnUiAsync(() =>
@@ -541,7 +542,13 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                         }
 
                         var startLine = _queuedScrollPositionRefreshStartLine.Value;
+                        // The target can change while the dispatcher or timer is pending.
+                        if (GetScrollRefreshDelay(startLine) > TimeSpan.Zero)
+                            return;
+
                         _queuedScrollPositionRefreshStartLine = null;
+                        _lastScrollWasSmall = IsSmallScroll(startLine);
+                        _lastScrollPositionViewportRefreshStart = Stopwatch.GetTimestamp();
                         navigationTask = _viewportService.ScrollToLineAsync(startLine);
                     }
                 }).ConfigureAwait(false);
@@ -550,7 +557,6 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                     continue;
 
                 await navigationTask.ConfigureAwait(false);
-                _lastScrollPositionViewportRefreshUtc = DateTime.UtcNow;
             }
         }
         catch (Exception ex)
@@ -566,6 +572,19 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
             completion.TrySetException(ex);
         }
+    }
+
+    private bool IsSmallScroll(int startLine)
+        => Math.Abs(startLine - ViewportStartLine) <= LogViewportService.InPlaceScrollShiftThreshold;
+
+    private TimeSpan GetScrollRefreshDelay(int startLine)
+    {
+        if (_lastScrollPositionViewportRefreshStart == 0)
+            return TimeSpan.Zero;
+
+        var interval = IsSmallScroll(startLine) ? SmallScrollPositionViewportRefreshIntervalMs
+            : _lastScrollWasSmall ? 0 : ScrollPositionViewportRefreshIntervalMs;
+        return TimeSpan.FromMilliseconds(interval) - Stopwatch.GetElapsedTime(_lastScrollPositionViewportRefreshStart);
     }
 
     [RelayCommand(CanExecute = nameof(CanNavigateIndexedContent))]
@@ -1158,8 +1177,44 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         return GetDisplayLineNumberAt(currentDisplayIndex.Value + Math.Sign(direction));
     }
 
-    internal void ApplyVisibleLines(IReadOnlyList<LogLineViewModel> nextVisibleLines)
-        => MutateVisibleLines(() => _visibleLines.ReplaceAll(nextVisibleLines));
+    internal void ApplyVisibleLines(IReadOnlyList<LogLineViewModel> nextVisibleLines, int displayShift = 0)
+    {
+        var previousStart = Math.Max(0, displayShift);
+        var nextStart = Math.Max(0, -displayShift);
+        var overlap = Math.Min(_visibleLines.Count - previousStart, nextVisibleLines.Count - nextStart);
+        if (displayShift == 0 || overlap <= 0 || !MatchesOverlap())
+        {
+            MutateVisibleLines(() => _visibleLines.ReplaceAll(nextVisibleLines));
+            return;
+        }
+
+        MutateVisibleLines(() =>
+        {
+            for (var i = 0; i < previousStart; i++)
+                _visibleLines.RemoveAt(0);
+            while (_visibleLines.Count > overlap)
+                _visibleLines.RemoveAt(_visibleLines.Count - 1);
+
+            for (var i = 0; i < nextStart; i++)
+                _visibleLines.Insert(i, nextVisibleLines[i]);
+            for (var i = nextStart + overlap; i < nextVisibleLines.Count; i++)
+                _visibleLines.Add(nextVisibleLines[i]);
+        });
+
+        bool MatchesOverlap()
+        {
+            for (var i = 0; i < overlap; i++)
+            {
+                var current = _visibleLines[previousStart + i];
+                var next = nextVisibleLines[nextStart + i];
+                if (current.LineNumber != next.LineNumber || current.Text != next.Text ||
+                    current.HighlightColor != next.HighlightColor || current.TextColor != next.TextColor)
+                    return false;
+            }
+
+            return true;
+        }
+    }
 
     internal Task<IReadOnlyList<string>> ReadLinesOffUiAsync(
         LineIndex lineIndex,

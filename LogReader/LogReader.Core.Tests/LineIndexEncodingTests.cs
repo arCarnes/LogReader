@@ -469,6 +469,78 @@ public class LineIndexEncodingTests : IAsyncLifetime
         Assert.Same(updated, unchanged);
     }
 
+    [Theory]
+    [InlineData(FileEncoding.Utf8)]
+    [InlineData(FileEncoding.Ansi)]
+    public void ScanNewlines_ByteEncoding_SkipsContentAndPreservesSplitDelimiters(FileEncoding encoding)
+    {
+        const long start = (long)int.MaxValue + 4097;
+        using var offsets = new MappedLineOffsets();
+        var state = new ChunkedLogReaderService.NewlineScanState();
+
+        var block = new byte[64 * 1024];
+        Array.Fill(block, (byte)'x');
+        block[0] = 0xC3;
+        block[1] = 0xA9;
+        block[^1] = (byte)'\r';
+        ChunkedLogReaderService.ScanNewlines(block, block.Length, encoding, start, offsets, ref state);
+        Assert.Equal(0, offsets.Count);
+        Assert.True(state.HasPendingCarriageReturn);
+
+        var secondStart = start + block.Length;
+        var remainder = Encoding.ASCII.GetBytes("\n\r\r" + new string('p', 10_000) + "\n\r\n");
+        ChunkedLogReaderService.ScanNewlines(remainder, remainder.Length - 2, encoding, secondStart, offsets, ref state);
+        Assert.Equal(new[] { secondStart + 1, secondStart + 2, secondStart + 3, secondStart + 10_004 },
+            Enumerable.Range(0, offsets.Count).Select(i => offsets[i]));
+        Assert.False(state.HasPendingCarriageReturn);
+
+        var unterminated = new byte[1024 * 1024];
+        Array.Fill(unterminated, (byte)'z');
+        ChunkedLogReaderService.ScanNewlines(unterminated, unterminated.Length, encoding, secondStart + 10_004,
+            offsets, ref state);
+        Assert.Equal(4, offsets.Count);
+    }
+
+    [Theory]
+    [InlineData(FileEncoding.Utf16)]
+    [InlineData(FileEncoding.Utf16Be)]
+    public void ScanNewlines_Utf16_MatchesOnlyAtCodeUnitBoundaries(FileEncoding encoding)
+    {
+        const long start = (long)int.MaxValue + 4097;
+        var encoder = new UnicodeEncoding(bigEndian: encoding == FileEncoding.Utf16Be, byteOrderMark: false);
+        using var offsets = new MappedLineOffsets();
+        var state = new ChunkedLogReaderService.NewlineScanState();
+
+        var prefix = new string('x', 32_764) + "\u0A41\u410D\u0D0A";
+        var dump = new string('p', 10_000);
+        var data = encoder.GetBytes(prefix + "\r\n\r" + dump + "\r\r\nlast");
+        var position = 0;
+        ScanPart(65_535); // First byte of CR.
+        Assert.True(state.HasPendingByte);
+        Assert.Equal(0, offsets.Count);
+        ScanPart(1); // Second byte of CR.
+        Assert.True(state.HasPendingCarriageReturn);
+        ScanPart(3); // LF and the first byte of a lone CR.
+        Assert.Equal(1, offsets.Count);
+        ScanPart(data.Length - position);
+
+        var expected = new[] { prefix.Length + 2, prefix.Length + 3, prefix.Length + dump.Length + 4,
+            prefix.Length + dump.Length + 6 };
+        Assert.Equal(expected.Select(characters => start + characters * 2),
+            Enumerable.Range(0, offsets.Count).Select(i => offsets[i]));
+        Assert.False(state.HasPendingByte);
+        Assert.False(state.HasPendingCarriageReturn);
+
+        void ScanPart(int length)
+        {
+            var buffer = new byte[length + 2];
+            data.AsSpan(position, length).CopyTo(buffer);
+            encoder.GetBytes("\n", buffer.AsSpan(length));
+            ChunkedLogReaderService.ScanNewlines(buffer, length, encoding, start + position, offsets, ref state);
+            position += length;
+        }
+    }
+
     [Fact]
     public void ScanNewlines_Utf16_CarriesSplitNewlineCodeUnit()
     {

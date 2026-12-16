@@ -13,6 +13,7 @@ public sealed class UncPerformanceFixtureTests
     [Theory]
     [InlineData(FileEncoding.Utf8)]
     [InlineData(FileEncoding.Utf16)]
+    [InlineData(FileEncoding.Utf16Be)]
     public async Task LargeLogRecipe_PreservesOffsetsAndFullDumpsAcrossInteractiveTurns(FileEncoding encoding)
     {
         var root = Path.Combine(Path.GetTempPath(), "WeezTail-large-fixture-" + Guid.NewGuid().ToString("N"));
@@ -39,7 +40,14 @@ public sealed class UncPerformanceFixtureTests
             }
             Assert.Equal(expected.OffsetDigest, Convert.ToHexString(digest.GetHashAndReset()));
             foreach (var line in expected.WitnessLines)
-                Assert.Equal(LargeLogFixtures.Dump, await reader.ReadLineAsync(path, index, line, encoding));
+                Assert.Equal(LargeLogFixtures.GetDump(line), await reader.ReadLineAsync(path, index, line, encoding));
+            var denseRows = await reader.ReadLinesAsync(path, index, expected.DenseStart, 110, encoding);
+            Assert.Equal(110, denseRows.Count);
+            Assert.Equal(denseRows.Count, denseRows.Distinct().Count());
+            Assert.Equal(denseRows, Enumerable.Range(expected.DenseStart, denseRows.Count).Select(line => LargeLogFixtures.GetDump(line)));
+            var shortRows = await reader.ReadLinesAsync(path, index, 30, 30, encoding);
+            Assert.Equal(30, shortRows.Count);
+            Assert.Equal(shortRows.Count, shortRows.Distinct().Count());
             Assert.Equal("unfinished final property", await reader.ReadLineAsync(path, index, index.LineCount - 1, encoding));
         }
         finally { Directory.Delete(root, true); }

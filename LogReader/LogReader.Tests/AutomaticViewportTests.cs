@@ -87,6 +87,120 @@ public class AutomaticViewportTests
         => new("race", @"C:\test\race.log", reader, new StubFileTailService(), new StubEncodingDetectionService(),
             new AppSettings(), false, null, FileEncoding.Auto, null, TestUiDispatcher.Current, viewportCapacity: capacity);
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(-1)]
+    [InlineData(-3)]
+    [InlineData(-8)]
+    [InlineData(-9)]
+    [InlineData(3, true)]
+    [InlineData(-3, true)]
+    public async Task Scroll_PreservesOnlyOverlappingRowsWithinShiftLimit(int delta, bool filtered = false)
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            const int start = 40;
+            var capacity = new LogViewportCapacity();
+            capacity.UpdateLineCount(33);
+            var reader = new ControlledReader();
+            using var tab = CreateTab(reader, capacity);
+            await tab.LoadAsync();
+            if (filtered)
+                await tab.ApplyFilterAsync(Enumerable.Range(1, 100).Select(line => line * 2).ToArray(), "matches");
+            tab.AutoScrollEnabled = false;
+            await tab.RequestScrollTo(start);
+            var before = tab.VisibleLines.ToDictionary(row => row.LineNumber);
+            var selected = tab.VisibleLines[15].LineNumber;
+            tab.SelectSingleLine(selected);
+            reader.ReadRequests.Clear();
+
+            var changes = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+            tab.VisibleLines.CollectionChanged += (_, e) => changes.Add(e.Action);
+            await tab.RequestScrollTo(start + delta);
+
+            var multiplier = filtered ? 2 : 1;
+            Assert.Equal(Enumerable.Range(start + delta + 1, 33).Select(line => line * multiplier),
+                tab.VisibleLines.Select(row => row.LineNumber));
+            Assert.Equal(selected, Assert.Single(tab.SelectedLineNumbers));
+            var reused = tab.VisibleLines.Count(row => before.TryGetValue(row.LineNumber, out var original) &&
+                ReferenceEquals(row, original));
+            if (Math.Abs(delta) <= 8)
+            {
+                var enteringStart = delta > 0 ? start + 33 : start + delta;
+                if (filtered)
+                {
+                    Assert.Equal(Enumerable.Range(enteringStart + 1, Math.Abs(delta)).Select(line => (line * 2 - 1, 1)),
+                        reader.ReadRequests);
+                }
+                else
+                {
+                    Assert.Equal((enteringStart, Math.Abs(delta)), Assert.Single(reader.ReadRequests));
+                }
+                Assert.Equal(33 - Math.Abs(delta), reused);
+                Assert.Equal(2 * Math.Abs(delta), changes.Count);
+                Assert.DoesNotContain(System.Collections.Specialized.NotifyCollectionChangedAction.Reset, changes);
+            }
+            else
+            {
+                Assert.Equal((start + delta, 33), Assert.Single(reader.ReadRequests));
+                Assert.Equal(0, reused);
+            }
+        });
+    }
+
+    [Fact]
+    public async Task ViewportLoad_RetainsResetNotificationForNonScrollUpdates()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var reader = new ControlledReader();
+            using var tab = CreateTab(reader);
+            await tab.LoadAsync();
+            await tab.LoadViewportAsync(20, 33);
+
+            var changes = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+            tab.VisibleLines.CollectionChanged += (_, e) => changes.Add(e.Action);
+            await tab.LoadViewportAsync(23, 33);
+
+            Assert.Equal(24, tab.VisibleLines[0].LineNumber);
+            Assert.Equal(System.Collections.Specialized.NotifyCollectionChangedAction.Reset, Assert.Single(changes));
+        });
+    }
+
+    [Fact]
+    public async Task ScrollReversal_CancelsAnInFlightReadAndAppliesTheLatestTarget()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var reader = new ControlledReader();
+            using var tab = CreateTab(reader);
+            await tab.LoadAsync();
+            tab.AutoScrollEnabled = false;
+            await tab.RequestScrollTo(20);
+            var gate = reader.BlockNextRead();
+            var first = tab.RequestScrollTo(23);
+            Task latest = Task.CompletedTask;
+            try
+            {
+                await gate.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                latest = tab.RequestScrollTo(17);
+                await gate.Canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await latest.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(17, tab.ViewportStartLine);
+                Assert.Equal(17, tab.ScrollPosition);
+                Assert.Equal(18, tab.VisibleLines[0].LineNumber);
+            }
+            finally
+            {
+                gate.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(first, latest));
+            }
+        });
+    }
+
     private sealed class TrackingUiDispatcher : IUiDispatcher
     {
         public Task? LastAsyncInvocation { get; private set; }

@@ -64,26 +64,7 @@ public sealed class MappedLineOffsetsTests : IDisposable
                 if (++mappingCalls == 2)
                     throw new IOException("expanded mapping failed");
 
-                var stream = new FileStream(
-                    path,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
-                try
-                {
-                    return MemoryMappedFile.CreateFromFile(
-                        stream,
-                        mapName: null,
-                        length,
-                        MemoryMappedFileAccess.Read,
-                        HandleInheritability.None,
-                        leaveOpen: false);
-                }
-                catch
-                {
-                    stream.Dispose();
-                    throw;
-                }
+                return CreateMapping(path, length);
             },
             static (mapping, length) => mapping.CreateViewAccessor(
                 0,
@@ -113,6 +94,52 @@ public sealed class MappedLineOffsetsTests : IDisposable
         Assert.Equal(MappedLineOffsets.OverflowFlushThreshold + 3, offsets.Count);
         Assert.Equal(10_000, offsets[^2]);
         Assert.Equal(10_001, offsets[^1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompleteBuild_FailedFinalRemapPreservesBatchUntilRetry(bool failAccessor)
+    {
+        const int batch = MappedLineOffsets.InitialBuildFlushThreshold;
+        var calls = 0;
+        using var offsets = new MappedLineOffsets(
+            (path, length) =>
+            {
+                if (++calls == 2 && !failAccessor)
+                    throw new IOException("Final mapping failed.");
+                return CreateMapping(path, length);
+            },
+            (mapping, length) => calls == 2 && failAccessor
+                ? throw new IOException("Final accessor failed.")
+                : mapping.CreateViewAccessor(0, length, MemoryMappedFileAccess.Read),
+            spillDuringBuild: true);
+        for (var i = 0; i < batch + 12; i++)
+            offsets.Add(10L * i);
+
+        Assert.Throws<IOException>(offsets.CompleteBuild);
+        Assert.Equal(batch + 12, offsets.Count);
+        Assert.Equal(10L * (batch - 1), offsets[batch - 1]);
+        Assert.Equal(10L * (batch + 11), offsets[^1]);
+        offsets.CompleteBuild();
+        Assert.Equal(3, calls);
+        Assert.Throws<InvalidOperationException>(() => offsets[batch] = 42);
+        Assert.Equal(10L * (batch + 11), offsets[^1]);
+    }
+
+    private static MemoryMappedFile CreateMapping(string path, long length)
+    {
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        try
+        {
+            return MemoryMappedFile.CreateFromFile(stream, null, length, MemoryMappedFileAccess.Read,
+                HandleInheritability.None, leaveOpen: false);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()

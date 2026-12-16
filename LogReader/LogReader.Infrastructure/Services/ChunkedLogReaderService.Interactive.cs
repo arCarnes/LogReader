@@ -171,9 +171,9 @@ public partial class ChunkedLogReaderService
                 await ResumeAsync(ct).ConfigureAwait(false);
                 _diagnostics?.Record(InteractiveIndexOperation.ResumeValidation, turnStarted);
                 var scanned = 0;
-                // Only rent for an eligible turn. Recheck before each read so newly queued work
+                // Rent only if the turn can use a larger buffer. Recheck before each read so newly queued work
                 // can shrink the next block without changing the turn or its checkpoint.
-                if (_position < _extent && maximumBytes > BufferSize && canReadLargeBlocks?.Invoke() == true)
+                if (Math.Min(_extent - _position, maximumBytes) > BufferSize && canReadLargeBlocks?.Invoke() == true)
                     rented = ArrayPool<byte>.Shared.Rent(LargeReadBufferSize);
                 var buffer = rented ?? _buffer;
                 while (_position < _extent && scanned < maximumBytes)
@@ -220,8 +220,7 @@ public partial class ChunkedLogReaderService
             _index.FileSize = _position;
             _index.LastWriteTimeUtc = ResolveStableSnapshotTimestamp(_initialWriteTime,
                 _owner.GetLastWriteTimeUtcOrDefault(_stream));
-            if (!_index.LineOffsets.IsFrozen)
-                _index.LineOffsets.Freeze();
+            _index.LineOffsets.CompleteBuild();
             _complete = true;
             await SuspendAsync().ConfigureAwait(false);
             return true;
