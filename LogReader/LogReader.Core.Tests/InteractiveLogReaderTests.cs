@@ -138,46 +138,28 @@ public sealed class InteractiveLogReaderTests : IDisposable
     }
 
     [Theory]
-    [InlineData(FileEncoding.Utf8, true)]
-    [InlineData(FileEncoding.Utf16, true)]
-    [InlineData(FileEncoding.Utf8, false)]
-    [InlineData(FileEncoding.Utf16, false)]
-    public async Task InteractiveIndex_SameSizeRewriteOutsideEvidence_RestartsWithCurrentOffsets(FileEncoding encoding, bool suspend)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InteractiveIndex_ChangingTimestampWithStableContentDoesNotRestart(bool suspend)
     {
-        var path = await WriteAsync(new string('x', 100000), encoding);
-        var reader = new ChunkedLogReaderService();
-        await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, encoding, default);
+        var path = await WriteAsync(new string('x', 200000) + "\nlast", FileEncoding.Utf8);
+        var timestamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var reader = new ChunkedLogReaderService(_ => timestamp);
+        await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
         Assert.False(await build.AdvanceAsync(65536, () => false, default));
-        if (suspend)
-            await build.SuspendAsync();
-        FileGenerationToken generation;
-        using (var original = File.OpenRead(path))
-            generation = FileGenerationTokenProvider.Capture(original);
-        Assert.True(generation.IsKnown);
-        var originalBytes = await File.ReadAllBytesAsync(path);
-        var bytes = (byte[])originalBytes.Clone();
-        var newline = EncodingHelper.GetEncoding(encoding).GetBytes("\n");
-        newline.CopyTo(bytes, 1000);
-        var priorWrite = File.GetLastWriteTimeUtc(path);
-        await File.WriteAllBytesAsync(path, bytes);
-        File.SetLastWriteTimeUtc(path, priorWrite.AddSeconds(2));
-        using (var current = File.OpenRead(path))
-            Assert.Equal(generation, FileGenerationTokenProvider.Capture(current));
-        Assert.NotEqual(priorWrite, File.GetLastWriteTimeUtc(path));
-        Assert.Equal(originalBytes.Length, bytes.Length);
-        Assert.Equal(originalBytes.Take(64), bytes.Take(64));
-        Assert.Equal(originalBytes.Skip(65536 - 64).Take(64), bytes.Skip(65536 - 64).Take(64));
+        if (suspend) await build.SuspendAsync();
+        timestamp = timestamp.AddSeconds(1);
+        Assert.False(await build.AdvanceAsync(65536, () => false, default));
+        if (suspend) await build.SuspendAsync();
+        timestamp = timestamp.AddSeconds(1);
         while (!await build.AdvanceAsync(65536, () => false, default)) { }
         using var actual = build.TakeCompletedIndex();
-        using var expected = await reader.BuildIndexAsync(path, encoding);
-        Assert.Equal(2, build.Progress.Attempt);
-        Assert.Equal(2, expected.LineCount);
-        Assert.Equal(expected.LineCount, actual.LineCount);
+        using var expected = await reader.BuildIndexAsync(path, FileEncoding.Utf8);
+        Assert.Equal(1, build.Progress.Attempt);
         Assert.Equal(expected.FileSize, actual.FileSize);
+        Assert.Equal(expected.LineCount, actual.LineCount);
         for (var i = 0; i < expected.LineCount; i++)
             Assert.Equal(expected.LineOffsets[i], actual.LineOffsets[i]);
-        Assert.Equal(await reader.ReadLinesAsync(path, expected, 0, expected.LineCount, encoding),
-            await reader.ReadLinesAsync(path, actual, 0, actual.LineCount, encoding));
     }
 
     [Theory]
