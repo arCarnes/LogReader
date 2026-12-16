@@ -100,10 +100,7 @@ public partial class ChunkedLogReaderService
             var compatible = false;
             try
             {
-                // Unchanged samples cannot prove continuity after a same-size rewrite.
-                var sameSizeRewrite = length == _observedLength && _observedWriteTime != default &&
-                    writeTime != default && writeTime != _observedWriteTime;
-                compatible = !sameSizeRewrite && _index!.GenerationToken.IsKnown && token == _index.GenerationToken && length >= _extent &&
+                compatible = _index!.GenerationToken.IsKnown && token == _index.GenerationToken && length >= _extent &&
                     (_prefixCount > 0 || length == 0) &&
                     await MatchesEvidenceAsync(reopened, _prefix.AsMemory(0, _prefixCount), 0, ct).ConfigureAwait(false) &&
                     (_observedWriteTime != default && writeTime == _observedWriteTime && length == _observedLength ||
