@@ -1,5 +1,6 @@
 namespace LogReader.App.Services;
 
+using System.IO;
 using LogReader.Core;
 
 /// <summary>Shared admission for UI previews and index quanta across dashboard scopes.</summary>
@@ -36,12 +37,29 @@ internal sealed class DashboardLoadScheduler : IDisposable
         }
     }
 
-    public async Task<Lease> AcquireAsync(string path, Func<IReadOnlyList<string>> scopes, bool preview, CancellationToken ct)
+    internal static bool IsFixedLocalPath(string path, Func<string, DriveType>? getDriveType = null)
+    {
+        var (kind, root, _) = AdaptiveParallelismPolicy.GetTopology(path);
+        if (kind != ParallelismGroupKind.LocalRoot)
+            return false;
+
+        try
+        {
+            return (getDriveType?.Invoke(root) ?? new DriveInfo(root).DriveType) == DriveType.Fixed;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    public async Task<Lease> AcquireAsync(string path, Func<IReadOnlyList<string>> scopes, bool preview, CancellationToken ct,
+        bool allowLargeLocalReads = false)
     {
         ct.ThrowIfCancellationRequested();
         // A single request still uses the full four-worker UNC policy, independently of batch size.
         var plan = AdaptiveParallelismPolicy.CreatePlan(AdaptiveParallelismOperation.DashboardLoad, [path, path, path, path]);
-        var work = new Work(plan.Groups, scopes, preview, ct);
+        var work = new Work(plan.Groups, scopes, preview, ct, allowLargeLocalReads);
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -128,13 +146,13 @@ internal sealed class DashboardLoadScheduler : IDisposable
 
     private bool IsAtUncLimit(Work work) => work.UsesUnc && _activeUnc >= UncLimit;
 
-    private bool CanReadLargeUncBlocks(Work work)
+    private bool CanReadLargeBlocks(Work work)
     {
-        if (work.UncHostKey is not { } host || work.Preview)
+        if (work.LargeReadGroupKey is not { } group || work.Preview)
             return false;
 
         lock (_gate)
-            return !_disposed && !work.Token.IsCancellationRequested && _activeGroups.GetValueOrDefault(host) == 1 &&
+            return !_disposed && !work.Token.IsCancellationRequested && _activeGroups.GetValueOrDefault(group) == 1 &&
                 _pending.All(waiter => waiter.Token.IsCancellationRequested);
     }
 
@@ -174,15 +192,20 @@ internal sealed class DashboardLoadScheduler : IDisposable
 
     internal sealed class Work
     {
-        public Work(IReadOnlyList<ParallelismGroupPlan> groups, Func<IReadOnlyList<string>> scopes, bool preview, CancellationToken token)
+        public Work(IReadOnlyList<ParallelismGroupPlan> groups, Func<IReadOnlyList<string>> scopes, bool preview,
+            CancellationToken token, bool allowLargeLocalReads)
         {
             (Groups, Scopes, Preview, Token) = (groups, scopes, preview, token);
             UncHostKey = groups.FirstOrDefault(group => group.Kind == ParallelismGroupKind.UncHost)?.Key;
+            LargeReadGroupKey = UncHostKey;
+            if (allowLargeLocalReads && LargeReadGroupKey == null)
+                LargeReadGroupKey = groups.FirstOrDefault(group => group.Kind == ParallelismGroupKind.LocalRoot)?.Key;
         }
         public IReadOnlyList<ParallelismGroupPlan> Groups { get; }
         public Func<IReadOnlyList<string>> Scopes { get; }
         public bool Preview { get; }
         public string? UncHostKey { get; }
+        public string? LargeReadGroupKey { get; }
         public bool UsesUnc => UncHostKey != null;
         public CancellationToken Token { get; }
         public long Order { get; set; }
@@ -198,7 +221,7 @@ internal sealed class DashboardLoadScheduler : IDisposable
         internal Lease(DashboardLoadScheduler owner, Work work, bool background)
             => (_owner, _work, _background) = (owner, work, background);
         public bool ShouldYield() => _owner?.ShouldYield(_work, _background) ?? true;
-        internal bool CanReadLargeUncBlocks() => _owner?.CanReadLargeUncBlocks(_work) == true;
+        internal bool CanReadLargeBlocks() => _owner?.CanReadLargeBlocks(_work) == true;
         public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release(_work, _background);
     }
 }

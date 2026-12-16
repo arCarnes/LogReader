@@ -702,6 +702,8 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                 // Retain admission until the reader itself returns, even when it ignores cancellation.
                 return await _logReader.BuildIndexAsync(FilePath, encoding, ct).ConfigureAwait(false);
             }
+            ct.ThrowIfCancellationRequested();
+            var allowLargeLocalReads = DashboardLoadScheduler.IsFixedLocalPath(FilePath);
             IInteractiveIndexBuild? build = null;
             var lastPublished = 0L;
             var lastAttempt = 0;
@@ -715,7 +717,8 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                     var created = false;
                     var fallback = false;
                     var waitStarted = diagnostics != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    using (var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct).ConfigureAwait(false))
+                    using (var lease = await _loadScheduler!.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct,
+                        allowLargeLocalReads).ConfigureAwait(false))
                     {
                         diagnostics?.Record(InteractiveIndexOperation.AdmissionWait, waitStarted);
                         try
@@ -732,7 +735,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                                 }
                             }
                             completed = !created && build != null && await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes,
-                                lease.ShouldYield, lease.CanReadLargeUncBlocks, ct).ConfigureAwait(false);
+                                lease.ShouldYield, lease.CanReadLargeBlocks, ct).ConfigureAwait(false);
                             if (!completed && build != null)
                                 await build.SuspendAsync().ConfigureAwait(false);
                         }

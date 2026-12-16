@@ -1,9 +1,70 @@
 namespace LogReader.Tests;
 
+using System.IO;
 using LogReader.App.Services;
 
 public sealed class DashboardLoadSchedulerTests
 {
+    [Theory]
+    [InlineData(DriveType.Fixed, true)]
+    [InlineData(DriveType.Network, false)]
+    [InlineData(DriveType.NoRootDirectory, false)]
+    public void FixedLocalPath_UsesTheNormalizedDriveRoot(DriveType driveType, bool expected)
+    {
+        Assert.Equal(expected, DashboardLoadScheduler.IsFixedLocalPath(@"\\?\c:\fixture\scan", root =>
+        {
+            Assert.Equal(@"C:\", root);
+            return driveType;
+        }));
+    }
+
+    [Fact]
+    public void FixedLocalPath_RejectsUnknownPathsAndFailedVolumeProbes()
+    {
+        Assert.False(DashboardLoadScheduler.IsFixedLocalPath(@"C:\fixture\scan", _ => throw new IOException()));
+        Assert.False(DashboardLoadScheduler.IsFixedLocalPath(@"\\host\share\scan", _ => throw new Xunit.Sdk.XunitException("UNC path probed.")));
+        Assert.False(DashboardLoadScheduler.IsFixedLocalPath("relative.log", _ => throw new Xunit.Sdk.XunitException("Relative path probed.")));
+    }
+
+    [Fact]
+    public async Task LocalLargeReads_FallBackForSameRootPreviewAndResumeAfterItDrains()
+    {
+        using var scheduler = new DashboardLoadScheduler();
+        string[] scope = ["foreground"];
+        scheduler.SetForeground(scope[0]);
+        using var local = await scheduler.AcquireAsync(@"C:\fixture\local", () => scope, false, default, allowLargeLocalReads: true);
+        using var unc = await scheduler.AcquireAsync(@"\\host\share\remote", () => scope, false, default);
+        using var otherRoot = await scheduler.AcquireAsync(@"D:\fixture\other", () => scope, false, default, allowLargeLocalReads: true);
+        Assert.True(local.CanReadLargeBlocks());
+        Assert.True(unc.CanReadLargeBlocks());
+        Assert.True(otherRoot.CanReadLargeBlocks());
+
+        using var sameRoot = await scheduler.AcquireAsync(@"C:\fixture\second", () => scope, false, default);
+        Assert.False(local.CanReadLargeBlocks());
+        using var cancellation = new CancellationTokenSource();
+        var pending = scheduler.AcquireAsync(@"C:\fixture\selected", () => scope, true, cancellation.Token, allowLargeLocalReads: true);
+        try
+        {
+            Assert.False(pending.IsCompleted);
+            Assert.True(local.ShouldYield());
+            Assert.False(otherRoot.CanReadLargeBlocks());
+            Assert.False(unc.CanReadLargeBlocks());
+
+            sameRoot.Dispose();
+            using (var preview = await pending.WaitAsync(TimeSpan.FromSeconds(5)))
+            {
+                Assert.False(preview.CanReadLargeBlocks());
+                Assert.False(local.CanReadLargeBlocks());
+                Assert.True(unc.CanReadLargeBlocks());
+            }
+            Assert.True(local.CanReadLargeBlocks());
+        }
+        finally
+        {
+            cancellation.Cancel();
+        }
+    }
+
     [Fact]
     public async Task UncLargeReads_RequireOneActiveHostOperationAndNoPendingWork()
     {
@@ -11,37 +72,37 @@ public sealed class DashboardLoadSchedulerTests
         string[] scope = ["foreground"];
         scheduler.SetForeground(scope[0]);
         using var scan = await scheduler.AcquireAsync(@"\\host\share\scan", () => scope, false, default);
-        Assert.True(scan.CanReadLargeUncBlocks());
+        Assert.True(scan.CanReadLargeBlocks());
 
         using (var remotePreview = await scheduler.AcquireAsync(@"\\other\share\preview", () => scope, true, default))
         {
-            Assert.False(remotePreview.CanReadLargeUncBlocks());
-            Assert.True(scan.CanReadLargeUncBlocks());
+            Assert.False(remotePreview.CanReadLargeBlocks());
+            Assert.True(scan.CanReadLargeBlocks());
         }
 
         using (var sameHost = await scheduler.AcquireAsync(@"\\HOST\other\scan", () => scope, false, default))
         {
-            Assert.False(scan.CanReadLargeUncBlocks());
-            Assert.False(sameHost.CanReadLargeUncBlocks());
+            Assert.False(scan.CanReadLargeBlocks());
+            Assert.False(sameHost.CanReadLargeBlocks());
         }
-        Assert.True(scan.CanReadLargeUncBlocks());
+        Assert.True(scan.CanReadLargeBlocks());
 
         using var local1 = await scheduler.AcquireAsync(@"C:\fixture\first", () => scope, false, default);
         using var local2 = await scheduler.AcquireAsync(@"C:\fixture\second", () => scope, false, default);
-        Assert.False(local1.CanReadLargeUncBlocks());
+        Assert.False(local1.CanReadLargeBlocks());
         using var cancellation = new CancellationTokenSource();
         var pending = scheduler.AcquireAsync(@"C:\fixture\preview", () => scope, true, cancellation.Token);
         try
         {
             Assert.False(pending.IsCompleted);
-            Assert.False(scan.CanReadLargeUncBlocks());
+            Assert.False(scan.CanReadLargeBlocks());
         }
         finally
         {
             cancellation.Cancel();
         }
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-        Assert.True(scan.CanReadLargeUncBlocks());
+        Assert.True(scan.CanReadLargeBlocks());
     }
 
     [Fact]

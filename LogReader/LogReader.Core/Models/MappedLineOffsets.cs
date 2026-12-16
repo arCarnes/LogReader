@@ -10,14 +10,16 @@ using System.Diagnostics;
 /// </summary>
 public sealed class MappedLineOffsets : IDisposable
 {
+    internal const int InitialBuildFlushThreshold = 65_536;
     internal const int OverflowFlushThreshold = 8192;
 
     private readonly Func<string, long, MemoryMappedFile> _mmfFactory;
     private readonly Func<MemoryMappedFile, long, MemoryMappedViewAccessor> _accessorFactory;
     private readonly Func<LineIndexCacheOwner> _cacheOwnerProvider;
     private int _maximumCount;
+    // A private interactive build can already have a mapping while scanning continues.
     private bool _spillDuringBuild;
-    private InteractiveIndexDiagnostics? _diagnostics;
+    private readonly InteractiveIndexDiagnostics? _diagnostics;
 
     // Build-mode state
     private List<long>? _buildList;
@@ -64,7 +66,8 @@ public sealed class MappedLineOffsets : IDisposable
         Func<string, long, MemoryMappedFile> mmfFactory,
         Func<MemoryMappedFile, long, MemoryMappedViewAccessor> accessorFactory,
         Func<LineIndexCacheOwner>? cacheOwnerProvider = null,
-        int maximumCount = int.MaxValue)
+        int maximumCount = int.MaxValue,
+        bool spillDuringBuild = false)
     {
         if (maximumCount < 1)
             throw new ArgumentOutOfRangeException(nameof(maximumCount));
@@ -74,6 +77,7 @@ public sealed class MappedLineOffsets : IDisposable
         _accessorFactory = accessorFactory;
         _cacheOwnerProvider = cacheOwnerProvider ?? LineIndexCacheOwnerRegistry.GetCurrentOwner;
         _maximumCount = maximumCount;
+        _spillDuringBuild = spillDuringBuild;
     }
 
     public int Count
@@ -115,13 +119,25 @@ public sealed class MappedLineOffsets : IDisposable
         if (_buildList != null)
         {
             _buildList.Add(value);
-            if (_spillDuringBuild && _buildList.Count >= OverflowFlushThreshold)
+            if (_spillDuringBuild && _buildList.Count >= InitialBuildFlushThreshold)
                 Freeze();
             return;
         }
         _overflow!.Add(value);
-        if (_overflow.Count >= OverflowFlushThreshold)
+        if (_overflow.Count >= (_spillDuringBuild ? InitialBuildFlushThreshold : OverflowFlushThreshold))
             FlushOverflow();
+    }
+
+    /// <summary>Finish the private scan and release its larger batch before publishing for tail updates.</summary>
+    internal void CompleteBuild()
+    {
+        if (!IsFrozen)
+            Freeze();
+        else
+            FlushOverflow();
+
+        _overflow!.Capacity = 0;
+        _spillDuringBuild = false;
     }
 
     internal int MaximumCount => _maximumCount;
@@ -211,7 +227,9 @@ public sealed class MappedLineOffsets : IDisposable
         _mmf = mmf;
         _accessor = accessor;
         _frozenCount = count;
-        _overflow = new List<long>();
+        // Reuse the batch storage during scanning, but only after the new view is usable.
+        _overflow = _spillDuringBuild ? _buildList : new List<long>();
+        _overflow.Clear();
         _buildList = null;
         _diagnostics?.Record(InteractiveIndexOperation.OffsetWriteAndMap, diagnosticStart);
     }
@@ -318,7 +336,10 @@ public sealed class MappedLineOffsets : IDisposable
         _accessor = expandedAccessor;
         _mmf = expandedMmf;
         _frozenCount = expandedCount;
-        _overflow = new List<long>();
+        if (_spillDuringBuild)
+            _overflow.Clear();
+        else
+            _overflow = new List<long>();
 
         oldAccessor?.Dispose();
         oldMmf?.Dispose();

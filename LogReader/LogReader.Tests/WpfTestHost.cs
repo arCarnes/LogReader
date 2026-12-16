@@ -156,7 +156,7 @@ internal static class WpfTestHost
     public static Task DrainOwnedWorkAsync(Task ownedWork)
         => Lifetime.DrainAsync(ownedWork, Task.CompletedTask);
 
-    public static void ShowHidden(Window window)
+    public static void ShowHidden(Window window, bool activate = true)
     {
         ArgumentNullException.ThrowIfNull(window);
 
@@ -165,7 +165,7 @@ internal static class WpfTestHost
         window.Top = HiddenWindowCoordinate;
         window.Opacity = 0;
         window.ShowInTaskbar = false;
-        window.ShowActivated = true;
+        window.ShowActivated = activate;
         if (window.ReadLocalValue(FrameworkElement.StyleProperty) == DependencyProperty.UnsetValue)
             window.Style = new Style(typeof(Window));
 

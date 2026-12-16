@@ -8,6 +8,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using LogReader.App.ViewModels;
 
 public partial class LogViewportView : UserControl
@@ -33,6 +34,9 @@ public partial class LogViewportView : UserControl
     private ListBox? _fontMetricSubscribedListBox;
     private PendingLineSelection? _pendingLineSelection;
     private PendingLineSelection? _pendingLineNavigationRetry;
+    private DispatcherOperation? _selectionProjection;
+    private DispatcherOperation? _widthMeasurement;
+    private ListBox? _widthMeasurementTarget;
     private bool _projectingSelection;
     private readonly Action<string> _copyTextToClipboard = Clipboard.SetText;
 
@@ -86,6 +90,7 @@ public partial class LogViewportView : UserControl
 
     private void SubscribeToSelectedTab(LogTabViewModel? tab)
     {
+        CancelPendingViewportUpdates();
         if (_subscribedTab != null)
         {
             _subscribedTab.PropertyChanged -= Tab_PropertyChanged;
@@ -301,7 +306,10 @@ public partial class LogViewportView : UserControl
             UnsubscribeFromFontMetricChanges(_fontMetricSubscribedListBox);
 
         if (ReferenceEquals(_activeLogListBox, sender))
+        {
+            CancelPendingViewportUpdates();
             _activeLogListBox = null;
+        }
     }
 
     private void LogListBox_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -320,7 +328,19 @@ public partial class LogViewportView : UserControl
         }
 
         if (ReferenceEquals(_activeLogListBox, listBox))
+        {
+            CancelPendingViewportUpdates();
             _activeLogListBox = null;
+        }
+    }
+
+    private void CancelPendingViewportUpdates()
+    {
+        _selectionProjection?.Abort();
+        _selectionProjection = null;
+        _widthMeasurement?.Abort();
+        _widthMeasurement = null;
+        _widthMeasurementTarget = null;
     }
 
     private void VisibleLines_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -367,9 +387,16 @@ public partial class LogViewportView : UserControl
 
     private void RequestHorizontalContentWidthMeasurement(ListBox listBox, LogTabViewModel tab)
     {
-        Dispatcher.InvokeAsync(
+        if (ReferenceEquals(_widthMeasurementTarget, listBox) || !ReferenceEquals(ViewModel?.SelectedTab, tab))
+            return;
+
+        _widthMeasurement?.Abort();
+        _widthMeasurementTarget = listBox;
+        _widthMeasurement = Dispatcher.InvokeAsync(
             () =>
             {
+                _widthMeasurement = null;
+                _widthMeasurementTarget = null;
                 if (!ReferenceEquals(ViewModel?.SelectedTab, tab) ||
                     !ReferenceEquals(GetActiveLogListBox(tab), listBox))
                 {
@@ -681,10 +708,11 @@ public partial class LogViewportView : UserControl
 
     private void QueueSelectionProjection(LogTabViewModel tab, ListBox? listBox)
     {
-        if (listBox == null)
+        if (listBox == null || _selectionProjection != null)
             return;
-        Dispatcher.InvokeAsync(() =>
+        _selectionProjection = Dispatcher.InvokeAsync(() =>
         {
+            _selectionProjection = null;
             if (ReferenceEquals(ViewModel?.SelectedTab, tab) && ReferenceEquals(GetActiveLogListBox(tab), listBox))
                 ProjectSelection(listBox, tab);
         }, System.Windows.Threading.DispatcherPriority.Loaded);

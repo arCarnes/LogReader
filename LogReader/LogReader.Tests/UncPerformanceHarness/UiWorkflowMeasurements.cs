@@ -22,7 +22,7 @@ internal static partial class UiWorkflowMeasurements
     internal static string Stage { get; private set; } = "setup";
     internal sealed record Sample(string Fixture, string Operation, int Files, long SourceBytes,
         double Milliseconds, long Units, string ExactResultSha256, long WorkingSetBytes, string? PublicationKind = null,
-        double? PreviewMilliseconds = null, int? PlannedConcurrency = null);
+        double? PreviewMilliseconds = null, int? PlannedConcurrency = null, double? BackgroundIndexOverlapMilliseconds = null);
     private sealed record Reference(int Lines, string IndexDigest, string[] FirstLines, string[] Hits, int[] MatchingLines, RecentLogPreview Preview);
 
     internal static async Task RunAsync(string manifestPath, string output, CancellationToken ct)

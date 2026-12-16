@@ -1,6 +1,7 @@
 <UserControl x:Class="LogReader.App.Views.LogViewportView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LogReader.App.Controls"
              xmlns:vm="clr-namespace:LogReader.App.ViewModels"
              Background="{DynamicResource AppViewportCanvasBrush}">
     <UserControl.Resources>
@@ -248,7 +249,7 @@
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <Border x:Name="RowHighlight" Background="Transparent" Padding="0,0,4,0" HorizontalAlignment="Stretch" MinWidth="{Binding DataContext.HorizontalContentMinWidth, RelativeSource={RelativeSource AncestorType=ListBox}}">
-                                            <StackPanel Orientation="Horizontal">
+                                            <controls:LogLinePanel Orientation="Horizontal" LineText="{Binding Text}">
                                                 <TextBlock x:Name="LineNumberText" Text="{Binding LineNumber}"
                                                            Visibility="{DynamicResource LogLineNumbersVisibilityResource}"
                                                            Width="45"
@@ -270,7 +271,7 @@
                                                         </Style>
                                                     </TextBlock.Style>
                                                 </TextBlock>
-                                            </StackPanel>
+                                            </controls:LogLinePanel>
                                         </Border>
                                         <DataTemplate.Triggers>
                                             <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"

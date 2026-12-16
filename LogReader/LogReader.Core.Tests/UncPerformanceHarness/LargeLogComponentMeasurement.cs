@@ -2,6 +2,7 @@ namespace LogReader.Core.Tests.UncPerformance;
 
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
 using LogReader.Core;
@@ -14,6 +15,7 @@ internal static class LargeLogComponentMeasurement
     internal static async Task RunAsync(string manifestPath, string reportPath, CancellationToken ct)
     {
         var manifest = await LargeLogFixtures.ReadAsync(manifestPath, ct);
+        var numberedRows = manifest.SchemaVersion == LargeLogFixtures.NumberedRowsVersion;
         await LargeLogFixtures.VerifyAsync(manifest, false, ct);
         var expected = manifest.Files.Single(file => file.Local.Label == LargeLogFixtures.Single);
         var file = expected.Unc ?? throw new InvalidOperationException("Component scan requires a staged UNC fixture.");
@@ -38,7 +40,7 @@ internal static class LargeLogComponentMeasurement
             if (index.FileSize != file.Bytes || index.LineCount != expected.Lines || OffsetDigest(index) != expected.OffsetDigest)
                 throw new IOException("Component scan index differs from the generated offsets.");
             foreach (var line in expected.WitnessLines)
-                if (await reader.ReadLineAsync(file.Path, index, line, file.Encoding, ct) != LargeLogFixtures.Dump)
+                if (await reader.ReadLineAsync(file.Path, index, line, file.Encoding, ct) != LargeLogFixtures.GetDump(line, numberedRows))
                     throw new IOException("Component scan changed a full property dump.");
         }
         if (diagnostics.ActiveScanHandles != 0)
@@ -47,14 +49,14 @@ internal static class LargeLogComponentMeasurement
         await using var report = new FileStream(reportPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         await JsonSerializer.SerializeAsync(report, new
         {
-            recipe = LargeLogFixtures.Recipe, fixture = file.Label, file.Bytes, milliseconds,
+            recipe = numberedRows ? "large-log-v2" : "large-log-v1", fixture = file.Label, file.Bytes, milliseconds,
             expected.Lines, expected.OffsetDigest,
             infrastructureSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(typeof(ChunkedLogReaderService).Assembly.Location))),
             indexing = diagnostics.Snapshot()
         }, FixtureStore.Json, ct);
     }
 
-    private static string OffsetDigest(LineIndex index)
+    internal static string OffsetDigest(LineIndex index)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> bytes = stackalloc byte[sizeof(long)];

@@ -1,6 +1,8 @@
 namespace LogReader.Infrastructure.Services;
 
 using System.Buffers;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
@@ -1041,6 +1043,15 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             for (int i = 0; i < bytesRead; i++)
             {
                 var current = buffer[i];
+                // Resolve a pending CR against the next byte before skipping ordinary content.
+                if (!state.HasPendingCarriageReturn && current != (byte)'\r' && current != (byte)'\n')
+                {
+                    var next = buffer.AsSpan(i + 1, bytesRead - i - 1).IndexOfAny((byte)'\r', (byte)'\n');
+                    if (next < 0) break;
+                    i += next + 1;
+                    current = buffer[i];
+                }
+
                 if (state.HasPendingCarriageReturn)
                 {
                     if (current == (byte)'\n')
@@ -1093,17 +1104,31 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             startIndex = 1;
         }
 
-        var i = startIndex;
-        for (; i < bytesRead - 1; i += 2)
+        if (startIndex >= bytesRead)
+            return;
+
+        // Cast only at code-unit boundaries. Match the delimiters in the buffer's byte order.
+        var codeUnits = MemoryMarshal.Cast<byte, ushort>(buffer.AsSpan(startIndex, bytesRead - startIndex));
+        var swap = littleEndian != BitConverter.IsLittleEndian;
+        var cr = swap ? (ushort)0x0D00 : (ushort)'\r';
+        var lf = swap ? (ushort)0x0A00 : (ushort)'\n';
+        for (int i = 0; i < codeUnits.Length; i++)
         {
-            var codeUnit = littleEndian
-                ? (char)(buffer[i] | (buffer[i + 1] << 8))
-                : (char)((buffer[i] << 8) | buffer[i + 1]);
-            AddUtf16NewlineOffset(codeUnit, basePosition + i + 2, offsets, ref state);
+            var codeUnit = codeUnits[i];
+            if (!state.HasPendingCarriageReturn && codeUnit != cr && codeUnit != lf)
+            {
+                var next = codeUnits[(i + 1)..].IndexOfAny(cr, lf);
+                if (next < 0) break;
+                i += next + 1;
+                codeUnit = codeUnits[i];
+            }
+
+            var delimiter = (char)(swap ? BinaryPrimitives.ReverseEndianness(codeUnit) : codeUnit);
+            AddUtf16NewlineOffset(delimiter, basePosition + startIndex + (i + 1) * sizeof(ushort), offsets, ref state);
         }
 
-        if (i < bytesRead)
-            state = state with { PendingByte = buffer[i], HasPendingByte = true };
+        if ((bytesRead - startIndex) % sizeof(ushort) != 0)
+            state = state with { PendingByte = buffer[bytesRead - 1], HasPendingByte = true };
     }
 
     private static void AddUtf16NewlineOffset(

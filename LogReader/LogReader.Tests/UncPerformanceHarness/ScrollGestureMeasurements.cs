@@ -14,10 +14,10 @@ using LogReader.Core.Tests.UncPerformance;
 
 internal static class ScrollGestureMeasurements
 {
-    internal sealed record InputSample(double Milliseconds, string Kind, int? CursorY = null);
+    internal sealed record InputSample(double Milliseconds, string Kind, int? CursorY = null, int? WheelDelta = null);
     internal sealed record Frame(double Milliseconds, double RenderingMilliseconds, int ThumbY, int RequestedLine, int ViewportLine);
     internal sealed record Gesture(string Name, int Iteration, int StartLine, int FinalLine, IReadOnlyList<InputSample> WheelEvents,
-        IReadOnlyList<InputSample> Inputs, IReadOnlyList<Frame> Frames);
+        IReadOnlyList<InputSample> Inputs, IReadOnlyList<Frame> Frames, string? Fixture = null);
 
     private const uint LeftDown = 0x0002;
     private const uint LeftUp = 0x0004;
@@ -26,12 +26,13 @@ internal static class ScrollGestureMeasurements
     private sealed class DesktopInputException(string message, Exception? inner = null) : Exception(message, inner);
 
     internal static async Task<IReadOnlyList<Gesture>> MeasureAsync(Window window, LogTabViewModel tab,
-        int denseStart, int dragCount, CancellationToken ct)
+        int denseStart, int dragCount, CancellationToken ct, bool includeReversal = false)
     {
         InteractiveDesktop.RequireAvailable();
         ScrollBar bar;
         Track track;
         Thumb thumb;
+        ListBox viewport;
         IntPtr handle;
         if (!GetCursorPos(out var savedCursor))
             throw new Win32Exception();
@@ -46,6 +47,7 @@ internal static class ScrollGestureMeasurements
             window.Activate();
             window.UpdateLayout();
             await WpfTestHost.FlushAsync();
+            viewport = UiWorkflowMeasurements.FindIndexedViewport(window, tab);
             bar = FindScrollBar(window);
             track = (Track)bar.Template.FindName("PART_Track", bar);
             thumb = track.Thumb;
@@ -55,6 +57,8 @@ internal static class ScrollGestureMeasurements
                 gestures.Add(await RunWithInputRetryAsync("thumb-drag", i, 0, tab.MaxScrollPosition, wheelInterval: null));
             gestures.Add(await RunWithInputRetryAsync("wheel-spaced", 1, denseStart + 4, denseStart + 34, wheelInterval: 250));
             gestures.Add(await RunWithInputRetryAsync("wheel-rapid", 1, denseStart + 4, denseStart + 34, wheelInterval: 15));
+            if (includeReversal)
+                gestures.Add(await RunWithInputRetryAsync("wheel-reversal", 1, denseStart + 4, denseStart + 4, wheelInterval: 250));
             return gestures;
         }
         finally
@@ -70,6 +74,11 @@ internal static class ScrollGestureMeasurements
             {
                 Console.Error.WriteLine($"Retrying {name} {iteration} after native input failure: {ex.Message}");
                 return await RunAsync(name, iteration, start, finish, wheelInterval);
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.Error.WriteLine($"{name} {iteration}: {ex.Message}");
+                throw;
             }
         }
 
@@ -95,7 +104,7 @@ internal static class ScrollGestureMeasurements
             var wheelEvents = new List<InputSample>();
             var finishArmed = false;
             DragStartedEventHandler onStart = (_, _) => started.TrySetResult();
-            MouseWheelEventHandler onWheel = (_, _) => wheelEvents.Add(new(Elapsed(), "routed-wheel"));
+            MouseWheelEventHandler onWheel = (_, e) => wheelEvents.Add(new(Elapsed(), "routed-wheel", WheelDelta: e.Delta));
             void OnFrame(object? sender, EventArgs args)
             {
                 var renderingTime = ((RenderingEventArgs)args).RenderingTime.TotalMilliseconds;
@@ -122,7 +131,7 @@ internal static class ScrollGestureMeasurements
                     if (wheelEvents.Count is 0 or > 10 || (wheelInterval == 250 && wheelEvents.Count != 10))
                         throw new DesktopInputException($"{name} received {wheelEvents.Count} of ten expected wheel inputs.");
                     // Windows can combine a burst before WPF routes it. Each routed event moves three rows.
-                    finish = start + 3 * wheelEvents.Count;
+                    finish = start + wheelEvents.Sum(wheel => wheel.WheelDelta > 0 ? -3 : 3);
                 }
                 finishArmed = true;
                 try { await rendered.Task.WaitAsync(InputTimeout, ct); }
@@ -136,12 +145,14 @@ internal static class ScrollGestureMeasurements
                     throw new InvalidOperationException($"{name} did not render position {finish}. " +
                         $"Last requested {tab.ScrollPosition}, shown {tab.ViewportStartLine}, wheel inputs {wheelEvents.Count}.", ex);
                 }
-                var rows = tab.VisibleLines;
-                if (rows.Count == 0 || rows.Any(row => row.Text != (row.LineNumber == tab.TotalLines
-                        ? LargeLogFixtures.UnfinishedLine : LargeLogFixtures.Dump)) ||
-                    !rows.Select(row => row.LineNumber).SequenceEqual(Enumerable.Range(finish + 1, rows.Count)) ||
-                    rows[0].Text != LargeLogFixtures.Dump)
-                    throw new InvalidOperationException("The gesture did not deliver its inputs and exact indexed destination.");
+                var rows = UiWorkflowMeasurements.VerifyDisplayedRows(viewport, tab, finish);
+                for (var i = 0; i < rows.Length; i++)
+                {
+                    var line = finish + i;
+                    var expected = line == tab.TotalLines - 1 ? LargeLogFixtures.UnfinishedLine : LargeLogFixtures.GetDump(line);
+                    if (rows[i] != expected)
+                        throw new InvalidOperationException($"The gesture displayed incorrect fixture text on line {line + 1}.");
+                }
                 return new(name, iteration, start, finish, wheelEvents, inputs, frames);
             }
             finally
@@ -162,8 +173,9 @@ internal static class ScrollGestureMeasurements
                     {
                         ct.ThrowIfCancellationRequested();
                         EnsureWindowAtCursor(handle);
-                        inputs.Add(new(Elapsed(), "wheel"));
-                        SendMouse(Wheel, -120);
+                        var delta = name == "wheel-reversal" && step >= 5 ? 120 : -120;
+                        inputs.Add(new(Elapsed(), "wheel", WheelDelta: delta));
+                        SendMouse(Wheel, delta);
                         if (step < 9) await Task.Delay(interval, ct).ConfigureAwait(false);
                     }
                     return inputs;
