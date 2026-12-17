@@ -12,6 +12,7 @@ internal sealed class FileSessionRegistry
     private readonly IEncodingDetectionService _encodingDetectionService;
     private readonly IUiDispatcher _uiDispatcher;
     private readonly TimeProvider _timeProvider;
+    private readonly Func<string, DateTime?>? _lastModifiedLocalProvider;
     private readonly object _gate = new();
     private readonly Dictionary<FileSessionKey, RegistryEntry> _entries = new();
     internal DashboardLoadScheduler LoadScheduler { get; } = new();
@@ -22,13 +23,15 @@ internal sealed class FileSessionRegistry
         IFileTailService tailService,
         IEncodingDetectionService encodingDetectionService,
         IUiDispatcher? uiDispatcher = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Func<string, DateTime?>? lastModifiedLocalProvider = null)
     {
         _logReader = logReader;
         _tailService = tailService;
         _encodingDetectionService = encodingDetectionService;
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _lastModifiedLocalProvider = lastModifiedLocalProvider;
     }
 
     internal TimeSpan WarmRetentionDuration { get; set; } = DefaultWarmRetentionDuration;
@@ -67,7 +70,8 @@ internal sealed class FileSessionRegistry
                 return new FileSessionLease(this, key, existing.Session);
             }
 
-            var session = new FileSession(key, _logReader, _tailService, _encodingDetectionService, _uiDispatcher, _timeProvider, LoadScheduler);
+            var session = new FileSession(key, _logReader, _tailService, _encodingDetectionService,
+                _uiDispatcher, _timeProvider, LoadScheduler, _lastModifiedLocalProvider);
             _entries[key] = new RegistryEntry(session);
             return new FileSessionLease(this, key, session);
         }
