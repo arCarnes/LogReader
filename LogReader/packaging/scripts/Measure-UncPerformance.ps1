@@ -12,6 +12,8 @@ param(
     [string]$McpExecutable,
     [string]$CandidateMcpExecutable,
     [switch]$IncludeUnc,
+    [switch]$McpEvaluation,
+    [string]$McpCase,
     [switch]$AllowDiskConcurrencyChange,
     [ValidateSet('Standard', 'LargeLogs')]
     [string]$Profile = 'Standard',
@@ -22,6 +24,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $large = $Profile -eq 'LargeLogs'
+if ($McpEvaluation -and ($large -or $Mode -ne 'Prepare')) {
+    throw 'McpEvaluation adds fixtures during Standard preparation.'
+}
+if ($McpCase -and ($Workflow -ne 'Mcp' -or $Mode -notin @('Baseline', 'Compare'))) {
+    throw 'McpCase selects one workflow for an MCP baseline or comparison.'
+}
 if ($large -and ($IncludeUnc -or ($Mode -ne 'Prepare' -and $Workflow -ne 'Ui'))) {
     throw 'LargeLogs uses the UI workflow for samples and an explicit LargeLogUncRoot for UNC preparation.'
 }
@@ -84,7 +92,9 @@ if ($Mode -eq 'Prepare') {
         if ($LargeLogUncRoot) { $arguments += $LargeLogUncRoot }
         Invoke-Harness $bundle $arguments
     } else {
-        Invoke-Harness $bundle @('prepare', (Join-Path $runRoot 'fixtures'), $(if ($IncludeUnc) { 'unc' } else { 'local' }))
+        $arguments = @('prepare', (Join-Path $runRoot 'fixtures'), $(if ($IncludeUnc) { 'unc' } else { 'local' }))
+        if ($McpEvaluation) { $arguments += 'mcp-evaluation' }
+        Invoke-Harness $bundle $arguments
     }
     return
 }
@@ -148,6 +158,7 @@ for ($session = 1; $session -le 2; $session++) {
                 @('mcp-sample', $manifest, $reportPath, $(if ($variant -eq 'A') { $McpExecutable } else { $CandidateMcpExecutable }))
             } elseif ($Workflow -eq 'Ui') { @($(if ($large) { 'ui-large-sample' } else { 'ui-sample' }), $manifest, $reportPath) }
             else { @('sample', $manifest, $reportPath) }
+            if ($McpCase) { $arguments += $McpCase }
             Invoke-Harness $(if ($variant -eq 'A') { $baseline } else { $candidate }) $arguments
             $processSamples++
             $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json

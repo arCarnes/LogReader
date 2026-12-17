@@ -96,6 +96,7 @@ public sealed partial class HeadlessLogQueryBackend
                     fileLimit = _limits.MaximumFiles;
             }
             var textMode = count == null && search.ResultMode != "countsOnly";
+            var coalesceMisses = !textMode || search.IncludeContextBefore == 0 && search.IncludeContextAfter == 0;
             var queryHitLimit = search.MaxQueryHits ?? _limits.MaximumQueryHits;
             if (state.CountTime == null)
             {
@@ -256,8 +257,8 @@ public sealed partial class HeadlessLogQueryBackend
                         }
                     }
 
-                    SearchResultHelpers.AccountResumableLine(current.Total, request, line.Occurrences, line.Timestamp);
-                    SearchResultHelpers.AccountResumableLine(segment.Result, request, line.Occurrences, line.Timestamp);
+                    SearchResultHelpers.AccountMatchingLine(current.Total, request, line.Occurrences, line.Timestamp);
+                    SearchResultHelpers.AccountMatchingLine(segment.Result, request, line.Occurrences, line.Timestamp);
                     segment.Bytes += line.Bytes;
                     current.EvaluatedThroughLine = line.Number;
                     current.Pending.RemoveAt(0);
@@ -301,25 +302,54 @@ public sealed partial class HeadlessLogQueryBackend
                             readers.TryAdd(file, active);
                             file.Started = true;
                         }
-                        while (file.Pending.Count < desired && !file.Checkpoint.Done && !budget.IsStopped)
+                        // Keep the physical fill size even when a run of misses occupies one pending entry.
+                        var pendingLines = file.Pending.Count;
+                        long lastMiss = 0;
+                        long missBytes = 0;
+                        try
                         {
-                            var line = await active.Reader.ReadNextAsync(request, regex,
-                                budget, _limits.MaximumSearchLineBytes, deadline.Token).ConfigureAwait(false);
-                            if (line == null)
-                                break;
-                            // Only bounded text and occurrence summaries survive read-ahead.
-                            var text = count != null || search.ResultMode == "countsOnly" ? string.Empty :
-                                line.Hit?.LineText ?? line.Text[..Math.Min(line.Text.Length, _limits.MaximumCharactersPerLine)];
-                            file.Pending.Add(new PendingScanLine(line.Number, LogContentSanitizer.Normalize(text),
-                                line.Hit, line.Occurrences, line.Timestamp, line.Bytes,
-                                line.Text.Length > _limits.MaximumCharactersPerLine));
-                            if (line.Hit != null && count == null && search.ResultMode != "countsOnly")
+                            while (pendingLines < desired && !file.Checkpoint.Done && !budget.IsStopped)
                             {
-                                desired = Math.Min(desired, file.Pending.Count +
-                                    (search.ResultMode == "samples" ? search.IncludeContextAfter : 0));
+                                var line = await active.Reader.ReadNextAsync(request, regex,
+                                    budget, _limits.MaximumSearchLineBytes, deadline.Token).ConfigureAwait(false);
+                                if (line == null)
+                                    break;
+                                pendingLines++;
+                                if (coalesceMisses && line.Occurrences == 0)
+                                {
+                                    lastMiss = line.Number;
+                                    missBytes += line.Bytes;
+                                    continue;
+                                }
+                                FlushMisses();
+                                // Only bounded text and occurrence summaries survive read-ahead.
+                                var text = !textMode ? string.Empty :
+                                    line.Hit?.LineText ?? line.Text[..Math.Min(line.Text.Length, _limits.MaximumCharactersPerLine)];
+                                file.Pending.Add(new PendingScanLine(line.Number, LogContentSanitizer.Normalize(text),
+                                    line.Hit, line.Occurrences, line.Timestamp, line.Bytes,
+                                    line.Text.Length > _limits.MaximumCharactersPerLine));
+                                if (line.Hit != null && textMode)
+                                {
+                                    desired = Math.Min(desired, pendingLines +
+                                        (search.ResultMode == "samples" ? search.IncludeContextAfter : 0));
+                                }
                             }
                         }
+                        finally
+                        {
+                            // A deadline can retain this checkpoint for the next request.
+                            FlushMisses();
+                        }
                         active.Reader.ValidateAfterRead();
+
+                        void FlushMisses()
+                        {
+                            if (lastMiss == 0)
+                                return;
+                            file.Pending.Add(new PendingScanLine(lastMiss, string.Empty, null, 0, null, missBytes, false));
+                            lastMiss = 0;
+                            missBytes = 0;
+                        }
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or RegexMatchTimeoutException)
                     {
@@ -755,7 +785,7 @@ public sealed partial class HeadlessLogQueryBackend
     }
 
     private sealed record PendingScanLine(long Number, string Text, SearchHit? Hit, int Occurrences,
-        ParsedTimestamp? Timestamp, int Bytes, bool Truncated);
+        ParsedTimestamp? Timestamp, long Bytes, bool Truncated);
 
     private sealed class TraversalSegment(TraversalFile file)
     {

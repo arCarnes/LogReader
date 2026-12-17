@@ -36,6 +36,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
     private readonly IEncodingDetectionService _encodingDetectionService;
     private readonly ContextUiDispatcher _uiDispatcher;
     private readonly DashboardLoadScheduler? _loadScheduler;
+    private readonly Func<string, DateTime?> _lastModifiedLocalProvider;
     private readonly object _interactiveLoadGate = new();
     private Task? _interactiveLoadTask;
     private readonly object _operationGate = new();
@@ -105,13 +106,15 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         IEncodingDetectionService encodingDetectionService,
         IUiDispatcher? uiDispatcher = null,
         TimeProvider? timeProvider = null,
-        DashboardLoadScheduler? loadScheduler = null)
+        DashboardLoadScheduler? loadScheduler = null,
+        Func<string, DateTime?>? lastModifiedLocalProvider = null)
     {
         Key = key;
         _logReader = logReader;
         _encodingDetectionService = encodingDetectionService;
         _uiDispatcher = new ContextUiDispatcher(uiDispatcher ?? WpfUiDispatcher.Instance);
         _loadScheduler = loadScheduler;
+        _lastModifiedLocalProvider = lastModifiedLocalProvider ?? GetLastModifiedLocal;
         _tailCoordinator = new LogTailCoordinator(this, tailService, timeProvider ?? TimeProvider.System);
     }
 
@@ -438,7 +441,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             loadToken.ThrowIfCancellationRequested();
             var totalLines = newIndex.LineCount;
             var fileSizeBytes = newIndex.FileSize;
-            var lastModifiedLocal = GetLastModifiedLocal(FilePath);
+            var lastModifiedLocal = _lastModifiedLocalProvider(FilePath);
             var completedIndex = newIndex;
             using (await _lineIndexGate.EnterWriteAsync(loadToken).ConfigureAwait(false))
             {
@@ -580,7 +583,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             updatedGenerationToken = updatedIndex.GenerationToken;
             updatedLineCount = updatedIndex.LineCount;
             fileSizeBytes = updatedIndex.FileSize;
-            lastModifiedLocal = GetLastModifiedLocal(FilePath);
+            lastModifiedLocal = _lastModifiedLocalProvider(FilePath);
         }
 
         retiredIndex?.Dispose();

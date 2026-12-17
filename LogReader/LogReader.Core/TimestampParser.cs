@@ -72,11 +72,14 @@ public static class TimestampParser
         @"\b\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?\b",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private const string DateTimeSecondsFormat = "yyyy-MM-dd HH:mm:ss";
+    private const string DateTimeFractionFormat = "yyyy-MM-dd HH:mm:ss.FFFFFFF";
+
     private static readonly string[] DateTimeFormats =
     {
         "yyyy-MM-dd HH:mm",
-        "yyyy-MM-dd HH:mm:ss",
-        "yyyy-MM-dd HH:mm:ss.FFFFFFF"
+        DateTimeSecondsFormat,
+        DateTimeFractionFormat
     };
 
     private static readonly string[] TimeOnlyFormats =
@@ -129,13 +132,28 @@ public static class TimestampParser
         if (string.IsNullOrEmpty(line))
             return false;
 
-        var isoMatch = Iso8601Regex.Match(line);
-        if (isoMatch.Success && TryParseInput(isoMatch.Value, out timestamp))
-            return true;
+        // ISO timestamps take precedence even when a local timestamp appears first.
+        if (line.Contains('T'))
+        {
+            var isoMatch = Iso8601Regex.Match(line);
+            if (isoMatch.Success && TryParseInput(isoMatch.Value, out timestamp))
+                return true;
+        }
 
-        var dateTimeMatch = DateTimeRegex.Match(line);
-        if (dateTimeMatch.Success && TryParseInput(dateTimeMatch.Value, out timestamp))
-            return true;
+        var dateTimeMatches = DateTimeRegex.EnumerateMatches(line);
+        if (dateTimeMatches.MoveNext())
+        {
+            var match = dateTimeMatches.Current;
+            var text = line.AsSpan(match.Index, match.Length);
+            if (DateTimeOffset.TryParseExact(text,
+                text.Length == DateTimeSecondsFormat.Length ? DateTimeSecondsFormat : DateTimeFractionFormat,
+                CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeLocal,
+                out var value))
+            {
+                timestamp = ParsedTimestamp.FromDateTime(value, text.ToString());
+                return true;
+            }
+        }
 
         var timeOnlyMatch = TimeOnlyRegex.Match(line);
         if (timeOnlyMatch.Success && TryParseInput(timeOnlyMatch.Value, out timestamp))

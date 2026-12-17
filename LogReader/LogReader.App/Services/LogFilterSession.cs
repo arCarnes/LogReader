@@ -1,5 +1,6 @@
 namespace LogReader.App.Services;
 
+using System.Collections.Immutable;
 using System.Text.RegularExpressions;
 using LogReader.Core;
 using LogReader.Core.Models;
@@ -12,6 +13,12 @@ internal sealed class LogFilterSession
 
     private readonly object _stateSync = new();
     private List<int>? _snapshotFilteredLineNumbers;
+    // Share one immutable copy across readers until the next membership change under _stateSync.
+    private IReadOnlyList<int>? _publishedLineNumbers;
+
+    private IReadOnlyList<int> PublishLineNumbersLocked()
+        => _publishedLineNumbers ??= _snapshotFilteredLineNumbers!.ToImmutableArray();
+
     private string? _activeFilterStatusText;
     private SearchRequest? _activeFilterRequest;
     private ActiveTailFilterState? _activeTailFilterState;
@@ -77,7 +84,7 @@ internal sealed class LogFilterSession
         get
         {
             lock (_stateSync)
-                return _snapshotFilteredLineNumbers?.ToArray();
+                return _snapshotFilteredLineNumbers == null ? null : PublishLineNumbersLocked();
         }
     }
 
@@ -123,6 +130,7 @@ internal sealed class LogFilterSession
     {
         lock (_stateSync)
         {
+            _publishedLineNumbers = null;
             _snapshotFilteredLineNumbers = NormalizeAppliedLineNumbers(matchingLineNumbers);
             _lineSetMode = lineSetMode;
             _totalLinesAtSnapshot = Math.Max(0, totalLines);
@@ -149,7 +157,7 @@ internal sealed class LogFilterSession
 
             return new FilterSnapshot
             {
-                MatchingLineNumbers = _snapshotFilteredLineNumbers.ToList(),
+                MatchingLineNumbers = PublishLineNumbersLocked(),
                 LineSetMode = _lineSetMode,
                 TotalLinesAtSnapshot = _totalLinesAtSnapshot,
                 StatusText = _activeFilterStatusText,
@@ -171,7 +179,9 @@ internal sealed class LogFilterSession
 
         return new FilterSnapshot
         {
-            MatchingLineNumbers = snapshot.MatchingLineNumbers.ToList(),
+            MatchingLineNumbers = snapshot.MatchingLineNumbers is ImmutableArray<int>
+                ? snapshot.MatchingLineNumbers
+                : snapshot.MatchingLineNumbers.ToImmutableArray(),
             LineSetMode = snapshot.LineSetMode,
             TotalLinesAtSnapshot = snapshot.TotalLinesAtSnapshot,
             StatusText = snapshot.StatusText,
@@ -192,6 +202,7 @@ internal sealed class LogFilterSession
 
         lock (_stateSync)
         {
+            _publishedLineNumbers = null;
             _snapshotFilteredLineNumbers = snapshot.MatchingLineNumbers
                 .Where(line => line > 0 && line <= totalLines)
                 .Distinct()
@@ -235,6 +246,7 @@ internal sealed class LogFilterSession
     {
         lock (_stateSync)
         {
+            _publishedLineNumbers = null;
             _snapshotFilteredLineNumbers = null;
             _lineSetMode = FilterLineSetMode.IncludeMatching;
             _totalLinesAtSnapshot = 0;
@@ -397,6 +409,8 @@ internal sealed class LogFilterSession
                     _isTailEvaluationPaused);
             }
 
+            if (matchingLineNumbersToInsert.Count > 0)
+                _publishedLineNumbers = null;
             foreach (var matchingLineNumber in matchingLineNumbersToInsert)
                 InsertSortedUnique(_snapshotFilteredLineNumbers, matchingLineNumber);
 
@@ -480,7 +494,7 @@ internal sealed class LogFilterSession
             if (_snapshotFilteredLineNumbers == null)
                 return null;
 
-            return new FilterDisplaySnapshot(_snapshotFilteredLineNumbers.ToArray(), _lineSetMode, _totalLinesAtSnapshot);
+            return new FilterDisplaySnapshot(PublishLineNumbersLocked(), _lineSetMode, _totalLinesAtSnapshot);
         }
     }
 

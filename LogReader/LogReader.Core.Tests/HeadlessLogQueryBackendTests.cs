@@ -1004,6 +1004,34 @@ public sealed partial class HeadlessLogQueryBackendTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SearchLogs_ReplacementAtIntermediateFillPreventsHandoffEvenAfterRestore()
+    {
+        var text = string.Concat(Enumerable.Repeat("miss\n", 256)) + "needle\n";
+        var path = await CreateFileAsync("snapshot.log", text);
+        var replacement = await CreateFileAsync("replacement.log", text);
+        File.SetLastWriteTimeUtc(replacement, File.GetLastWriteTimeUtc(path));
+        var scanner = new BeforeValidationScanner(new ResumableLogScanner(new FileEncodingDetectionService()),
+            () =>
+            {
+                File.Move(path, path + ".retired");
+                File.Move(replacement, path);
+            },
+            () => File.Move(path + ".retired", path, overwrite: true));
+        using var backend = CreateBackend(CreateSnapshot(("file", path)), scanner: scanner);
+
+        var response = await backend.SearchLogsAsync(new LogSearchQuery
+        {
+            Targets = [new(ConfiguredLogTargetKind.LogFile, "file")], Query = "needle", EnableHandoff = true
+        });
+
+        var file = Assert.Single(response.Result!.Files);
+        Assert.Equal("log_generation_changed", file.Error?.Code);
+        Assert.Empty(file.Hits);
+        Assert.False(response.Result.IsQueryComplete);
+        Assert.Null(response.Result.HandoffCursor);
+    }
+
+    [Fact]
     public async Task SearchLogs_ContextDoesNotCrossAChangedFileSnapshot()
     {
         var path = await CreateFileAsync("context-generation.log", "old-before\nneedle\nold-after");

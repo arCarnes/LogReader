@@ -35,6 +35,16 @@ The off-screen profile can read the staged UNC fixtures before recording the des
 
 Set `LOGREADER_BENCH_RENDER_FRAMES=1` to compare single-file navigation through the first WPF rendering callback with the requested leading row. The report also records when the dispatcher settles. Use `ui-scroll-with-indexing` to capture those timings with a second file indexing on the same storage, then check page navigation and horizontal travel. A rendering callback does not measure monitor presentation.
 
+The concurrent profile releases the background scan when the first scroll starts. It rejects a run at `verify-background-index-overlap` if neither scroll overlaps a background indexing turn before its first frame. Check `BackgroundIndexOverlapMilliseconds` for each sample before attributing its timing to concurrent work.
+
+For a comparison across assembly versions, build the harness once against the oldest assembly version in the comparison. For example, to compare the original 2.1.6 renderer with 2.1.7, run this from the repository root.
+
+```powershell
+dotnet build LogReader/LogReader.Tests/UncPerformanceHarness/UncUiPerformanceHarness.csproj -c Release -m:1 --artifacts-path artifacts/scroll-comparison -p:AssemblyVersion=2.1.6.0
+```
+
+Copy `artifacts/scroll-comparison/bin/UncUiPerformanceHarness/release` to a separate directory for each variant. Replace `WeezTail.dll`, `LogReader.Core.dll` and `LogReader.Infrastructure.dll` in each copy with the corresponding preserved runtime files. Check that the reports show identical `LogReader.Tests` hashes. The harness detects the long-line control at runtime and checks the visible text block on older builds.
+
 ### Combined comparison
 
 Seven balanced rounds compared the original runtime, the first viewport comparison build and the combined candidate. All three used the same off-screen harness and verified the same indexed and displayed results. The table uses the separate process medians from the original and combined builds.

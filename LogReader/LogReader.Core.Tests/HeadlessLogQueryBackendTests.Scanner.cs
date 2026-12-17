@@ -84,9 +84,10 @@ public sealed partial class HeadlessLogQueryBackendTests
         }
     }
 
-    private sealed class BeforeValidationScanner(IResumableLogScanner scanner, Action beforeValidation) : IResumableLogScanner
+    private sealed class BeforeValidationScanner(IResumableLogScanner scanner, Action beforeValidation, Action? afterValidation = null) : IResumableLogScanner
     {
         private readonly Action _beforeValidation = beforeValidation;
+        private readonly Action? _afterValidation = afterValidation;
         private int _validated;
         public Exception? ValidationError { get; private set; }
         public Regex? PrepareRegex(SearchRequest request) => scanner.PrepareRegex(request);
@@ -104,9 +105,15 @@ public sealed partial class HeadlessLogQueryBackendTests
             {
                 try
                 {
-                    if (Interlocked.Exchange(ref owner._validated, 1) == 0)
-                        owner._beforeValidation();
-                    inner.ValidateAfterRead();
+                    if (Interlocked.Exchange(ref owner._validated, 1) != 0)
+                    {
+                        inner.ValidateAfterRead();
+                        return;
+                    }
+
+                    owner._beforeValidation();
+                    try { inner.ValidateAfterRead(); }
+                    finally { owner._afterValidation?.Invoke(); }
                 }
                 catch (Exception ex)
                 {

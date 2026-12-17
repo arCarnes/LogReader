@@ -211,7 +211,10 @@ public class DashboardOpenCoordinatorTests
             var targets = remotePaths.Append(localPath).Select(path => new DashboardOpenTarget(path)).ToArray();
             var group = CreateGroup();
             using var tail = new StubFileTailService();
-            var sessions = new FileSessionRegistry(new StubLogReaderService(), tail, new StubEncodingDetectionService(), TestUiDispatcher.Current);
+            // The session reads display metadata after indexing. Keep synthetic UNC hosts off the network.
+            var lastModified = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Local);
+            var sessions = new FileSessionRegistry(new StubLogReaderService(), tail, new StubEncodingDetectionService(),
+                TestUiDispatcher.Current, lastModifiedLocalProvider: _ => lastModified);
             sessions.LoadScheduler.SetForeground(group.Id);
             var releaseRemote = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var localReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -242,6 +245,7 @@ public class DashboardOpenCoordinatorTests
                 releaseRemote.TrySetResult();
                 await load.WaitAsync(timeout);
                 Assert.Equal(targets.Length, group.LoadProgress.Ready);
+                Assert.All(host.Tabs, tab => Assert.Equal(lastModified, tab.LastModifiedLocal));
             }
             finally
             {

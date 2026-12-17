@@ -31,3 +31,6 @@
 
 ## Environment
 - This is a WPF-based application being developed on a windows machine.
+
+## Versions
+- Pull requests should be accompanied by a version change. Ask the user before bumping versions.

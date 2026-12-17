@@ -2280,72 +2280,75 @@ public partial class SearchPanelViewModelTests : IDisposable
     [Fact]
     public async Task SearchScratchpad_AllOpenTabs_DashboardReorderDoesNotClearResults()
     {
-        var fileRepo = new StubLogFileRepository();
-        var groupRepo = new StubLogGroupRepository();
-        var search = new RecordingSearchService
+        await RunSearchTestAsync(async () =>
         {
-            NextResults = new[]
+            var fileRepo = new StubLogFileRepository();
+            var groupRepo = new StubLogGroupRepository();
+            var search = new RecordingSearchService
             {
-                new SearchResult
+                NextResults = new[]
                 {
-                    FilePath = @"C:\logs\a.log",
-                    Hits = new List<SearchHit>
+                    new SearchResult
                     {
-                        new() { LineNumber = 1, LineText = "A hit", MatchStart = 0, MatchLength = 1 }
-                    }
-                },
-                new SearchResult
-                {
-                    FilePath = @"C:\logs\b.log",
-                    Hits = new List<SearchHit>
+                        FilePath = @"C:\logs\a.log",
+                        Hits = new List<SearchHit>
+                        {
+                            new() { LineNumber = 1, LineText = "A hit", MatchStart = 0, MatchLength = 1 }
+                        }
+                    },
+                    new SearchResult
                     {
-                        new() { LineNumber = 2, LineText = "B hit", MatchStart = 0, MatchLength = 1 }
-                    }
-                },
-                new SearchResult
-                {
-                    FilePath = @"C:\logs\c.log",
-                    Hits = new List<SearchHit>
+                        FilePath = @"C:\logs\b.log",
+                        Hits = new List<SearchHit>
+                        {
+                            new() { LineNumber = 2, LineText = "B hit", MatchStart = 0, MatchLength = 1 }
+                        }
+                    },
+                    new SearchResult
                     {
-                        new() { LineNumber = 3, LineText = "C hit", MatchStart = 0, MatchLength = 1 }
+                        FilePath = @"C:\logs\c.log",
+                        Hits = new List<SearchHit>
+                        {
+                            new() { LineNumber = 3, LineText = "C hit", MatchStart = 0, MatchLength = 1 }
+                        }
                     }
                 }
-            }
-        };
-        var mainVm = CreateMainViewModel(fileRepo, groupRepo, new StubSettingsRepository(), search);
-        await mainVm.InitializeAsync();
-        await mainVm.OpenFilePathAsync(@"C:\logs\a.log");
-        await mainVm.OpenFilePathAsync(@"C:\logs\b.log");
-        await mainVm.OpenFilePathAsync(@"C:\logs\c.log");
+            };
+            var mainVm = CreateMainViewModel(fileRepo, groupRepo, new StubSettingsRepository(), search);
+            await mainVm.InitializeAsync();
+            await mainVm.OpenFilePathAsync(@"C:\logs\a.log");
+            await mainVm.OpenFilePathAsync(@"C:\logs\b.log");
+            await mainVm.OpenFilePathAsync(@"C:\logs\c.log");
 
-        var tabA = mainVm.Tabs.First(tab => tab.FilePath == @"C:\logs\a.log");
-        var tabB = mainVm.Tabs.First(tab => tab.FilePath == @"C:\logs\b.log");
-        var tabC = mainVm.Tabs.First(tab => tab.FilePath == @"C:\logs\c.log");
+            var tabA = mainVm.Tabs.First(tab => tab.FilePath == @"C:\logs\a.log");
+            var tabB = mainVm.Tabs.First(tab => tab.FilePath == @"C:\logs\b.log");
+            var tabC = mainVm.Tabs.First(tab => tab.FilePath == @"C:\logs\c.log");
 
-        await mainVm.CreateGroupCommand.ExecuteAsync(null);
-        var dashboard = Assert.Single(mainVm.Groups);
-        dashboard.Model.FileIds.Add(tabA.FileId);
-        dashboard.Model.FileIds.Add(tabB.FileId);
-        dashboard.Model.FileIds.Add(tabC.FileId);
-        mainVm.ToggleGroupSelection(dashboard);
-        await mainVm.OpenFilePathAsync(@"C:\logs\a.log");
-        await mainVm.OpenFilePathAsync(@"C:\logs\b.log");
-        await mainVm.OpenFilePathAsync(@"C:\logs\c.log");
+            await mainVm.CreateGroupCommand.ExecuteAsync(null);
+            var dashboard = Assert.Single(mainVm.Groups);
+            dashboard.Model.FileIds.Add(tabA.FileId);
+            dashboard.Model.FileIds.Add(tabB.FileId);
+            dashboard.Model.FileIds.Add(tabC.FileId);
+            mainVm.ToggleGroupSelection(dashboard);
+            await mainVm.OpenFilePathAsync(@"C:\logs\a.log");
+            await mainVm.OpenFilePathAsync(@"C:\logs\b.log");
+            await mainVm.OpenFilePathAsync(@"C:\logs\c.log");
 
-        var panel = mainVm.SearchPanel;
-        panel.Query = "scope";
-        panel.TargetMode = SearchFilterTargetMode.AllOpenTabs;
+            var panel = mainVm.SearchPanel;
+            panel.Query = "scope";
+            panel.TargetMode = SearchFilterTargetMode.AllOpenTabs;
 
-        await panel.ExecuteSearchCommand.ExecuteAsync(null);
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
 
-        var baseStatus = panel.ResultsHeaderText;
+            var baseStatus = panel.ResultsHeaderText;
 
-        await mainVm.ReorderDashboardFileAsync(dashboard, tabC.FileId, tabA.FileId, DropPlacement.Before);
-        Assert.Equal(baseStatus, panel.ResultsHeaderText);
-        Assert.Equal(3, panel.Results.Count);
+            await mainVm.ReorderDashboardFileAsync(dashboard, tabC.FileId, tabA.FileId, DropPlacement.Before);
+            Assert.Equal(baseStatus, panel.ResultsHeaderText);
+            Assert.Equal(3, panel.Results.Count);
 
-        await mainVm.ReorderDashboardFileAsync(dashboard, tabC.FileId, tabB.FileId, DropPlacement.After);
-        Assert.Equal(baseStatus, panel.ResultsHeaderText);
+            await mainVm.ReorderDashboardFileAsync(dashboard, tabC.FileId, tabB.FileId, DropPlacement.After);
+            Assert.Equal(baseStatus, panel.ResultsHeaderText);
+        });
     }
 
     [Fact]

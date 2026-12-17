@@ -40,6 +40,17 @@ public class TimestampParserTests
         Assert.False(timestamp.IsTimeOnly);
     }
 
+    [Theory]
+    [InlineData("INFO 2026-03-09 19:49:12.1234567 ok", "2026-03-09 19:49:12.1234567")]
+    [InlineData("2026-03-09 19:49:12 then 2026-03-09T20:49:12Z", "2026-03-09T20:49:12Z")]
+    [InlineData("invalid date 2026-99-99 19:49:12", "19:49:12")]
+    public void TryParseFromLogLine_PreservesFormatPriorityAndFallback(string line, string expected)
+    {
+        Assert.True(TimestampParser.TryParseInput(expected, out var input));
+        Assert.True(TimestampParser.TryParseFromLogLine(line, out var timestamp));
+        Assert.Equal(input, timestamp);
+    }
+
     [Fact]
     public void TryBuildRange_InvalidOrder_ReturnsError()
     {

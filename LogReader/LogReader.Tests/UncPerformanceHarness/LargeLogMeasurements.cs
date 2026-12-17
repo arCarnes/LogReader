@@ -11,7 +11,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using LogReader.App.Controls;
 using LogReader.App.ViewModels;
 using LogReader.App.Views;
 using LogReader.Core;
@@ -285,7 +284,6 @@ internal static partial class UiWorkflowMeasurements
                     Stage = label + "/await-background-index";
                     concurrentLoad = vm.OpenFilePathInScopeAsync(concurrentFile.Path, dashboard.Id, activateTab: false, ct: token);
                     await reader.AllWorkersReady.WaitAsync(TimeSpan.FromSeconds(30), token);
-                    reader.ReleaseWorkers();
                     Stage = label + "/scroll-with-background-index";
                 }
 
@@ -323,6 +321,11 @@ internal static partial class UiWorkflowMeasurements
                     if (!background.IsIndexReady || background.HasLoadError || index.FileSize != concurrentFile.Bytes ||
                         index.LineCount != concurrentIndexInput.Lines || IndexDigest(index) != concurrentIndexInput.OffsetDigest)
                         throw new InvalidOperationException("The concurrent index differs from generated offsets.");
+
+                    Stage = label + "/verify-background-index-overlap";
+                    if (!scrolls.Any(scroll => scroll.Rendered is { } rendered &&
+                        reader.GetBackgroundIndexOverlap(scroll.Started, rendered) > 0))
+                        throw new InvalidOperationException("No background indexing overlapped a scroll before its first frame.");
 
                     Stage = label + "/keyboard-and-horizontal";
                     var denseStart = expected.DenseStart + 30;
@@ -396,6 +399,8 @@ internal static partial class UiWorkflowMeasurements
                         }
                         else
                         {
+                            if (concurrentFile != null && scrolls.Count == 0)
+                                reader.ReleaseWorkers();
                             await selected.RequestScrollTo(line);
                         }
                         await WpfTestHost.FlushAsync();
@@ -488,10 +493,19 @@ internal static partial class UiWorkflowMeasurements
         return text;
     }
 
+    // The same harness also runs against builds that only have the original TextBlock template.
+    private static readonly Type? LongLinePresenter = typeof(LogViewportView).Assembly.GetType("LogReader.App.Controls.LongLogLineText");
+    private static readonly System.Reflection.PropertyInfo? LongLineText = LongLinePresenter?.GetProperty("Text");
+
     private static string? GetDisplayedText(ListBoxItem container)
-        => FindVisual<LongLogLineText>(container, presenter => presenter.Visibility == Visibility.Visible)?.Text ??
-           FindVisual<TextBlock>(container, block => block.Name == "HighlightedLineText" &&
-               block.Visibility == Visibility.Visible)?.Text;
+    {
+        if (LongLinePresenter != null && FindVisual<Control>(container, control =>
+                control.GetType() == LongLinePresenter && control.Visibility == Visibility.Visible) is { } presenter)
+            return (string?)LongLineText?.GetValue(presenter);
+
+        return FindVisual<TextBlock>(container, block => block.Name == "HighlightedLineText" &&
+            block.Visibility == Visibility.Visible)?.Text;
+    }
 
     private static T? FindVisual<T>(DependencyObject root, Func<T, bool> match) where T : DependencyObject
     {

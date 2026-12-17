@@ -1,5 +1,7 @@
 namespace LogReader.Core.Models;
 
+using System.Collections.Immutable;
+
 public enum SearchRequestSourceMode
 {
     DiskSnapshot,
@@ -157,7 +159,7 @@ public class SearchRequest
         => new()
         {
             Mode = scope.Mode,
-            LineNumbers = scope.LineNumbers.ToList()
+            LineNumbers = scope.LineNumbers is ImmutableArray<int> ? scope.LineNumbers : scope.LineNumbers.ToList()
         };
 
     private static string? NormalizeOptionalText(string? value)

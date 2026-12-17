@@ -14,6 +14,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
     internal const int MaximumFilteredTailLineBytes = 8 * 1024 * 1024;
     private const FileShare LogReadShare = FileShare.ReadWrite | FileShare.Delete;
     private const int GenerationStabilityAttemptCount = 2;
+    private readonly bool _useCombinedMetadata;
     private readonly Func<FileStream, DateTime> _lastWriteTimeUtcProvider;
     private readonly Func<FileStream, FileGenerationToken> _generationTokenProvider;
     private readonly Action<int>? _previewReadObserver;
@@ -22,6 +23,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
     public ChunkedLogReaderService()
         : this(GetLastWriteTimeUtc, FileGenerationTokenProvider.Capture)
     {
+        _useCombinedMetadata = true;
     }
 
     internal ChunkedLogReaderService(
@@ -52,11 +54,10 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         {
             ct.ThrowIfCancellationRequested();
             await using var stream = OpenReadStream(filePath, FileOptions.SequentialScan | FileOptions.Asynchronous);
-            var snapshotLength = GetSnapshotLength(stream.Length, encoding);
             var index = await BuildIndexAsync(
                 filePath,
                 stream,
-                snapshotLength,
+                CaptureIndexSnapshot(stream, encoding),
                 encoding,
                 maximumLineCount,
                 ct).ConfigureAwait(false);
@@ -72,22 +73,21 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
     private async Task<LineIndex> BuildIndexAsync(
         string filePath,
         FileStream stream,
-        long snapshotLength,
+        FileHandleSnapshot snapshot,
         FileEncoding encoding,
         int maximumLineCount,
         CancellationToken ct)
     {
+        var snapshotLength = snapshot.Length;
         var index = new LineIndex
         {
             FilePath = filePath,
-            GenerationToken = GetGenerationTokenOrUnknown(stream),
+            GenerationToken = snapshot.GenerationToken,
             LineOffsets = new MappedLineOffsets(GetWorkingMaximumLineCount(maximumLineCount))
         };
         try
         {
             index.LineOffsets.Add(0); // Seed first line candidate (trimmed for empty/BOM-only files)
-
-            var initialLastWriteTimeUtc = GetLastWriteTimeUtcOrDefault(stream);
 
             var buffer = new byte[BufferSize];
             var preamble = await ProbePreambleAsync(
@@ -125,7 +125,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
             index.FileSize = position;
             index.LastWriteTimeUtc = ResolveStableSnapshotTimestamp(
-                initialLastWriteTimeUtc,
+                snapshot.LastWriteTimeUtc,
                 GetLastWriteTimeUtcOrDefault(stream));
             index.LineOffsets.Freeze();
             return index;
@@ -207,9 +207,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         {
             ct.ThrowIfCancellationRequested();
             await using var stream = OpenReadStream(filePath, FileOptions.SequentialScan | FileOptions.Asynchronous);
-            var currentSize = GetSnapshotLength(stream.Length, encoding);
-            var openedGenerationToken = GetGenerationTokenOrUnknown(stream);
-            var openedLastWriteTimeUtc = GetLastWriteTimeUtcOrDefault(stream);
+            var (openedGenerationToken, currentSize, openedLastWriteTimeUtc) = CaptureIndexSnapshot(stream, encoding);
             var openedSnapshot = new FileMetadataSnapshot(currentSize, openedGenerationToken);
 
             var rebuildDecision = GetAutomaticRebuildDecision(
@@ -335,9 +333,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         FileMetadataSnapshot scanSnapshot;
         try
         {
-            scanSnapshot = new FileMetadataSnapshot(
-                GetSnapshotLength(ownedScanStream.Length, encoding),
-                GetGenerationTokenOrUnknown(ownedScanStream));
+            scanSnapshot = CaptureMetadataSnapshot(ownedScanStream, encoding);
         }
         catch (Exception ex) when (IsMetadataProbeException(ex))
         {
@@ -375,7 +371,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             rebuiltIndex = await BuildIndexAsync(
                 filePath,
                 ownedScanStream,
-                scanSnapshot.Length,
+                CaptureIndexSnapshot(ownedScanStream, encoding, scanSnapshot.Length),
                 encoding,
                 existingIndex.LineOffsets.MaximumCount,
                 ct).ConfigureAwait(false);
@@ -612,14 +608,34 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             : existingToken;
     }
 
+    private FileHandleSnapshot? TryCaptureSnapshot(FileStream stream)
+        => _useCombinedMetadata ? FileGenerationTokenProvider.TryCaptureSnapshot(stream) : null;
+
+    private FileHandleSnapshot CaptureIndexSnapshot(FileStream stream, FileEncoding encoding, long? admittedLength = null)
+    {
+        var snapshot = TryCaptureSnapshot(stream);
+        // A replacement must stay within the extent approved by automatic reload admission.
+        var length = admittedLength ?? GetSnapshotLength(snapshot?.Length ?? stream.Length, encoding);
+        return new FileHandleSnapshot(
+            snapshot?.GenerationToken ?? GetGenerationTokenOrUnknown(stream),
+            length,
+            snapshot?.LastWriteTimeUtc ?? GetLastWriteTimeUtcOrDefault(stream));
+    }
+
     private FileMetadataSnapshot CaptureMetadataSnapshot(
         string filePath,
         FileEncoding encoding)
     {
         using var stream = OpenReadStream(filePath, FileOptions.RandomAccess);
+        return CaptureMetadataSnapshot(stream, encoding);
+    }
+
+    private FileMetadataSnapshot CaptureMetadataSnapshot(FileStream stream, FileEncoding encoding)
+    {
+        var snapshot = TryCaptureSnapshot(stream);
         return new FileMetadataSnapshot(
-            GetSnapshotLength(stream.Length, encoding),
-            GetGenerationTokenOrUnknown(stream));
+            GetSnapshotLength(snapshot?.Length ?? stream.Length, encoding),
+            snapshot?.GenerationToken ?? GetGenerationTokenOrUnknown(stream));
     }
 
     private static bool IsRebuildEvidenceCorroborated(
@@ -779,6 +795,16 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             ? finalTimestamp
             : default;
 
+    private void VerifyIndexedRead(FileStream stream, FileGenerationToken expectedToken, long indexedLength)
+    {
+        var snapshot = TryCaptureSnapshot(stream);
+        var token = snapshot?.GenerationToken ?? GetGenerationTokenOrUnknown(stream);
+        if (expectedToken.IsKnown && token.IsKnown && token != expectedToken)
+            throw new IOException("The file changed before the indexed lines could be read.");
+        if ((snapshot?.Length ?? stream.Length) < indexedLength)
+            throw new IOException("The file was truncated before the indexed lines could be read.");
+    }
+
     public async Task<IReadOnlyList<string>> ReadLinesAsync(string filePath, LineIndex index, int startLine, int count, FileEncoding encoding, CancellationToken ct = default)
     {
         if (startLine < 0 || startLine >= index.LineCount || count <= 0)
@@ -795,16 +821,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
         await using var stream = OpenReadStream(filePath, FileOptions.Asynchronous);
 
-        var openedGenerationToken = GetGenerationTokenOrUnknown(stream);
-        if (index.GenerationToken.IsKnown &&
-            openedGenerationToken.IsKnown &&
-            index.GenerationToken != openedGenerationToken)
-        {
-            throw new IOException("The file changed before the indexed lines could be read.");
-        }
-
-        if (stream.Length < index.FileSize)
-            throw new IOException("The file was truncated before the indexed lines could be read.");
+        VerifyIndexedRead(stream, index.GenerationToken, index.FileSize);
 
         var targetLineCount = endLine - startLine + 1;
         var result = new List<string>(targetLineCount);
@@ -866,16 +883,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         var enc = EncodingHelper.GetEncoding(encoding);
         await using var stream = OpenReadStream(filePath, FileOptions.Asynchronous);
 
-        var openedGenerationToken = GetGenerationTokenOrUnknown(stream);
-        if (index.GenerationToken.IsKnown &&
-            openedGenerationToken.IsKnown &&
-            index.GenerationToken != openedGenerationToken)
-        {
-            throw new IOException("The file changed before the indexed lines could be read.");
-        }
-
-        if (stream.Length < index.FileSize)
-            throw new IOException("The file was truncated before the indexed lines could be read.");
+        VerifyIndexedRead(stream, index.GenerationToken, index.FileSize);
 
         var result = new List<BoundedIndexedLine>(endLine - startLine + 1);
         var remainingCharacters = maximumTotalCharacters;
@@ -934,16 +942,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
         var enc = EncodingHelper.GetEncoding(snapshot.Encoding);
         await using var stream = OpenReadStream(filePath, FileOptions.Asynchronous);
-        var openedGenerationToken = GetGenerationTokenOrUnknown(stream);
-        if (snapshot.GenerationToken.IsKnown &&
-            openedGenerationToken.IsKnown &&
-            snapshot.GenerationToken != openedGenerationToken)
-        {
-            throw new IOException("The file changed before the indexed lines could be read.");
-        }
-
-        if (stream.Length < snapshot.FileSize)
-            throw new IOException("The file was truncated before the indexed lines could be read.");
+        VerifyIndexedRead(stream, snapshot.GenerationToken, snapshot.FileSize);
 
         var result = new List<BoundedIndexedLine>(Math.Min(snapshot.Lines.Length, orderedLineNumbers.Count));
         var selected = new HashSet<int>();
@@ -988,12 +987,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
         var encoding = EncodingHelper.GetEncoding(snapshot.Encoding);
         await using var stream = OpenReadStream(filePath, FileOptions.Asynchronous);
-        var openedGenerationToken = GetGenerationTokenOrUnknown(stream);
-        if (snapshot.GenerationToken.IsKnown && openedGenerationToken.IsKnown &&
-            snapshot.GenerationToken != openedGenerationToken)
-            throw new IOException("The file changed before the indexed lines could be read.");
-        if (stream.Length < snapshot.FileSize)
-            throw new IOException("The file was truncated before the indexed lines could be read.");
+        VerifyIndexedRead(stream, snapshot.GenerationToken, snapshot.FileSize);
 
         var lines = new List<BoundedIndexedLine>(Math.Min(count, snapshot.Lines.Length));
         long batchBytes = 0;

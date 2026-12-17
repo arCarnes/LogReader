@@ -65,9 +65,10 @@ public partial class ChunkedLogReaderService
             _index?.Dispose();
             _index = null;
             _stream = OpenScanStream();
-            _extent = GetSnapshotLength(_stream.Length, _encoding);
-            _initialWriteTime = _owner.GetLastWriteTimeUtcOrDefault(_stream);
-            _observedLength = _stream.Length;
+            var snapshot = _owner.TryCaptureSnapshot(_stream);
+            _extent = GetSnapshotLength(snapshot?.Length ?? _stream.Length, _encoding);
+            _initialWriteTime = snapshot?.LastWriteTimeUtc ?? _owner.GetLastWriteTimeUtcOrDefault(_stream);
+            _observedLength = snapshot?.Length ?? _stream.Length;
             _observedWriteTime = _initialWriteTime;
             _prefixCount = (int)Math.Min(_prefix.Length, _observedLength);
             if (!await ReadEvidenceAsync(_stream, _prefix.AsMemory(0, _prefixCount), 0, ct).ConfigureAwait(false))
@@ -82,7 +83,7 @@ public partial class ChunkedLogReaderService
             _index = new LineIndex
             {
                 FilePath = _path,
-                GenerationToken = _owner.GetGenerationTokenOrUnknown(_stream),
+                GenerationToken = snapshot?.GenerationToken ?? _owner.GetGenerationTokenOrUnknown(_stream),
                 LineOffsets = new MappedLineOffsets(int.MaxValue, spillDuringBuild: true, diagnostics: _diagnostics)
             };
             _index.LineOffsets.Add(_position);
@@ -94,9 +95,10 @@ public partial class ChunkedLogReaderService
             // handle: the file may have changed after creation but before the first scan.
             var reopened = _stream ?? OpenScanStream();
             _stream = reopened; // Own it even if metadata inspection throws before validation.
-            var token = _owner.GetGenerationTokenOrUnknown(reopened);
-            var writeTime = _owner.GetLastWriteTimeUtcOrDefault(reopened);
-            var length = reopened.Length;
+            var snapshot = _owner.TryCaptureSnapshot(reopened);
+            var token = snapshot?.GenerationToken ?? _owner.GetGenerationTokenOrUnknown(reopened);
+            var writeTime = snapshot?.LastWriteTimeUtc ?? _owner.GetLastWriteTimeUtcOrDefault(reopened);
+            var length = snapshot?.Length ?? reopened.Length;
             var compatible = false;
             try
             {
@@ -275,9 +277,10 @@ public partial class ChunkedLogReaderService
     {
         await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, LogReadShare, bufferSize: 1,
             options: FileOptions.Asynchronous | FileOptions.RandomAccess);
-        var token = GetGenerationTokenOrUnknown(stream);
-        var extent = GetSnapshotLength(stream.Length, encoding);
-        var initialWrite = GetLastWriteTimeUtcOrDefault(stream);
+        var snapshot = TryCaptureSnapshot(stream);
+        var token = snapshot?.GenerationToken ?? GetGenerationTokenOrUnknown(stream);
+        var extent = GetSnapshotLength(snapshot?.Length ?? stream.Length, encoding);
+        var initialWrite = snapshot?.LastWriteTimeUtc ?? GetLastWriteTimeUtcOrDefault(stream);
         var bytesRead = 0;
         void ObserveRead(int count)
         {
@@ -288,14 +291,16 @@ public partial class ChunkedLogReaderService
             => new(Array.Empty<RecentLogPreviewLine>(), token, extent, encoding, bytesRead, reason);
         if (!token.IsKnown)
             return Unavailable("Recent lines preview unavailable: the file identity could not be verified.");
-        var prefix = new byte[(int)Math.Min(64, stream.Length)];
+        var prefix = new byte[(int)Math.Min(64, snapshot?.Length ?? stream.Length)];
         if (!await InteractiveIndexBuild.ReadEvidenceAsync(stream, prefix, 0, ct, ObserveRead).ConfigureAwait(false))
             return Unavailable("Recent lines preview unavailable: the file changed during capture.");
         var preamble = await ProbePreambleAsync(stream, extent, encoding, ct, ObserveRead).ConfigureAwait(false);
         if (preamble.IsPartial || extent <= preamble.ContentOffset)
         {
             using var emptyCurrent = OpenReadStream(filePath, FileOptions.RandomAccess);
-            if (GetGenerationTokenOrUnknown(emptyCurrent) != token || GetLastWriteTimeUtcOrDefault(emptyCurrent) != initialWrite ||
+            var emptySnapshot = TryCaptureSnapshot(emptyCurrent);
+            if ((emptySnapshot?.GenerationToken ?? GetGenerationTokenOrUnknown(emptyCurrent)) != token ||
+                (emptySnapshot?.LastWriteTimeUtc ?? GetLastWriteTimeUtcOrDefault(emptyCurrent)) != initialWrite ||
                 !await InteractiveIndexBuild.MatchesEvidenceAsync(emptyCurrent, prefix, 0, ct, ObserveRead).ConfigureAwait(false))
                 return Unavailable("Recent lines preview unavailable: the file changed during capture.");
             return new(Array.Empty<RecentLogPreviewLine>(), token, extent, encoding, bytesRead);
@@ -321,9 +326,18 @@ public partial class ChunkedLogReaderService
         var boundary = buffer[^boundaryCount..];
         var boundaryOffset = extent - boundaryCount;
         ct.ThrowIfCancellationRequested();
+        bool MatchesPreviewMetadata(FileStream candidate)
+        {
+            var metadata = TryCaptureSnapshot(candidate);
+            if ((metadata?.GenerationToken ?? GetGenerationTokenOrUnknown(candidate)) != token)
+                return false;
+            var size = metadata?.Length ?? candidate.Length;
+            return size > extent || size == extent &&
+                (metadata?.LastWriteTimeUtc ?? GetLastWriteTimeUtcOrDefault(candidate)) == initialWrite;
+        }
+
         using var current = OpenReadStream(filePath, FileOptions.RandomAccess);
-        if (GetGenerationTokenOrUnknown(current) != token || current.Length < extent ||
-            current.Length == extent && GetLastWriteTimeUtcOrDefault(current) != initialWrite ||
+        if (!MatchesPreviewMetadata(current) ||
             !await InteractiveIndexBuild.MatchesEvidenceAsync(current, prefix, 0, ct, ObserveRead).ConfigureAwait(false) ||
             !await InteractiveIndexBuild.MatchesEvidenceAsync(current, boundary, boundaryOffset, ct, ObserveRead).ConfigureAwait(false))
             return Unavailable("Recent lines preview unavailable: the file changed during the read.");
@@ -385,8 +399,7 @@ public partial class ChunkedLogReaderService
         }
         lines.Reverse();
         using var verified = OpenReadStream(filePath, FileOptions.RandomAccess);
-        if (GetGenerationTokenOrUnknown(verified) != token || verified.Length < extent ||
-            verified.Length == extent && GetLastWriteTimeUtcOrDefault(verified) != initialWrite ||
+        if (!MatchesPreviewMetadata(verified) ||
             !await InteractiveIndexBuild.MatchesEvidenceAsync(verified, prefix, 0, ct, ObserveRead).ConfigureAwait(false) ||
             !await InteractiveIndexBuild.MatchesEvidenceAsync(verified, boundary, boundaryOffset, ct, ObserveRead).ConfigureAwait(false))
             return Unavailable("Recent lines preview unavailable: the file changed during decoding.");

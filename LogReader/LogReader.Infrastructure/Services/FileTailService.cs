@@ -417,10 +417,11 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
                 FileShare.ReadWrite | FileShare.Delete,
                 bufferSize: 1,
                 FileOptions.RandomAccess);
-            var generationToken = FileGenerationTokenProvider.Capture(stream);
+            var snapshot = FileGenerationTokenProvider.TryCaptureSnapshot(stream);
+            var generationToken = snapshot?.GenerationToken ?? FileGenerationTokenProvider.Capture(stream);
             return new TailFileSnapshot(
                 true,
-                stream.Length,
+                snapshot?.Length ?? stream.Length,
                 generationToken.IsKnown
                     ? $"{generationToken.VolumeId:X16}:{generationToken.FileId:X16}"
                     : null);

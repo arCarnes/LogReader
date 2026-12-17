@@ -10,6 +10,29 @@ using System.Security.Cryptography;
 
 public sealed class UncPerformanceFixtureTests
 {
+    [Fact]
+    public async Task SearchMatchingRecipes_ValidateResultsAndCleanUpFixtures()
+    {
+        var root = Directory.CreateTempSubdirectory("WeezTail-search-");
+        try
+        {
+            foreach (var workload in SearchMatchingMeasurements.Workloads)
+            {
+                var sample = await SearchMatchingMeasurements.MeasureAsync(root.FullName, workload with { Lines = 4097 }, default);
+                Assert.Equal(workload.Label, sample.Label);
+                Assert.Equal(64, sample.FixtureSha256.Length);
+                Assert.Equal(64, sample.ExactResultSha256.Length);
+                Assert.Equal(workload.HitInterval == 0, sample.MatchingLines == 0);
+                Assert.Equal(sample.MatchingLines * (workload.Repeated ? 2 : 1), sample.Occurrences);
+            }
+            Assert.Empty(root.EnumerateFileSystemInfos());
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(FileEncoding.Utf8)]
     [InlineData(FileEncoding.Utf16)]

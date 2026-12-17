@@ -15,6 +15,11 @@ try
 {
     using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(10));
     var ct = cancellation.Token;
+    if (args.Length == 2 && args[0] == "search-matching")
+    {
+        await SearchMatchingMeasurements.RunAsync(args[1], ct);
+        return 0;
+    }
     if (Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyConfigurationAttribute>()?.Configuration != "Release")
         throw new InvalidOperationException("Measurements require a Release build.");
     if (args.Length == 2 && args[0] == "index-batches")
@@ -22,9 +27,9 @@ try
         await IndexBatchMeasurements.RunAsync(args[1], ct);
         return 0;
     }
-    if (args.Length == 4 && args[0] == "mcp-sample")
+    if (args.Length is 4 or 5 && args[0] == "mcp-sample")
     {
-        await McpWorkflowMeasurements.RunAsync(args[1], args[2], args[3], ct);
+        await McpWorkflowMeasurements.RunAsync(args[1], args[2], args[3], ct, args.Length == 5 ? args[4] : null);
         return 0;
     }
     if (args.Length is 2 or 3 && args[0] is "prepare-large" or "prepare-large-utf16")
@@ -43,9 +48,13 @@ try
         await LargeLogComponentMeasurement.RunAsync(args[1], args[2], ct);
         return 0;
     }
-    if (args.Length == 3 && args[0] == "prepare" && args[2] is "local" or "unc")
+    if (args.Length is 3 or 4 && args[0] == "prepare" && args[2] is "local" or "unc" or "unc-small" &&
+        (args.Length == 3 || args[3] == "mcp-evaluation"))
     {
-        var prepared = await FixtureStore.PrepareAsync(Path.GetFullPath(args[1]), args[2] == "unc", ct);
+        var root = Path.GetFullPath(args[1]);
+        var prepared = await FixtureStore.PrepareAsync(root, args[2] != "local", ct, smallUnc: args[2] == "unc-small");
+        if (args.Length == 4)
+            prepared = await McpWorkflowMeasurements.AddEvaluationFixturesAsync(root, prepared, ct);
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             prepared.Recipe, prepared.RemoteStatus, prepared.RemoteDiscoveredFiles,
@@ -54,7 +63,7 @@ try
         return 0;
     }
     if (args.Length != 3 || args[0] != "sample")
-        throw new ArgumentException("Usage: prepare <new-local-fixture-directory> <local|unc> OR sample <private-manifest> <new-local-report> OR index-batches <new-local-report>");
+        throw new ArgumentException("Usage: prepare <new-local-fixture-directory> <local|unc|unc-small> OR sample <private-manifest> <new-local-report> OR index-batches <new-local-report> OR search-matching <new-local-report>");
 
     var manifestPath = Path.GetFullPath(args[1]);
     var output = Path.GetFullPath(args[2]);
