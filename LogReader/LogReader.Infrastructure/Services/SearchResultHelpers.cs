@@ -21,7 +21,7 @@ internal static class SearchResultHelpers
         };
     }
 
-    internal static void AccountResumableLine(SearchResult result, SearchRequest request,
+    internal static void AccountMatchingLine(SearchResult result, SearchRequest request,
         int occurrences, ParsedTimestamp? timestamp)
     {
         if (occurrences == 0)

@@ -27,7 +27,7 @@ jobs:
         run: ./.github/scripts/Invoke-InteractiveDesktopTests.ps1
       - name: Upload interactive test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interactive-desktop-results
           path: artifacts/test-results/interactive-desktop/**/*.trx

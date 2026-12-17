@@ -734,6 +734,94 @@ public sealed partial class HeadlessLogQueryBackendTests
     }
 
     [Fact]
+    public async Task ResumableCount_AccountsForMissRunsBetweenHitsAcrossByteSlices()
+    {
+        var lines = Enumerable.Range(1, 700).Select(number => number switch
+        {
+            280 => "needle needle",
+            601 => "needle",
+            _ => number % 2 == 0 ? "ordinary café" : "ordinary"
+        });
+        var text = string.Join("\r\n", lines);
+        var path = await CreateFileAsync("count-miss-runs.log", text);
+        using var backend = CreateBackend(CreateSnapshot(("file", path)),
+            limits: LogQueryEffectiveLimits.Default with { SearchScanBytes = 1801 });
+
+        var response = await backend.CountLogsAsync(new LogCountQuery
+        {
+            Targets = [new(ConfiguredLogTargetKind.LogFile, "file")], Query = "needle"
+        });
+        long evaluatedBytes = 0;
+        for (var page = 0; page < 20; page++)
+        {
+            Assert.Empty(response.Errors);
+            var result = Assert.IsType<LogCountResult>(response.Result);
+            evaluatedBytes += result.Statistics.BytesEvaluated;
+            if (result.NextCursor is not { } cursor)
+            {
+                Assert.True(result.IsComplete);
+                Assert.Equal(2, result.MatchingLineCount);
+                Assert.Equal(3, result.MatchOccurrenceCount);
+                Assert.Equal(700, result.TimestampCoverage.EvaluatedLineCount);
+                Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(text), evaluatedBytes);
+                return;
+            }
+            response = await backend.ContinueLogCountAsync(cursor);
+        }
+        Assert.Fail("Count did not complete within the expected byte slices.");
+    }
+
+    [Fact]
+    public async Task ResumableCount_RetainsMissBytesWhenDeadlineInterruptsAFill()
+    {
+        const string text = "first miss\nsecond miss\nneedle";
+        var path = await CreateFileAsync("count-miss-deadline.log", text);
+        var scanner = new PauseOnThirdReadScanner(new ResumableLogScanner(new FileEncodingDetectionService()));
+        using var backend = CreateBackend(CreateSnapshot(("file", path)), scanner: scanner);
+        var first = await backend.CountLogsAsync(new LogCountQuery
+        {
+            Targets = [new(ConfiguredLogTargetKind.LogFile, "file")], Query = "needle", TimeoutMilliseconds = 1000
+        }).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, scanner.Reads);
+        Assert.Equal("deadline_exceeded", Assert.Single(first.Errors).Code);
+        var partial = Assert.IsType<LogCountResult>(first.Result);
+        var cursor = Assert.IsType<string>(partial.NextCursor);
+        var continued = await backend.ContinueLogCountAsync(cursor).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(continued.Errors);
+        var complete = Assert.IsType<LogCountResult>(continued.Result);
+        Assert.True(complete.IsComplete);
+        Assert.Equal(1, complete.MatchingLineCount);
+        Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(text),
+            partial.Statistics.BytesEvaluated + complete.Statistics.BytesEvaluated);
+    }
+
+    private sealed class PauseOnThirdReadScanner(IResumableLogScanner scanner) : IResumableLogScanner
+    {
+        private int _reads;
+        public int Reads => Volatile.Read(ref _reads);
+
+        public System.Text.RegularExpressions.Regex? PrepareRegex(SearchRequest request) => scanner.PrepareRegex(request);
+
+        public async Task<IResumableLogScan> OpenAsync(string path, ResumableFileCheckpoint checkpoint, CancellationToken ct)
+            => new Scan(this, await scanner.OpenAsync(path, checkpoint, ct));
+
+        private sealed class Scan(PauseOnThirdReadScanner owner, IResumableLogScan inner) : IResumableLogScan
+        {
+            public async Task<EvaluatedScanLine?> ReadNextAsync(SearchRequest request,
+                System.Text.RegularExpressions.Regex? regex, ScanWorkBudget budget, int maximumLineBytes, CancellationToken ct)
+            {
+                if (Interlocked.Increment(ref owner._reads) == 3)
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return await inner.ReadNextAsync(request, regex, budget, maximumLineBytes, ct);
+            }
+
+            public void ValidateAfterRead() => inner.ValidateAfterRead();
+
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task ResumableCount_BucketsAndRetryAreCumulativeReplacements()
     {
         var path = await CreateFileAsync("resume-count.log", "2026-10-01 10:00:00 needle needle\n2026-10-01 10:01:00 needle");

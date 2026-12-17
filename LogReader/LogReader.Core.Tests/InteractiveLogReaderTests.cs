@@ -137,6 +137,36 @@ public sealed class InteractiveLogReaderTests : IDisposable
         Assert.Equal(1, build.Progress.Attempt);
     }
 
+    [Fact]
+    public async Task SuspendedIndex_SameLengthRewriteAtCheckpointRestartsWithFreshMetadata()
+    {
+        const int quantum = 65536;
+        var path = await WriteAsync(new string('x', quantum + 10), FileEncoding.Utf8);
+        var originalTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(path, originalTime);
+        var reader = (IInteractiveLogReaderService)new ChunkedLogReaderService();
+        await using var build = await reader.CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
+        Assert.False(await build.AdvanceAsync(quantum, () => false, default));
+        await build.SuspendAsync();
+
+        // Preserve identity, length and prefix. Only the write time signals a boundary recheck.
+        using (var writer = File.OpenWrite(path))
+        {
+            writer.Position = quantum - 1;
+            writer.WriteByte((byte)'\n');
+        }
+        var changedTime = originalTime.AddMinutes(1);
+        File.SetLastWriteTimeUtc(path, changedTime);
+
+        Assert.False(await build.AdvanceAsync(quantum, () => false, default));
+        Assert.Equal(2, build.Progress.Attempt);
+        Assert.True(await build.AdvanceAsync(quantum, () => false, default));
+        using var index = build.TakeCompletedIndex();
+        Assert.Equal(changedTime, index.LastWriteTimeUtc);
+        Assert.Equal(2, index.LineCount);
+        Assert.Equal(quantum, index.LineOffsets[1]);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

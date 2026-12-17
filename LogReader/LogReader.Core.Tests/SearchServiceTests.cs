@@ -34,6 +34,236 @@ public class SearchServiceTests : IAsyncLifetime
         return path;
     }
 
+    private async Task CheckDiskAndRangeAsync(string[] lines, SearchRequest request, Action<SearchResult> check,
+        SearchLineScope? scope = null)
+    {
+        var path = await CreateTestFile("paired.log", string.Join("\r\n", lines));
+        request.FilePaths = [path];
+        if (scope != null)
+            request.LineScopesByFilePath[path] = scope;
+        request.StartLineNumber ??= 1;
+        request.EndLineNumber ??= lines.Length;
+        check(await _searchService.SearchFileAsync(path, request, FileEncoding.Utf8));
+        check(await _searchService.SearchFileRangeAsync(path, request, FileEncoding.Utf8,
+            (start, count, _, _) => Task.FromResult<IReadOnlyList<string>>(lines.Skip(start).Take(count).ToArray())));
+    }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 2)]
+    public async Task LiteralSearch_AdjacentUnicodeAndOverlappingCandidates(bool caseSensitive, int expectedCount)
+    {
+        var request = new SearchRequest { Query = "éé", CaseSensitive = caseSensitive };
+        await CheckDiskAndRangeAsync(["miss", "😀ééééé ÉÉ"], request, result =>
+        {
+            Assert.Null(result.Error);
+            Assert.True(result.IsEvaluationComplete);
+            Assert.Equal(2, result.EvaluatedThroughLine);
+            Assert.Equal(1, result.MatchingLineCount);
+            Assert.Equal(expectedCount, result.MatchOccurrenceCount);
+            var hit = Assert.Single(result.Hits);
+            Assert.Equal(2, hit.LineNumber);
+            Assert.Equal(new[] { 2, 4, 8 }.Take(expectedCount), hit.Matches.Select(m => m.MatchStart));
+            Assert.All(hit.Matches, m => Assert.Equal(2, m.MatchLength));
+        });
+    }
+
+    [Fact]
+    public async Task LiteralSearch_TruncatedWindowClipsHighlightsAndCountsHiddenOccurrences()
+    {
+        var request = new SearchRequest { Query = "WARN", MaxRetainedLineTextLength = 14 };
+        await CheckDiskAndRangeAsync([new string('x', 100_000) + "WARNWARNWARN"], request, result =>
+        {
+            Assert.Equal(3, result.MatchOccurrenceCount);
+            var hit = Assert.Single(result.Hits);
+            Assert.True(hit.LineTextTruncated);
+            Assert.Equal("...xxWARNWA...", hit.LineText);
+            Assert.Equal((5, 4), (hit.MatchStart, hit.MatchLength));
+            Assert.Equal(100_000, hit.OriginalMatchStart);
+            Assert.Equal(new[] { (5, 4), (9, 2) }, hit.Matches.Select(m => (m.MatchStart, m.MatchLength)));
+            Assert.Equal(new[] { (100_000, 4), (100_004, 4) },
+                hit.Matches.Select(m => (m.OriginalMatchStart!.Value, m.OriginalMatchLength!.Value)));
+        });
+    }
+
+    [Theory]
+    [InlineData(0, false, 1, 2, 1)]
+    [InlineData(1, false, 2, 5, 3)]
+    [InlineData(0, true, 3, 6, 4)]
+    [InlineData(1, true, 3, 6, 4)]
+    public async Task LiteralSearch_CappedLinesStillContributeAllOccurrences(
+        int limit, bool keepGoing, int matchingLines, int occurrences, int boundary)
+    {
+        var request = new SearchRequest
+        {
+            Query = "aa", MaxHitsPerFile = limit, ContinueEvaluatingAfterHitLimit = keepGoing
+        };
+        await CheckDiskAndRangeAsync(["aaaaa", "miss", "aaaaaa", "aa"], request, result =>
+        {
+            Assert.Null(result.Error);
+            Assert.True(result.HitLimitExceeded);
+            Assert.Equal(limit, result.Hits.Count);
+            Assert.Equal(keepGoing, result.IsEvaluationComplete);
+            Assert.Equal(matchingLines, result.MatchingLineCount);
+            Assert.Equal(occurrences, result.MatchOccurrenceCount);
+            Assert.Equal(boundary, result.EvaluatedThroughLine);
+        });
+    }
+
+    [Theory]
+    [InlineData(FileEncoding.Utf8)]
+    [InlineData(FileEncoding.Utf16)]
+    [InlineData(FileEncoding.Utf16Be)]
+    public async Task LiteralSearch_DecodedBlockBoundariesPreserveLinesAndSplitMatches(FileEncoding encoding)
+    {
+        const int block = 32 * 1024;
+        var path = Path.Combine(_testDir, "split.log");
+        // First block ends in CR, second splits the surrogate pair, last line has no terminator.
+        var text = new string('a', block - 1) + "\r\n" + new string('é', block - 2) + "😀hit\r" +
+            "\r\n😀hit\n" + new string('b', 3 * block) + "😀hit";
+        var encoder = encoding switch
+        {
+            FileEncoding.Utf16 => new UnicodeEncoding(false, false),
+            FileEncoding.Utf16Be => new UnicodeEncoding(true, false),
+            _ => (Encoding)new UTF8Encoding(false)
+        };
+        await File.WriteAllTextAsync(path, text, encoder);
+
+        var result = await _searchService.SearchFileAsync(path, new SearchRequest { Query = "😀HIT" }, encoding);
+
+        Assert.Null(result.Error);
+        Assert.True(result.IsEvaluationComplete);
+        Assert.Equal(5, result.EvaluatedThroughLine);
+        Assert.Equal(3, result.MatchOccurrenceCount);
+        Assert.Equal(new long[] { 2, 4, 5 }, result.Hits.Select(hit => hit.LineNumber));
+        Assert.Equal(new[] { block - 2, 0, 3 * block }, result.Hits.Select(hit => hit.MatchStart));
+        Assert.All(result.Hits, hit => Assert.Equal("😀hit", hit.LineText.Substring(hit.MatchStart, hit.MatchLength)));
+
+        var filter = await _searchService.FilterFileAsync(path, new SearchRequest { Query = "😀HIT" }, encoding);
+        Assert.Null(filter.Error);
+        Assert.Equal(new[] { 2, 4, 5 }, filter.MatchingLineNumbers);
+        Assert.Equal(5, filter.EvaluatedThroughLine);
+        Assert.Equal(result.GenerationEvidence, filter.GenerationEvidence);
+    }
+
+    [Theory]
+    [InlineData(0, 3)]
+    [InlineData(1, 5)]
+    [InlineData(2, 6)]
+    public async Task LiteralFilter_RespectsBoundsExclusionsAndCompactHitLimit(int limit, int expectedBoundary)
+    {
+        var path = await CreateTestFile("compact-limit.log", "hit\r\nHIT\rhit hit\nhit\r\nhit\r\nmiss\nhit");
+        var request = new SearchRequest
+        {
+            Query = "hit", CaseSensitive = true, StartLineNumber = 2, EndLineNumber = 6,
+            MaxHitsPerFile = limit, ContinueEvaluatingAfterHitLimit = true
+        };
+        request.LineScopesByFilePath[path] = new SearchLineScope { Mode = SearchLineScopeMode.Exclude, LineNumbers = [4] };
+
+        var result = await _searchService.FilterFileAsync(path, request, FileEncoding.Utf8);
+
+        Assert.Null(result.Error);
+        Assert.Equal(new[] { 3, 5 }.Take(limit), result.MatchingLineNumbers);
+        Assert.Equal(expectedBoundary, result.EvaluatedThroughLine);
+        Assert.Equal(limit < 2, result.HitLimitExceeded);
+        Assert.False(result.HasParseableTimestamps);
+    }
+
+    [Theory]
+    [InlineData("\r")]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task LiteralSearch_TerminatorAtBlockEndDoesNotAddAnEmptyLine(string terminator)
+    {
+        var path = await CreateTestFile("end.log", "hit".PadRight(32 * 1024 - 1) + terminator);
+        var result = await _searchService.SearchFileAsync(path, new SearchRequest { Query = "hit" }, FileEncoding.Utf8);
+        Assert.Null(result.Error);
+        Assert.Single(result.Hits);
+        Assert.Equal(1, result.EvaluatedThroughLine);
+    }
+
+    [Theory]
+    [InlineData("12:00", "12:01")]
+    [InlineData("2026-12-15T12:00:00Z", "2026-12-15T12:01:00Z")]
+    public async Task TimestampedLiteralSearch_FirstValidMissAndMixedCandidates(string from, string to)
+    {
+        var request = new SearchRequest { Query = "warn", FromTimestamp = from, ToTimestamp = to };
+        await CheckDiskAndRangeAsync(
+        [
+            "invalid WARN",
+            "99:99:99 WARN",
+            "2026-12-15T11:59:59Z info",
+            "2026-12-15T12:00:00Z info",
+            "missing WARN",
+            "2026-12-15T12:01:01Z WARN",
+            "2026-12-15T12:01:00Z WARN warn"
+        ], request, result =>
+        {
+            Assert.Null(result.Error);
+            Assert.True(result.HasParseableTimestamps);
+            Assert.True(result.IsEvaluationComplete);
+            Assert.Equal(7, result.EvaluatedThroughLine);
+            Assert.Equal(1, result.MatchingLineCount);
+            Assert.Equal(2, result.MatchOccurrenceCount);
+            var hit = Assert.Single(result.Hits);
+            Assert.Equal(7, hit.LineNumber);
+            Assert.Equal(new[] { 21, 26 }, hit.Matches.Select(m => m.MatchStart));
+        });
+    }
+
+    [Theory]
+    [InlineData(SearchLineScopeMode.IncludeOnly, true)]
+    [InlineData(SearchLineScopeMode.IncludeOnly, false)]
+    [InlineData(SearchLineScopeMode.Exclude, true)]
+    [InlineData(SearchLineScopeMode.Exclude, false)]
+    public async Task TimestampedLiteralSearch_OnlyScopedLinesCanEstablishAvailability(
+        SearchLineScopeMode mode, bool includeTimestamp)
+    {
+        var request = new SearchRequest
+        {
+            Query = "warn", FromTimestamp = "12:00", StartLineNumber = 2, EndLineNumber = 4
+        };
+        var scope = new SearchLineScope
+        {
+            Mode = mode,
+            LineNumbers = mode == SearchLineScopeMode.IncludeOnly
+                ? (includeTimestamp ? [2, 3, 4] : [2, 4])
+                : (includeTimestamp ? [] : [3])
+        };
+        await CheckDiskAndRangeAsync(["12:00:00 WARN", "missing", "11:00:00 info", "invalid", "12:00:00 WARN"],
+            request, result =>
+            {
+                Assert.Null(result.Error);
+                Assert.Empty(result.Hits);
+                Assert.Equal(includeTimestamp, result.HasParseableTimestamps);
+                Assert.Equal(4, result.EvaluatedThroughLine);
+                Assert.True(result.IsEvaluationComplete);
+            }, scope);
+    }
+
+    [Fact]
+    public async Task TimestampedLiteralSearch_RetryDiscardsFirstGenerationTimestampEvidence()
+    {
+        var path = await CreateTestFile("retry-time.log", "12:00:00 INFO\n");
+        var calls = 0;
+        var service = new SearchService(RegexPatternFactory.Create, _ =>
+        {
+            var call = Interlocked.Increment(ref calls);
+            if (call == 2)
+                File.WriteAllText(path, "missing WARN\n");
+            return FileGenerationToken.Create(1, call == 1 ? 10UL : 11UL);
+        });
+        var request = new SearchRequest { Query = "WARN", FromTimestamp = "12:00" };
+        var result = await service.SearchFileAsync(path, request, FileEncoding.Utf8);
+
+        Assert.Null(result.Error);
+        Assert.Equal(5, calls);
+        Assert.True(result.IsEvaluationComplete);
+        Assert.False(result.HasParseableTimestamps);
+        Assert.Empty(result.Hits);
+        Assert.Equal(FileGenerationCorrelation.Current, result.GenerationEvidence.Correlation);
+    }
+
     [Fact]
     public async Task PlainTextSearch_FindsMatches()
     {
@@ -181,6 +411,32 @@ public class SearchServiceTests : IAsyncLifetime
         Assert.Single(result.Hits);
         Assert.Equal(token, result.GenerationEvidence.Token);
         Assert.Equal(FileGenerationCorrelation.Current, result.GenerationEvidence.Correlation);
+    }
+
+    [Theory]
+    [InlineData(FileEncoding.Utf16)]
+    [InlineData(FileEncoding.Utf16Be)]
+    public async Task SearchAndFilter_PartialUtf16UnitBoundsScanButPreservesRawVerificationLength(FileEncoding encoding)
+    {
+        var path = Path.Combine(_testDir, "partial.log");
+        var bytes = EncodingHelper.GetEncoding(encoding).GetBytes("match\nx");
+        await File.WriteAllBytesAsync(path, bytes[..^1]);
+        var request = new SearchRequest { Query = "match", FilePaths = [path] };
+
+        var search = await _searchService.SearchFileAsync(path, request, encoding);
+        request.Usage = SearchRequestUsage.FilterApply;
+        var filter = await _searchService.FilterFileAsync(path, request, encoding);
+
+        Assert.Null(search.Error);
+        Assert.Equal(bytes.Length - 2, search.ScannedFileSize);
+        Assert.Equal(File.GetLastWriteTimeUtc(path), search.ScannedLastWriteTimeUtc);
+        Assert.True(search.FileChangedDuringOrAfterScan);
+        Assert.Equal(1, search.EvaluatedThroughLine);
+        Assert.Equal("match", Assert.Single(search.Hits).LineText);
+        Assert.Null(filter.Error);
+        Assert.Equal(1, filter.EvaluatedThroughLine);
+        Assert.Equal(new[] { 1 }, filter.MatchingLineNumbers);
+        Assert.Equal(search.GenerationEvidence, filter.GenerationEvidence);
     }
 
     [Fact]

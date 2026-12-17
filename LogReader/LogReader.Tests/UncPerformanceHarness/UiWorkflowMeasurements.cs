@@ -43,7 +43,9 @@ internal static partial class UiWorkflowMeasurements
                     ? f.Label.Length == 9 && f.Label.StartsWith("local-", StringComparison.Ordinal) && char.IsAsciiDigit(f.Label[6])
                     : f.Label.StartsWith("unc-", StringComparison.Ordinal))
                 .OrderBy(f => f.Label, StringComparer.Ordinal).ToArray();
-            foreach (var count in new[] { 1, 10, 100 })
+            var counts = storage == "unc" && manifest.Recipe == FixtureStore.SmallUncRecipe
+                ? new[] { 1, 3 } : new[] { 1, 10, 100 };
+            foreach (var count in counts)
             {
                 var files = available.Take(count).ToArray();
                 var label = $"{storage}-{count}";

@@ -89,6 +89,8 @@ public sealed class UncPerformanceDesktopTests
                 Assert.True(samples.Single(sample => sample.Operation == "scroll-dump").Units > 0);
             if (indexDuringScroll)
             {
+                Assert.Contains(samples, sample => sample.Operation is "render-scroll-short" or "render-scroll-dump" &&
+                    sample.BackgroundIndexOverlapMilliseconds > 0);
                 foreach (var operation in new[] { "scroll-short", "scroll-dump", "render-scroll-short", "render-scroll-dump" })
                 {
                     var sample = samples.Single(sample => sample.Operation == operation);

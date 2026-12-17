@@ -35,6 +35,25 @@ public class LineIndexTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task HandleSnapshot_AfterRotationFollowsTheOpenFileAndObservesGrowth()
+    {
+        var path = await CreateTestFile("rotate.log", "first\n");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var original = FileGenerationTokenProvider.Capture(stream);
+        var rotated = path + ".old";
+        File.Move(path, rotated);
+        await File.WriteAllTextAsync(path, "replacement");
+        await File.AppendAllTextAsync(rotated, "second\n");
+        var timestamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(rotated, timestamp);
+
+        var snapshot = FileGenerationTokenProvider.TryCaptureSnapshot(stream);
+
+        Assert.True(original.IsKnown);
+        Assert.Equal(new FileHandleSnapshot(original, 13, timestamp), snapshot);
+    }
+
+    [Fact]
     public async Task BuildIndex_CountsLinesCorrectly()
     {
         var path = await CreateTestFile("test.log", "Line 1\nLine 2\nLine 3\n");

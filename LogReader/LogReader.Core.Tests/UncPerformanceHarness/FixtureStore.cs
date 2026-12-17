@@ -18,6 +18,7 @@ internal static class FixtureStore
 {
     internal const string AllowedUncRoot = @"\\mint-serv\Plex Media\Test";
     internal const long MaximumInvocationBytes = 256L * 1024 * 1024;
+    internal const string SmallUncRecipe = "numbered-v1-small-unc";
     internal static readonly JsonSerializerOptions Json = new() { WriteIndented = true, IncludeFields = true };
 
     internal static string RequireDescendant(string root, string path)
@@ -149,7 +150,8 @@ internal static class FixtureStore
             throw new IOException("Fixture changed; paired exact-result comparison is invalid.");
     }
 
-    internal static async Task<FixtureManifest> PrepareAsync(string root, bool includeUnc, CancellationToken ct)
+    internal static async Task<FixtureManifest> PrepareAsync(string root, bool includeUnc, CancellationToken ct,
+        bool smallUnc = false)
     {
         if (!System.IO.Path.IsPathFullyQualified(root) || root.StartsWith(@"\\", StringComparison.Ordinal))
             throw new InvalidOperationException("Generated fixtures require an absolute local artifact directory.");
@@ -210,15 +212,30 @@ internal static class FixtureStore
             {
                 var paths = DiscoverRemote(ct);
                 discovered = paths.Count;
+                if (smallUnc)
+                {
+                    var candidates = new List<(string Path, long Length)>();
+                    foreach (var path in paths)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        ValidateRemotePath(path);
+                        candidates.Add((path, new FileInfo(path).Length));
+                    }
+                    remoteBytes = candidates.Sum(file => file.Length);
+                    paths = candidates.OrderBy(file => file.Length).Take(3).Select(file => file.Path).ToList();
+                }
                 var detector = new FileEncodingDetectionService();
+                long selectedBytes = 0;
                 for (var i = 0; i < paths.Count; i++)
                 {
                     ValidateRemotePath(paths[i]);
                     var encoding = detector.ResolveEncodingDecision(paths[i], FileEncoding.Auto).ResolvedEncoding;
                     var size = new FileInfo(paths[i]).Length;
                     var fixture = await CaptureAsync($"unc-{i:D3}", paths[i], encoding,
-                        remoteBytes + size <= MaximumInvocationBytes, ct);
-                    remoteBytes += fixture.Bytes;
+                        selectedBytes + size <= MaximumInvocationBytes, ct);
+                    selectedBytes += fixture.Bytes;
+                    if (!smallUnc)
+                        remoteBytes += fixture.Bytes;
                     files.Add(fixture);
                 }
                 remoteStatus = "available";
@@ -229,7 +246,8 @@ internal static class FixtureStore
                 remoteStatus = "unavailable-" + ex.GetType().Name;
             }
         }
-        var manifest = new FixtureManifest(1, "numbered-v1-no-randomness", files, remoteStatus, discovered, remoteBytes);
+        var manifest = new FixtureManifest(1, smallUnc ? SmallUncRecipe : "numbered-v1-no-randomness",
+            files, remoteStatus, discovered, remoteBytes);
         await File.WriteAllTextAsync(System.IO.Path.Combine(root, "manifest.private.json"),
             JsonSerializer.Serialize(manifest, Json), ct);
         return manifest;

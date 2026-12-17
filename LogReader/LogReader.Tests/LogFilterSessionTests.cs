@@ -284,6 +284,39 @@ public class LogFilterSessionTests
     }
 
     [Fact]
+    public async Task SnapshotsShareMembershipUntilMatchesChangeAndKeepOldViewsStable()
+    {
+        var session = CreateTailFilterSession("ERROR", 1, [1]);
+        var snapshot = session.CaptureSnapshot()!;
+        var display = session.CaptureDisplaySnapshot()!;
+        var numbers = snapshot.MatchingLineNumbers;
+        Assert.Same(numbers, LogFilterSession.CloneSnapshot(snapshot).MatchingLineNumbers);
+        var request = SearchRequest.Create("test", false, false, ["log"], SearchRequestSourceMode.Tail,
+            SearchRequestUsage.DiskSearch, lineScopesByFilePath: new Dictionary<string, SearchLineScope>
+            {
+                ["log"] = new() { LineNumbers = numbers }
+            });
+        Assert.Same(numbers, request.LineScopesByFilePath["log"].LineNumbers);
+
+        using var index = CreateLineIndex();
+        await AppendAsync(2, "ordinary");
+        Assert.Same(numbers, session.CaptureSnapshot()!.MatchingLineNumbers);
+        await AppendAsync(3, "ERROR");
+        Assert.Equal(new[] { 1, 3 }, session.SnapshotFilteredLineNumbers);
+        Assert.Equal(new[] { 1 }, numbers);
+        Assert.Equal(new[] { 1 }, display.GetDisplayLineNumbers(0, 10));
+
+        session.RestoreSnapshot(snapshot, 3);
+        Assert.Equal(new[] { 1 }, session.SnapshotFilteredLineNumbers);
+        session.ApplyFilter([2], "active", null, false, 3);
+        Assert.Equal(new[] { 2 }, session.SnapshotFilteredLineNumbers);
+
+        Task AppendAsync(int total, string text) => session.ProcessAppendedLinesAsync(
+            total, index, FileEncoding.Utf8, (_, _, _, _, _) => Task.FromResult<IReadOnlyList<string>>([text]),
+            10, CancellationToken.None);
+    }
+
+    [Fact]
     public async Task ProcessAppendedLines_RetainsOnlyNewestDisplayLines()
     {
         var session = CreateTailFilterSession("ERROR", totalLines: 0);

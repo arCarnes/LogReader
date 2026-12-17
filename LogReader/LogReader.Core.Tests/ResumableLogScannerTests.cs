@@ -2,12 +2,75 @@ namespace LogReader.Core.Tests;
 
 using System.Text;
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
 
 public sealed class ResumableLogScannerTests
 {
+    private sealed class ScanListener : EventListener { }
+
+    [Fact]
+    public async Task VerificationTraceReportsOnlyPhaseDurations()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            IResumableLogScanner scanner = new ResumableLogScanner(new FixedEncoding(FileEncoding.Utf8));
+            await using var session = await scanner.OpenAsync(path, new ResumableFileCheckpoint(), default);
+            using var listener = new ScanListener();
+            var thread = Environment.CurrentManagedThreadId;
+            var events = new List<EventWrittenEventArgs>();
+            listener.EventWritten += (_, args) =>
+            {
+                if (args.EventSource == McpScanEvents.Log && Environment.CurrentManagedThreadId == thread)
+                    events.Add(args);
+            };
+            listener.EnableEvents(McpScanEvents.Log, EventLevel.Verbose);
+            session.ValidateAfterRead();
+
+            var verified = Assert.Single(events, e => e.EventName == "Verified");
+            var identity = Assert.Single(events, e => e.EventName == "IdentityChecked");
+            Assert.Equal(3, verified.Payload!.Count);
+            Assert.Equal(2, identity.Payload!.Count);
+            Assert.All(verified.Payload.Concat(identity.Payload), value => Assert.True(Assert.IsType<long>(value) >= 0));
+            Assert.Equal(verified.Payload[2], identity.Payload.Sum(value => (long)value!));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task ReadTraceReportsRequestedAndReturnedBytesForBoundedReads()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(path, "needle\n");
+            var scanner = new ResumableLogScanner(new FixedEncoding(FileEncoding.Utf8));
+            var state = new ResumableFileCheckpoint();
+            await using var reader = await scanner.OpenAsync(path, state, default);
+            using var listener = new ScanListener();
+            var active = new AsyncLocal<bool> { Value = true };
+            var reads = new System.Collections.Concurrent.ConcurrentQueue<EventWrittenEventArgs>();
+            listener.EventWritten += (_, args) =>
+            {
+                if (active.Value && args.EventSource == McpScanEvents.Log && args.EventName == "ReadCompleted")
+                    reads.Enqueue(args);
+            };
+            listener.EnableEvents(McpScanEvents.Log, EventLevel.Verbose);
+            var request = new SearchRequest { Query = "needle" };
+            Assert.Null(await scanner.ReadNextAsync(reader, state, request, null,
+                new ScanWorkBudget(1000, 4), 1024, default));
+            var read = Assert.Single(reads);
+            Assert.Equal(3, read.Payload!.Count);
+            Assert.Equal(4L, read.Payload[0]);
+            Assert.Equal(4L, read.Payload[1]);
+            Assert.True(Assert.IsType<long>(read.Payload[2]) >= 0);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -80,6 +143,55 @@ public sealed class ResumableLogScannerTests
             Assert.Equal(new[] { 2, 0, 1, 0, 1 }, lines.Select(l => l.Occurrences));
         }
         finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData("replace")]
+    [InlineData("truncate")]
+    [InlineData("same-size-edit")]
+    [InlineData("append")]
+    public async Task SessionVerifiesEachFillEvenWithBufferedData(string change)
+    {
+        var path = Path.GetTempFileName();
+        var original = path + ".original";
+        try
+        {
+            await File.WriteAllTextAsync(path, "first\nsecond\n");
+            IResumableLogScanner scanner = new ResumableLogScanner(new FixedEncoding(FileEncoding.Utf8));
+            var state = new ResumableFileCheckpoint();
+            await using var session = await scanner.OpenAsync(path, state, default);
+            var request = new SearchRequest { Query = "second" };
+            var budget = new ScanWorkBudget(5000, 1024);
+            Assert.Equal("first", (await session.ReadNextAsync(request, null, budget, 1024, default))!.Text);
+            session.ValidateAfterRead();
+            var extent = state.Extent;
+            if (change == "append")
+            {
+                await File.AppendAllTextAsync(path, "third\n");
+                session.ValidateAfterRead();
+                Assert.Equal(extent, state.Extent);
+                Assert.Equal(extent + 6, state.ObservedLength);
+                Assert.Contains(ResumableLogScanner.FileGrewDuringScan, state.Reasons);
+                Assert.Equal("second", (await session.ReadNextAsync(request, null, budget, 1024, default))!.Text);
+                Assert.True(state.Done);
+                return;
+            }
+
+            if (change == "replace")
+                File.Move(path, original);
+            await File.WriteAllTextAsync(path, change == "truncate" ? "first\n" : "other\nsecond\n");
+            // For replacement and truncation, make the timestamp alone insufficient.
+            File.SetLastWriteTimeUtc(path, change == "same-size-edit"
+                ? state.ObservedWriteUtc.AddMinutes(1) : state.ObservedWriteUtc);
+            Assert.Equal("second", (await session.ReadNextAsync(request, null, budget, 1024, default))!.Text);
+            var error = Assert.Throws<ScanFileException>(session.ValidateAfterRead);
+            Assert.Equal("log_generation_changed", error.Code);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(original);
+        }
     }
 
     [Fact]

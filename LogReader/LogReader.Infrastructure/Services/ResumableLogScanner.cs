@@ -1,11 +1,33 @@
 namespace LogReader.Infrastructure.Services;
 
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using System.Buffers;
 using System.Text.RegularExpressions;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
+
+[EventSource(Name = "WeezTail-McpScan")]
+internal sealed class McpScanEvents : EventSource
+{
+    internal static readonly McpScanEvents Log = new();
+
+    private McpScanEvents() { }
+
+    // One event per successful verification. Durations use Stopwatch ticks.
+    [Event(1, Level = EventLevel.Verbose)]
+    public void Verified(long metadataTicks, long reopenTicks, long identityAndCloseTicks)
+        => WriteEvent(1, metadataTicks, reopenTicks, identityAndCloseTicks);
+
+    [Event(2, Level = EventLevel.Verbose)]
+    public void ReadCompleted(long requestedBytes, long returnedBytes, long elapsedTicks)
+        => WriteEvent(2, requestedBytes, returnedBytes, elapsedTicks);
+
+    [Event(3, Level = EventLevel.Verbose)]
+    public void IdentityChecked(long captureTicks, long closeTicks)
+        => WriteEvent(3, captureTicks, closeTicks);
+}
 
 internal sealed class ScanWorkBudget(int milliseconds, long maximumBytes, Func<long>? timestamp = null)
 {
@@ -135,16 +157,61 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
 
         public void ValidateAfterRead()
         {
-            scanner.ValidateAfterRead(reader.Stream, checkpoint);
+            var tracing = McpScanEvents.Log.IsEnabled(EventLevel.Verbose, EventKeywords.None);
+            var start = tracing ? Stopwatch.GetTimestamp() : 0;
+            // For a known snapshot, Windows returns size and write time with the path identity.
+            // Only use that metadata after proving this handle names the scanned generation.
+            var combine = checkpoint.Generation.IsKnown && !checkpoint.IsLiveObservation;
+            if (!combine)
+                scanner.ValidateAfterRead(reader.Stream, checkpoint);
+            var checkedMetadata = tracing && !combine ? Stopwatch.GetTimestamp() : start;
+
             // The path must still identify the open generation, including replacement during a read.
-            using var verification = new FileStream(path, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            var identity = FileGenerationTokenProvider.Capture(verification);
-            if (checkpoint.Generation.IsKnown && identity != checkpoint.Generation)
-                throw new ScanFileException("log_generation_changed");
+            long opened, captured;
+            using (var verification = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            {
+                opened = tracing ? Stopwatch.GetTimestamp() : 0;
+                if (combine)
+                {
+                    var identity = FileGenerationTokenProvider.CaptureWithMetadata(verification, out var length, out var write);
+                    if (identity != checkpoint.Generation)
+                        throw new ScanFileException("log_generation_changed");
+                    ValidateMetadata(checkpoint, length, write);
+                }
+                else
+                {
+                    var identity = FileGenerationTokenProvider.Capture(verification);
+                    if (checkpoint.Generation.IsKnown && identity != checkpoint.Generation)
+                        throw new ScanFileException("log_generation_changed");
+                }
+                captured = tracing ? Stopwatch.GetTimestamp() : 0;
+            }
+            if (tracing)
+            {
+                var closed = Stopwatch.GetTimestamp();
+                McpScanEvents.Log.Verified(checkedMetadata - start, opened - checkedMetadata, closed - opened);
+                McpScanEvents.Log.IdentityChecked(captured - opened, closed - captured);
+            }
         }
 
         public ValueTask DisposeAsync() => reader.DisposeAsync();
+    }
+
+    private static ValueTask<int> ReadAsync(FileStream stream, Memory<byte> buffer, CancellationToken ct)
+    {
+        if (!McpScanEvents.Log.IsEnabled(EventLevel.Verbose, EventKeywords.None))
+            return stream.ReadAsync(buffer, ct);
+
+        return TraceReadAsync(stream, buffer, ct);
+
+        static async ValueTask<int> TraceReadAsync(FileStream stream, Memory<byte> buffer, CancellationToken ct)
+        {
+            var started = Stopwatch.GetTimestamp();
+            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            McpScanEvents.Log.ReadCompleted(buffer.Length, read, Stopwatch.GetTimestamp() - started);
+            return read;
+        }
     }
 
     public async Task<ResumableScanReader> OpenAsync(string path, ResumableFileCheckpoint state, CancellationToken ct)
@@ -175,7 +242,7 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
                     _ => Array.Empty<byte>()
                 };
                 var probe = new byte[expected.Length];
-                var read = await stream.ReadAsync(probe.AsMemory(0, (int)Math.Min(probe.Length, state.Extent)), ct).ConfigureAwait(false);
+                var read = await ReadAsync(stream, probe.AsMemory(0, (int)Math.Min(probe.Length, state.Extent)), ct).ConfigureAwait(false);
                 if (expected.Length > 0 && read == expected.Length && probe.AsSpan().SequenceEqual(expected))
                     state.ReadOffset = expected.Length;
                 state.Initialized = true;
@@ -200,8 +267,11 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
 
     public void ValidateAfterRead(FileStream stream, ResumableFileCheckpoint state)
     {
-        var length = stream.Length;
-        var write = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+        ValidateMetadata(state, stream.Length, File.GetLastWriteTimeUtc(stream.SafeFileHandle));
+    }
+
+    private static void ValidateMetadata(ResumableFileCheckpoint state, long length, DateTime write)
+    {
         if (length < state.ObservedLength || length == state.ObservedLength && write != state.ObservedWriteUtc)
             throw new ScanFileException("log_generation_changed");
         RecordObservedGrowth(state, length);
@@ -252,12 +322,12 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
                     // A UTF-16 code unit is indivisible even with an injected odd byte budget.
                     var count = (int)Math.Max(unit, allowance - allowance % unit);
                     stream.Position = state.ReadOffset;
-                    var read = await stream.ReadAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
+                    var read = await ReadAsync(stream, buffer.AsMemory(0, count), ct).ConfigureAwait(false);
                     if (read == 0)
                         throw new ScanFileException("log_generation_changed");
                     if (unit == 2 && read % 2 != 0)
                     {
-                        var extra = await stream.ReadAsync(buffer.AsMemory(read, 1), ct).ConfigureAwait(false);
+                        var extra = await ReadAsync(stream, buffer.AsMemory(read, 1), ct).ConfigureAwait(false);
                         if (extra != 1)
                             throw new ScanFileException("log_generation_changed");
                         read++;

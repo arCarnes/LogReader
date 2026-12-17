@@ -38,7 +38,7 @@ jobs:
         run: dotnet test LogReader/LogReader.sln -c Release --no-build --no-restore -m:1 --filter "Category!=InteractiveDesktop" --logger trx --results-directory artifacts/test-results/service-safe
       - name: Upload service-safe test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: service-safe-results
           path: artifacts/test-results/service-safe/**/*.trx
