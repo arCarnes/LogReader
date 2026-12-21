@@ -179,7 +179,8 @@ public sealed partial class HeadlessLogQueryBackend
                                 await using var reader = await _scanner.OpenAsync(tracker.File.PhysicalPath,
                                     tracker.Checkpoint, token).ConfigureAwait(false);
                                 var checkpoint = tracker.Checkpoint;
-                                var encoding = _encodingDetection.ResolveEncodingDecision(tracker.File.PhysicalPath, FileEncoding.Auto);
+                                var encoding = await reader.TryResolveEncodingAsync(token).ConfigureAwait(false)
+                                    ?? _encodingDetection.ResolveEncodingDecision(tracker.File.PhysicalPath, FileEncoding.Auto);
                                 var incompleteUtf8 = checkpoint.Encoding == FileEncoding.Utf8 &&
                                     encoding.ResolvedEncoding == FileEncoding.Ansi && encoding.HasIncompleteTrailingUtf8Sequence;
                                 if (encoding.ResolvedEncoding != checkpoint.Encoding && !incompleteUtf8)

@@ -1,6 +1,7 @@
 namespace LogReader.Infrastructure.Services;
 
 using System.Text.RegularExpressions;
+using LogReader.Core;
 using LogReader.Core.Models;
 
 internal interface IResumableLogScanner
@@ -14,6 +15,9 @@ internal interface IResumableLogScan : IAsyncDisposable
 {
     Task<EvaluatedScanLine?> ReadNextAsync(SearchRequest request, Regex? regex,
         ScanWorkBudget budget, int maximumLineBytes, CancellationToken ct);
+
+    ValueTask<EncodingHelper.EncodingDecision?> TryResolveEncodingAsync(CancellationToken ct)
+        => ValueTask.FromResult<EncodingHelper.EncodingDecision?>(null);
 
     void ValidateAfterRead();
 }

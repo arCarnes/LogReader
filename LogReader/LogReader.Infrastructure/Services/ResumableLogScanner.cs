@@ -129,7 +129,7 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<SearchRequest, PreparedLineFilter> _filters = new();
     private const int BufferBytes = 256 * 1024;
     private readonly IEncodingDetectionService _encodingDetection;
-    private readonly Func<FileStream, FileGenerationToken> _generation;
+    private readonly Func<FileStream, FileGenerationToken>? _generation;
     private readonly Func<string, bool, Regex> _regexFactory;
 
     public ResumableLogScanner(IEncodingDetectionService encodingDetection,
@@ -137,7 +137,7 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
         Func<string, bool, Regex>? regexFactory = null)
     {
         _encodingDetection = encodingDetection;
-        _generation = generation ?? FileGenerationTokenProvider.Capture;
+        _generation = generation;
         _regexFactory = regexFactory ?? RegexPatternFactory.Create;
     }
 
@@ -154,6 +154,11 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
         public Task<EvaluatedScanLine?> ReadNextAsync(SearchRequest request, Regex? regex,
             ScanWorkBudget budget, int maximumLineBytes, CancellationToken ct)
             => scanner.ReadNextAsync(reader, checkpoint, request, regex, budget, maximumLineBytes, ct);
+
+        public async ValueTask<EncodingHelper.EncodingDecision?> TryResolveEncodingAsync(CancellationToken ct)
+            => scanner._encodingDetection is FileEncodingDetectionService
+                ? await FileEncodingDetectionService.ResolveEncodingDecisionAsync(reader.Stream, ct).ConfigureAwait(false)
+                : null;
 
         public void ValidateAfterRead()
         {
@@ -220,12 +225,15 @@ internal sealed class ResumableLogScanner : IResumableLogScanner
             FileShare.ReadWrite | FileShare.Delete, BufferBytes, FileOptions.SequentialScan | FileOptions.Asynchronous);
         try
         {
-            var generation = _generation(stream);
-            var length = stream.Length;
-            var write = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+            var snapshot = _generation is null ? FileGenerationTokenProvider.TryCaptureSnapshot(stream) : null;
+            var generation = snapshot?.GenerationToken ?? (_generation ?? FileGenerationTokenProvider.Capture)(stream);
+            var length = snapshot?.Length ?? stream.Length;
+            var write = snapshot?.LastWriteTimeUtc ?? File.GetLastWriteTimeUtc(stream.SafeFileHandle);
             if (!state.Initialized)
             {
-                var decision = _encodingDetection.ResolveEncodingDecision(path, FileEncoding.Auto);
+                var decision = _encodingDetection is FileEncodingDetectionService
+                    ? await FileEncodingDetectionService.ResolveEncodingDecisionAsync(stream, ct).ConfigureAwait(false)
+                    : _encodingDetection.ResolveEncodingDecision(path, FileEncoding.Auto);
                 state.Encoding = state.IsLiveObservation && decision.ResolvedEncoding == FileEncoding.Ansi &&
                     decision.HasIncompleteTrailingUtf8Sequence ? FileEncoding.Utf8 : decision.ResolvedEncoding;
                 state.Generation = generation;

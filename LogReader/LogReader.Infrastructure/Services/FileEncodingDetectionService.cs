@@ -71,6 +71,33 @@ public sealed class FileEncodingDetectionService : IEncodingDetectionService
         }
     }
 
+    internal static async ValueTask<EncodingHelper.EncodingDecision> ResolveEncodingDecisionAsync(
+        FileStream stream, CancellationToken ct)
+    {
+        try
+        {
+            var sample = new byte[(int)Math.Min(MaxDetectionBytes, stream.Length)];
+            // Read the prefix without moving the scanner or prefetching beyond the sample.
+            var totalRead = 0;
+            while (totalRead < sample.Length)
+            {
+                var read = await RandomAccess.ReadAsync(stream.SafeFileHandle, sample.AsMemory(totalRead),
+                    totalRead, ct).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                totalRead += read;
+            }
+
+            return EncodingHelper.ResolveAutoEncodingDecision(
+                sample.AsSpan(0, totalRead), totalRead >= stream.Length, FileEncoding.Utf8);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return new EncodingHelper.EncodingDecision(
+                FileEncoding.Auto, FileEncoding.Utf8, "Auto -> UTF-8 (fallback: read failure)");
+        }
+    }
+
     private static EncodingSample ReadSample(FileStream stream)
     {
         var diagnostics = BaselineIoDiagnostics.Current;
