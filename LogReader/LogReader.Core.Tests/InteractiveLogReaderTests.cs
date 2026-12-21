@@ -168,24 +168,68 @@ public sealed class InteractiveLogReaderTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task InteractiveIndex_ChangingTimestampWithStableContentDoesNotRestart(bool suspend)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task InteractiveIndex_TimestampChangesKeepAdvancingWithinOriginalExtent(bool suspend, bool append)
     {
-        var path = await WriteAsync(new string('x', 200000) + "\nlast", FileEncoding.Utf8);
+        const int quantum = 65536;
+        var path = await WriteAsync(new string('x', 3 * quantum - 1) + "\r\nlast\n", FileEncoding.Utf8);
         var timestamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var reader = new ChunkedLogReaderService(_ => timestamp);
-        await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
-        Assert.False(await build.AdvanceAsync(65536, () => false, default));
-        if (suspend) await build.SuspendAsync();
-        timestamp = timestamp.AddSeconds(1);
-        Assert.False(await build.AdvanceAsync(65536, () => false, default));
-        if (suspend) await build.SuspendAsync();
-        timestamp = timestamp.AddSeconds(1);
-        while (!await build.AdvanceAsync(65536, () => false, default)) { }
-        using var actual = build.TakeCompletedIndex();
         using var expected = await reader.BuildIndexAsync(path, FileEncoding.Utf8);
+        await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
+
+        for (var turn = 1; turn <= 3; turn++)
+        {
+            Assert.False(await build.AdvanceAsync(quantum, () => false, default));
+            Assert.Equal((long)turn * quantum, build.Progress.ProcessedBytes);
+            if (suspend)
+                await build.SuspendAsync();
+            timestamp = timestamp.AddSeconds(1);
+            if (append && turn >= 2)
+                await File.AppendAllTextAsync(path, "appended\n");
+        }
+
+        Assert.True(await build.AdvanceAsync(quantum, () => false, default));
         Assert.Equal(1, build.Progress.Attempt);
+        using var actual = build.TakeCompletedIndex();
+        Assert.Equal(expected.FileSize, actual.FileSize);
+        Assert.Equal(expected.LineCount, actual.LineCount);
+        for (var i = 0; i < expected.LineCount; i++)
+            Assert.Equal(expected.LineOffsets[i], actual.LineOffsets[i]);
+    }
+
+    [Theory]
+    [InlineData(FileEncoding.Utf8, true)]
+    [InlineData(FileEncoding.Utf16, true)]
+    [InlineData(FileEncoding.Utf8, false)]
+    [InlineData(FileEncoding.Utf16, false)]
+    public async Task InteractiveIndex_SameSizeEditOutsideSamplesKeepsProgress(FileEncoding encoding, bool suspend)
+    {
+        const int quantum = 65536;
+        var path = await WriteAsync(new string('x', 100000) + "\nlast", encoding);
+        var reader = new ChunkedLogReaderService();
+        await using var build = await ((IInteractiveLogReaderService)reader).CreateIndexBuildAsync(path, encoding, default);
+        Assert.False(await build.AdvanceAsync(quantum, () => false, default));
+        var remaining = (int)(build.Progress.TotalBytes - build.Progress.ProcessedBytes);
+        if (suspend)
+            await build.SuspendAsync();
+
+        // Change an already scanned byte between the samples without moving a newline.
+        var priorWrite = File.GetLastWriteTimeUtc(path);
+        await using (var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            writer.Position = 1000;
+            await writer.WriteAsync(EncodingHelper.GetEncoding(encoding).GetBytes("y"));
+        }
+        File.SetLastWriteTimeUtc(path, priorWrite.AddSeconds(2));
+        Assert.NotEqual(priorWrite, File.GetLastWriteTimeUtc(path));
+
+        Assert.True(await build.AdvanceAsync(remaining, () => false, default));
+        Assert.Equal(1, build.Progress.Attempt);
+        using var actual = build.TakeCompletedIndex();
+        using var expected = await reader.BuildIndexAsync(path, encoding);
         Assert.Equal(expected.FileSize, actual.FileSize);
         Assert.Equal(expected.LineCount, actual.LineCount);
         for (var i = 0; i < expected.LineCount; i++)
@@ -371,19 +415,45 @@ public sealed class InteractiveLogReaderTests : IDisposable
         Assert.Empty(Directory.GetFiles(_root, "idx_*.bin", SearchOption.AllDirectories));
     }
 
-    [Fact]
-    public async Task Preview_ReplacementBetweenReadAndDecode_IsRejectedAtPublication()
+    [Theory]
+    [InlineData("")]
+    [InlineData("old\ncontent")]
+    public async Task Preview_UsesOneFinalValidationAndIgnoresTimestampDrift(string content)
     {
-        var path = await WriteAsync("old\ncontent", FileEncoding.Utf8);
-        var calls = 0;
-        var reader = new ChunkedLogReaderService(ChunkedLogReaderService.GetLastWriteTimeUtc, stream =>
+        var path = await WriteAsync(content, FileEncoding.Utf8);
+        var validations = 0;
+        var timestampReads = 0;
+        var reader = new ChunkedLogReaderService(
+            _ => DateTime.UnixEpoch.AddSeconds(++timestampReads),
+            stream =>
+            {
+                validations++;
+                return FileGenerationTokenProvider.Capture(stream);
+            });
+
+        var preview = await ((IInteractiveLogReaderService)reader).ReadRecentPreviewAsync(path, FileEncoding.Utf8, default);
+
+        Assert.True(preview.IsAvailable);
+        Assert.Equal(content.Length == 0 ? Array.Empty<string>() : content.Split('\n'), preview.Lines.Select(line => line.Text));
+        Assert.Equal(2, validations);
+        Assert.Equal(0, timestampReads);
+    }
+
+    [Fact]
+    public async Task Preview_ReplacementAfterCapture_IsRejectedAtPublication()
+    {
+        const string content = "old\ncontent";
+        var path = await WriteAsync(content, FileEncoding.Utf8);
+        var bytesRead = 0;
+        var reader = new ChunkedLogReaderService(ChunkedLogReaderService.GetLastWriteTimeUtc, previewReadObserver: count =>
         {
-            if (++calls == 2)
+            bytesRead += count;
+            // The prefix, BOM probe and preview window have all been read.
+            if (bytesRead == 2 * content.Length + 3)
             {
                 File.Move(path, path + ".old");
                 File.WriteAllText(path, "new\ncontent");
             }
-            return FileGenerationTokenProvider.Capture(stream);
         });
         var preview = await ((IInteractiveLogReaderService)reader).ReadRecentPreviewAsync(path, FileEncoding.Utf8, default);
         Assert.False(preview.IsAvailable);
@@ -443,6 +513,38 @@ public sealed class InteractiveLogReaderTests : IDisposable
         await build.SuspendAsync();
         Assert.True(await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes, () => false, default));
         Assert.Equal(1, build.Progress.Attempt);
+    }
+
+    [Theory]
+    [InlineData(0, 4)]
+    [InlineData(2, 4)]
+    [InlineData(5, 5)]
+    [InlineData(20, 16)]
+    public async Task ExtendedTurn_CapsProgressWhenContentionAppears(int contentionAfterMiB, int firstTurnMiB)
+    {
+        const int mib = 1024 * 1024;
+        var path = Path.Combine(_root, "extended-turn.log");
+        await using (var stream = File.Create(path))
+        {
+            stream.SetLength(17 * mib);
+            stream.Position = 4 * mib - 1;
+            await stream.WriteAsync("\r\n"u8.ToArray());
+        }
+
+        var reader = (IInteractiveLogReaderService)new ChunkedLogReaderService();
+        await using var build = await reader.CreateIndexBuildAsync(path, FileEncoding.Utf8, default);
+        Assert.False(await build.AdvanceAsync(InteractiveLogLoadLimits.UncontendedScanQuantumBytes,
+            () => false, () => build.Progress.ProcessedBytes < contentionAfterMiB * mib, default));
+        Assert.Equal(firstTurnMiB * mib, build.Progress.ProcessedBytes);
+
+        await build.SuspendAsync();
+        Assert.True(await build.AdvanceAsync(InteractiveLogLoadLimits.UncontendedScanQuantumBytes,
+            () => false, () => true, default));
+        Assert.Equal(1, build.Progress.Attempt);
+        using var index = build.TakeCompletedIndex();
+        Assert.Equal(17 * mib, index.FileSize);
+        Assert.Equal(2, index.LineCount);
+        Assert.Equal(4 * mib + 1, index.LineOffsets[1]);
     }
 
     [Fact]
@@ -571,6 +673,32 @@ public sealed class InteractiveLogReaderTests : IDisposable
         Assert.Equal("last", Assert.Single(preview.Lines).Text);
         Assert.Equal(observedBytes, preview.BytesRead);
         Assert.InRange(observedBytes, 1, InteractiveLogLoadLimits.PreviewBytes + InteractiveLogLoadLimits.PreviewValidationBytes);
+    }
+
+    [Fact]
+    public async Task SelectedLines_UseOneGenerationCheckAndPreserveOrder()
+    {
+        var path = await WriteAsync("first\r\nhidden\r\nthird\r\n\r\nlast", FileEncoding.Utf16);
+        var checks = 0;
+        var reader = new ChunkedLogReaderService(ChunkedLogReaderService.GetLastWriteTimeUtc,
+            stream =>
+            {
+                checks++;
+                return FileGenerationTokenProvider.Capture(stream);
+            });
+        using var index = await reader.BuildIndexAsync(path, FileEncoding.Utf16);
+        checks = 0;
+
+        var result = await ((IIndexedLineSelectionReader)reader).ReadSelectedLinesAsync(
+            path, index, [1, 3, 4, 5], FileEncoding.Utf16, () => true, default);
+
+        Assert.Equal(new[] { "first", "third", "", "last" }, result);
+        Assert.Equal(1, checks);
+
+        File.Move(path, path + ".old");
+        await File.WriteAllTextAsync(path, new string('x', 100));
+        await Assert.ThrowsAsync<IOException>(() => ((IIndexedLineSelectionReader)reader).ReadSelectedLinesAsync(
+            path, index, [1, 3], FileEncoding.Utf16, () => true, default));
     }
 
     private async Task<string> WriteAsync(string text, FileEncoding encoding)

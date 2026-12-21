@@ -16,7 +16,6 @@ internal sealed class LogViewportService
     }
     internal readonly record struct TailAppendResult(TailAppendOutcome Outcome, long RequestVersion);
     internal const int InPlaceScrollShiftThreshold = 8;
-    private readonly record struct FilteredViewportReadBatch(int StartLineNumber, int Count);
     private readonly record struct VisibleLineSnapshot(int LineNumber, string Text, string? HighlightColor, string? TextColor);
     private sealed record PreparedViewport(int StartLine, int LineCount, IReadOnlyList<LogLineViewModel> VisibleLines,
         int DisplayShift = 0);
@@ -495,28 +494,13 @@ internal sealed class LogViewportService
                     if (filterDisplay != null && filterDisplay.DisplayLineCount > 0)
                     {
                         var visibleLineNumbers = filterDisplay.GetDisplayLineNumbers(snapshot.ClampedStartLine, snapshot.Count);
-                        var lineTextByNumber = new Dictionary<int, string>(visibleLineNumbers.Count);
-                        foreach (var readBatch in BuildFilteredViewportReadBatches(visibleLineNumbers))
-                        {
-                            var lines = await _owner.ReadLinesOffUiAsync(
-                                lineIndexSnapshot,
-                                readBatch.StartLineNumber - 1,
-                                readBatch.Count,
-                                effectiveEncoding,
-                                innerCt).ConfigureAwait(false);
+                        var lines = await ReadFilteredVisibleLinesAsync(
+                            visibleLineNumbers, lineIndexSnapshot, effectiveEncoding, snapshot.RequestVersion, innerCt)
+                            .ConfigureAwait(false);
+                        if (lines == null)
+                            return null;
 
-                            if (_owner.IsShutdownOrDisposed || !IsCurrentViewportRequest(snapshot.RequestVersion))
-                                return null;
-
-                            for (var offset = 0; offset < lines.Count; offset++)
-                                lineTextByNumber[readBatch.StartLineNumber + offset] = lines[offset];
-                        }
-
-                        foreach (var actualLineNumber in visibleLineNumbers)
-                        {
-                            lineTextByNumber.TryGetValue(actualLineNumber, out var lineText);
-                            nextVisibleLines.Add(CreateVisibleLine(actualLineNumber, lineText ?? string.Empty));
-                        }
+                        nextVisibleLines = lines;
                     }
                 }
                 else
@@ -884,60 +868,23 @@ internal sealed class LogViewportService
         if (lineNumbers.Count == 0)
             return new List<LogLineViewModel>();
 
-        var lineTextByNumber = new Dictionary<int, string>(lineNumbers.Count);
-        foreach (var readBatch in BuildFilteredViewportReadBatches(lineNumbers))
-        {
-            var lines = await _owner.ReadLinesOffUiAsync(
-                lineIndexSnapshot,
-                readBatch.StartLineNumber - 1,
-                readBatch.Count,
-                effectiveEncoding,
-                ct).ConfigureAwait(false);
+        var lines = await _owner.ActiveSession.ReadSelectedLinesOffUiAsync(
+            lineIndexSnapshot, lineNumbers, effectiveEncoding, IsCurrent, ct).ConfigureAwait(false);
 
-            if (_owner.IsShutdownOrDisposed || !IsCurrentViewportRequest(requestVersion))
-                return null;
-
-            for (var offset = 0; offset < lines.Count; offset++)
-                lineTextByNumber[readBatch.StartLineNumber + offset] = lines[offset];
-        }
+        if (lines == null || !IsCurrent())
+            return null;
 
         var visibleLines = new List<LogLineViewModel>(lineNumbers.Count);
-        foreach (var lineNumber in lineNumbers)
-        {
-            lineTextByNumber.TryGetValue(lineNumber, out var lineText);
-            visibleLines.Add(CreateVisibleLine(lineNumber, lineText ?? string.Empty));
-        }
+        for (var i = 0; i < lineNumbers.Count; i++)
+            visibleLines.Add(CreateVisibleLine(lineNumbers[i], lines[i]));
 
         return visibleLines;
+
+        bool IsCurrent() => !_owner.IsShutdownOrDisposed && IsCurrentViewportRequest(requestVersion);
     }
 
     private static int GetVisibleCount(int filteredLineCount, int startLine, int count)
         => Math.Max(0, Math.Min(filteredLineCount, startLine + count) - startLine);
-
-    private static List<FilteredViewportReadBatch> BuildFilteredViewportReadBatches(IReadOnlyList<int> lineNumbers)
-    {
-        var batches = new List<FilteredViewportReadBatch>();
-        if (lineNumbers.Count == 0)
-            return batches;
-
-        var batchStart = lineNumbers[0];
-        var batchCount = 1;
-        for (var i = 1; i < lineNumbers.Count; i++)
-        {
-            if (lineNumbers[i] == lineNumbers[i - 1] + 1)
-            {
-                batchCount++;
-                continue;
-            }
-
-            batches.Add(new FilteredViewportReadBatch(batchStart, batchCount));
-            batchStart = lineNumbers[i];
-            batchCount = 1;
-        }
-
-        batches.Add(new FilteredViewportReadBatch(batchStart, batchCount));
-        return batches;
-    }
 
     private bool IsCurrentViewportRequest(long requestVersion)
         => Volatile.Read(ref _viewportRequestVersion) == requestVersion;

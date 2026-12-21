@@ -8,7 +8,7 @@ using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 
-public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogReaderService, IInteractiveLogReaderService
+public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogReaderService, IInteractiveLogReaderService, IIndexedLineSelectionReader
 {
     private const int BufferSize = 64 * 1024; // 64KB buffer
     internal const int MaximumFilteredTailLineBytes = 8 * 1024 * 1024;
@@ -842,6 +842,44 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         }
 
         return result;
+    }
+
+    async Task<IReadOnlyList<string>?> IIndexedLineSelectionReader.ReadSelectedLinesAsync(
+        string filePath, LineIndex index, IReadOnlyList<int> lineNumbers, FileEncoding encoding,
+        Func<bool> isCurrent, CancellationToken ct)
+    {
+        if (!isCurrent())
+            return null;
+
+        if (lineNumbers.Count == 0)
+            return Array.Empty<string>();
+
+        var enc = EncodingHelper.GetEncoding(encoding);
+        await using var stream = OpenReadStream(filePath, FileOptions.Asynchronous);
+        VerifyIndexedRead(stream, index.GenerationToken, index.FileSize);
+
+        var result = new string[lineNumbers.Count];
+        for (var i = 0; i < result.Length; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!isCurrent())
+                return null;
+
+            var line = lineNumbers[i] - 1;
+            if (line < 0 || line >= index.LineCount)
+            {
+                result[i] = string.Empty;
+                continue;
+            }
+
+            var start = index.LineOffsets[line];
+            var end = line + 1 < index.LineCount ? index.LineOffsets[line + 1] : index.FileSize;
+            result[i] = end > start
+                ? await ReadLineSegmentAsync(stream, start, end - start, enc, ct).ConfigureAwait(false)
+                : string.Empty;
+        }
+
+        return isCurrent() ? result : null;
     }
 
     public async Task<string> ReadLineAsync(string filePath, LineIndex index, int lineNumber, FileEncoding encoding, CancellationToken ct = default)

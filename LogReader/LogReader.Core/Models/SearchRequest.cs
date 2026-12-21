@@ -26,6 +26,8 @@ public sealed class SearchLineScope
     public SearchLineScopeMode Mode { get; init; }
 
     public required IReadOnlyList<int> LineNumbers { get; init; }
+
+    internal bool HasSortedLineNumbers { get; init; }
 }
 
 public class SearchRequest
@@ -43,6 +45,7 @@ public class SearchRequest
     public string? ToTimestamp { get; set; }
     public SearchRequestSourceMode SourceMode { get; set; } = SearchRequestSourceMode.DiskSnapshot;
     public SearchRequestUsage Usage { get; set; } = SearchRequestUsage.DiskSearch;
+    internal SearchResultCheckpoint? ResultCheckpoint { get; set; }
     public int? MaxHitsPerFile { get; set; }
     public int? MaxRetainedLineTextLength { get; set; }
     public bool ContinueEvaluatingAfterHitLimit { get; set; }
@@ -70,6 +73,7 @@ public class SearchRequest
             ToTimestamp = ToTimestamp,
             SourceMode = SourceMode,
             Usage = Usage,
+            ResultCheckpoint = ResultCheckpoint,
             MaxHitsPerFile = MaxHitsPerFile,
             MaxRetainedLineTextLength = MaxRetainedLineTextLength,
             ContinueEvaluatingAfterHitLimit = ContinueEvaluatingAfterHitLimit,
@@ -159,6 +163,7 @@ public class SearchRequest
         => new()
         {
             Mode = scope.Mode,
+            HasSortedLineNumbers = scope.HasSortedLineNumbers,
             LineNumbers = scope.LineNumbers is ImmutableArray<int> ? scope.LineNumbers : scope.LineNumbers.ToList()
         };
 

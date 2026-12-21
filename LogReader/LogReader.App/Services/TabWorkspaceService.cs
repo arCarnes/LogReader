@@ -102,7 +102,8 @@ internal sealed class TabWorkspaceService
         IFileTailService tailService,
         IEncodingDetectionService encodingDetectionService,
         LogFileCatalogService? fileCatalogService = null,
-        IUiDispatcher? uiDispatcher = null)
+        IUiDispatcher? uiDispatcher = null,
+        Func<string, DateTime?>? lastModifiedLocalProvider = null)
     {
         _host = host;
         _fileCatalogService = fileCatalogService ?? new LogFileCatalogService(fileRepo);
@@ -110,7 +111,8 @@ internal sealed class TabWorkspaceService
         _tailService = tailService;
         _encodingDetectionService = encodingDetectionService;
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
-        _fileSessionRegistry = new FileSessionRegistry(logReader, tailService, encodingDetectionService, _uiDispatcher);
+        _fileSessionRegistry = new FileSessionRegistry(logReader, tailService, encodingDetectionService,
+            _uiDispatcher, lastModifiedLocalProvider: lastModifiedLocalProvider);
         SetForegroundDashboard(host.CurrentScopeDashboardId);
     }
 

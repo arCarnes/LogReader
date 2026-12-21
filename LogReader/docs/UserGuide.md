@@ -126,6 +126,8 @@ Folder and dashboard expansion is remembered across normal restarts, including e
 
 The selected unfinished file shows a static recent-lines preview while its full index is built. The preview contains at most 200 recent lines from a 1 MiB tail window. Long lines show a truncation mark. You can scroll, select, and copy the displayed text, including that mark; exact line numbers, whole-file navigation, and filtering become available after indexing. Byte progress uses the file size captured when the scan began.
 
+WeezTail assumes that log writers append new data. If a writer moves or changes line breaks in place without changing the file size, the index can miss the edit and show incorrect line numbers.
+
 You can switch dashboards during loading. The visible dashboard takes priority, and earlier work continues in a bounded background queue. A small spinner beside a dashboard name shows pending work. A background dashboard receives one gentle highlight fade when all its files finish and at least one is readable, even if other files failed. Completion keeps your current selection and row order. Windows animation preferences also apply to these cues.
 
 If an existing tab filter is being restored, the reader waits for the correct indexed, filtered content instead of showing raw preview lines. Unloading a dashboard still clears its search, filter, and recent-tab state. Preview text stays static until the normal indexed reader takes over; valid manual positions are retained, and auto-scroll moves to the end.
@@ -183,13 +185,24 @@ Search controls:
 
 Search summary text appears in the `SEARCH RESULTS` header instead of repeating under the search controls.
 
+When a search collects **more than 100,000 matching lines** across all files, WeezTail pauses at the next check. Several files can be searched at once, so the count may be higher when the warning appears. Each matching line counts once, even if the search term occurs several times on it.
+
+- **Continue searching** keeps the results and resumes the search. Your per-file limit still applies. Approval carries over when you stop and restart monitoring the same results. A fresh search resets approval.
+- **Stop and clear results**, closing the warning, or pressing `Esc` stops the search or monitor and clears those results. Your query and options stay in place so you can narrow the search and try again.
+
 Results are grouped by file and shown as one row per matching log line. Matching text is highlighted inside the full line. Double-clicking a result or pressing `Enter` on a selected result opens that file, jumps to the matching line, and leaves auto-scroll off while you inspect the result.
 
 You can also:
 
 - Double-click a result to navigate to it
 - Press `Ctrl+C` in the results list to copy selected result lines
+- Right-click a file header or matching line and choose `Copy Current Result Set` to copy all matching lines from that file
+- Choose `Copy All` in the results header to copy matching lines from every file, including collapsed groups, in result order
 - Use the results context menu to collapse the current result set or all result sets
+
+Copy includes the full text of each matching line in the results, up to the configured result limit. If a long line was shortened for display, WeezTail looks up the full line in the indexed file. If it cannot recover the original line, it leaves the clipboard unchanged. Rerun the search to refresh the results.
+
+For copies of **25 MB or more**, WeezTail shows the number of lines and estimated clipboard size before retrieving full lines. The estimate includes the complete text and line breaks in UTF-16. At **100 MB or more**, the same dialog warns about memory use. Choose `Copy anyway` to proceed or `Cancel` to keep the clipboard unchanged. The results header shows “Copying results…” while WeezTail prepares the text. Even small copies can take time if they need many reads from a network share.
 
 Visible search output is tied to the current tab, scope, target, and source mode. If that context changes, WeezTail clears the visible result list and shows a short status instead of leaving stale results on screen. Returning to the original context can restore the cached results for that scope.
 
@@ -244,6 +257,7 @@ Available settings:
 - Default open directory
 - Log font family and size (`Consolas`, `Cascadia Mono`, `Cascadia Code`, `Lucida Console`, or `Courier New`, size 8-18)
 - Dashboard file labels, including showing full paths when space allows
+- Under General, **Max results per file** limits matching lines in each file for new searches and monitoring sessions. The default is 10,000. Enter 0 for unlimited results. Large result sets can use substantial memory.
 - Search result match highlighting, including enablement and highlight color
 - Line highlight rules
 - Date rolling patterns
@@ -258,7 +272,7 @@ Highlight rules support:
 
 Rules are evaluated in order, and the first match wins.
 
-Use `Import...` and `Export...` in the Settings window to move settings between installs. Settings exports include the default open directory, log font choices, dashboard label preference, search match highlighting, line highlight rules, recent custom colors, and date rolling patterns.
+Use `Import...` and `Export...` in the Settings window to move settings between installs. Settings exports include the default open directory, log font choices, dashboard label preference, the per-file search limit, search match highlighting, line highlight rules, recent custom colors, and date rolling patterns.
 
 Import loads the selected settings into the open Settings window. Click `OK` to save and apply them, or `Cancel` to discard the imported values.
 

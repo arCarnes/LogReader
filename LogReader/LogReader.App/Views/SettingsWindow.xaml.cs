@@ -17,11 +17,11 @@ public partial class SettingsWindow : Window
 
     private void OK_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is SettingsViewModel { HasValidationErrors: true })
+        if (DataContext is SettingsViewModel { ValidationError: { } error })
         {
             MessageBox.Show(
                 this,
-                "One or more date rolling patterns have validation errors. Please fix them before saving.",
+                error,
                 "Validation Error",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);

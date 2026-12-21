@@ -90,6 +90,8 @@ internal sealed class LogFilterSession
 
     internal sealed class FilterSnapshot
     {
+        internal bool HasSortedLineNumbers { get; init; }
+
         public required IReadOnlyList<int> MatchingLineNumbers { get; init; }
 
         public FilterLineSetMode LineSetMode { get; init; }
@@ -158,6 +160,7 @@ internal sealed class LogFilterSession
             return new FilterSnapshot
             {
                 MatchingLineNumbers = PublishLineNumbersLocked(),
+                HasSortedLineNumbers = true,
                 LineSetMode = _lineSetMode,
                 TotalLinesAtSnapshot = _totalLinesAtSnapshot,
                 StatusText = _activeFilterStatusText,
@@ -179,6 +182,7 @@ internal sealed class LogFilterSession
 
         return new FilterSnapshot
         {
+            HasSortedLineNumbers = snapshot.HasSortedLineNumbers,
             MatchingLineNumbers = snapshot.MatchingLineNumbers is ImmutableArray<int>
                 ? snapshot.MatchingLineNumbers
                 : snapshot.MatchingLineNumbers.ToImmutableArray(),

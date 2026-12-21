@@ -264,6 +264,30 @@ public class SearchServiceTests : IAsyncLifetime
         Assert.Equal(FileGenerationCorrelation.Current, result.GenerationEvidence.Correlation);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SearchFileAsync_RetryPreservesScopedHits(bool sorted)
+    {
+        var path = await CreateTestFile("retry-scope.log", "match\nmatch\nmatch\nmatch\n");
+        var calls = 0;
+        var service = new SearchService(RegexPatternFactory.Create, _ =>
+            FileGenerationToken.Create(1, Interlocked.Increment(ref calls) == 1 ? 10UL : 11UL));
+        var request = new SearchRequest { Query = "match" };
+        request.LineScopesByFilePath[path] = new SearchLineScope
+        {
+            Mode = SearchLineScopeMode.IncludeOnly,
+            HasSortedLineNumbers = sorted,
+            LineNumbers = sorted ? [2, 2, 4] : [4, 2, 2]
+        };
+
+        var result = await service.SearchFileAsync(path, request.Clone(), FileEncoding.Utf8);
+
+        Assert.Null(result.Error);
+        Assert.Equal(new long[] { 2, 4 }, result.Hits.Select(hit => hit.LineNumber));
+        Assert.Equal(5, calls);
+    }
+
     [Fact]
     public async Task PlainTextSearch_FindsMatches()
     {
@@ -494,6 +518,143 @@ public class SearchServiceTests : IAsyncLifetime
         Assert.Equal(new[] { 1 }, result.MatchingLineNumbers);
         Assert.Equal(1, result.EvaluatedThroughLine);
         Assert.Null(result.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResultCheckpoint_ContinuesWithinFileWithoutRepeatingLines(bool regex)
+    {
+        var path = await CreateTestFile("many.log", string.Join("\r\n", Enumerable.Repeat("hit hit", 2_103)));
+        var entered = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkpoint = new SearchResultCheckpoint(count =>
+        {
+            entered.TrySetResult(count);
+            return resume.Task;
+        });
+        await checkpoint.ReportAsync("previous.log", 100_000);
+        var request = new SearchRequest { Query = "hit", IsRegex = regex, ResultCheckpoint = checkpoint };
+        var scan = _searchService.SearchFileAsync(path, request.Clone(), FileEncoding.Utf8);
+        try
+        {
+            Assert.Equal(101_000, await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(scan.IsCompleted);
+        }
+        finally
+        {
+            resume.TrySetResult();
+            await scan.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        var result = await scan;
+        Assert.Null(result.Error);
+        Assert.Equal(Enumerable.Range(1, 2_103).Select(i => (long)i), result.Hits.Select(hit => hit.LineNumber));
+        Assert.Equal(4_206, result.MatchOccurrenceCount);
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, "12:00:00")]
+    public async Task ResultCheckpoint_ExcludedLinesWaitForDecisionBeforeReading(bool regex, string? fromTimestamp)
+    {
+        var path = await CreateTestFile("excluded.log", "hit\nhit\nhit\n");
+        var captures = 0;
+        var service = new SearchService(RegexPatternFactory.Create, stream =>
+        {
+            Interlocked.Increment(ref captures);
+            return FileGenerationTokenProvider.Capture(stream);
+        });
+        using var declined = new CancellationTokenSource();
+        declined.Cancel();
+        var checkpoint = new SearchResultCheckpoint(_ => Task.FromCanceled(declined.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            checkpoint.ReportAsync("another.log", SearchResultCheckpoint.Threshold + 1));
+        var request = new SearchRequest
+        {
+            Query = "hit",
+            IsRegex = regex,
+            FromTimestamp = fromTimestamp,
+            ResultCheckpoint = checkpoint,
+            LineScopesByFilePath = new()
+            {
+                [path] = new SearchLineScope { Mode = SearchLineScopeMode.Exclude, LineNumbers = [1, 2, 3] }
+            }
+        };
+
+        var result = await service.SearchFileAsync(path, request, FileEncoding.Utf8);
+
+        Assert.True(result.WasCancelled);
+        Assert.Empty(result.Hits);
+        Assert.Null(result.EvaluatedThroughLine);
+        Assert.Equal(1, captures); // The scan never reached its final metadata capture.
+    }
+
+    [Fact]
+    public async Task ResultCheckpoint_CappedAndPartialBatchesCountOnlyRetainedLines()
+    {
+        var path = await CreateTestFile("cap.log", "hit hit\nhit\nhit");
+        var calls = new ConcurrentQueue<long>();
+        var checkpoint = new SearchResultCheckpoint(total => { calls.Enqueue(total); return Task.CompletedTask; });
+        await checkpoint.ReportAsync("previous.log", 99_998);
+        var request = new SearchRequest { Query = "hit", MaxHitsPerFile = 2, ResultCheckpoint = checkpoint };
+        var result = await _searchService.SearchFileAsync(path, request, FileEncoding.Utf8);
+        Assert.True(result.HitLimitExceeded);
+        Assert.Empty(calls);
+        request.MaxHitsPerFile = null;
+        await _searchService.SearchFileAsync(path, request, FileEncoding.Utf8);
+        Assert.Equal(100_001, Assert.Single(calls));
+    }
+
+    [Fact]
+    public async Task ResultCheckpoint_ConcurrentFilesWaitForOneDecisionAndRespectCancellation()
+    {
+        var path = await CreateTestFile("cancel.log", string.Concat(Enumerable.Repeat("hit\n", 2_000)));
+        using var cts = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var checkpoint = new SearchResultCheckpoint(_ =>
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            return resume.Task.WaitAsync(cts.Token);
+        });
+        await checkpoint.ReportAsync("previous.log", 100_000);
+        var request = new SearchRequest { Query = "hit", ResultCheckpoint = checkpoint };
+        var scan = _searchService.SearchFileAsync(path, request, FileEncoding.Utf8, cts.Token);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var other = checkpoint.ReportAsync("other.log", 1_000);
+            Assert.False(other.IsCompleted);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => other.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            resume.TrySetResult();
+            await scan.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.True((await scan).WasCancelled);
+        Assert.Equal(1, Volatile.Read(ref calls));
+    }
+
+    [Fact]
+    public async Task ResultCheckpoint_ReplacedGenerationDoesNotInflateCombinedCount()
+    {
+        var path = await CreateTestFile("retry-checkpoint.log", string.Concat(Enumerable.Repeat("hit\n", 1_000)));
+        var generation = 0;
+        var service = new SearchService(RegexPatternFactory.Create,
+            _ => FileGenerationToken.Create(1, (ulong)Math.Min(3, Interlocked.Increment(ref generation))));
+        var calls = new ConcurrentQueue<long>();
+        var checkpoint = new SearchResultCheckpoint(count => { calls.Enqueue(count); return Task.CompletedTask; });
+        await checkpoint.ReportAsync("previous.log", 99_000);
+        var result = await service.SearchFileAsync(path,
+            new SearchRequest { Query = "hit", ResultCheckpoint = checkpoint }, FileEncoding.Utf8);
+        Assert.Null(result.Error);
+        Assert.Equal(1_000, result.Hits.Count);
+        Assert.True(generation > 3);
+        Assert.Empty(calls);
     }
 
     [Fact]

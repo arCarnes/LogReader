@@ -1147,6 +1147,8 @@ public sealed class MainViewModelDailyFilenameTests
             else
                 await vm.HandleDashboardGroupInvokedAsync(dashboard).WaitAsync(WaitLimit);
 
+            var oldRemote = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == (clear ? remoteArchive : remote.FilePath));
+            Assert.Equal(DailyWorkspace.RemoteLastModified, oldRemote.ActiveSession.LastModifiedLocal);
             var oldLocal = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == (clear ? localArchive : local.FilePath));
             vm.SelectedTab = oldLocal;
             var localReplaced = NewSignal();
@@ -1425,6 +1427,8 @@ public sealed class MainViewModelDailyFilenameTests
                 if (lateFault)
                 {
                     var completedProbe = FailProbe(ref blockedProbe, error);
+                    // Leave the dispatcher callback that last held the probe before checking its lifetime.
+                    await WpfTestHost.FlushAsync();
                     GC.Collect();
                     GC.WaitForPendingFinalizers();
                     Assert.False(completedProbe.IsAlive);
@@ -2033,6 +2037,13 @@ public sealed class MainViewModelDailyFilenameTests
             return path;
         }
 
+        internal static readonly DateTime RemoteLastModified = new(2026, 12, 2, 12, 0, 0);
+
+        private static DateTime? ReadLastModified(string path)
+            => path.StartsWith(@"\\example.invalid\", StringComparison.OrdinalIgnoreCase)
+                ? RemoteLastModified
+                : File.Exists(path) ? File.GetLastWriteTime(path) : null;
+
         public MainViewModel Create(ILogFileRepository files, ILogGroupRepository groups,
             ILogReaderService? reader = null, ISettingsRepository? settings = null, IMessageBoxService? messages = null,
             IFileDialogService? dialog = null, IPersistedStateRecoveryCoordinator? recovery = null,
@@ -2045,7 +2056,8 @@ public sealed class MainViewModelDailyFilenameTests
             var encoding = encodingService ?? new FileEncodingDetectionService();
             var dispatcher = TestUiDispatcher.Current;
             var workspace = probeMembers == null ? null : new WorkspaceServicesFactory(files, groups, reader, tail, encoding,
-                dispatcher, activationFactory: host => new DashboardActivationService(host, files, groups, probeMembers, probeFile));
+                dispatcher, activationFactory: host => new DashboardActivationService(host, files, groups, probeMembers, probeFile),
+                lastModifiedLocalProvider: ReadLastModified);
             _vm = TestMainViewModelFactory.Create(files, groups, settings ?? new StubSettingsRepository(), reader,
                 new StubSearchService(), tail, encoding, messageBoxService: messages, fileDialogService: dialog,
                 persistedStateRecoveryCoordinator: recovery, workspaceFactory: workspace);

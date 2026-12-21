@@ -44,3 +44,11 @@ public interface ILogReaderService
     /// <summary>Reads a single line by its zero-based line number.</summary>
     Task<string> ReadLineAsync(string filePath, LineIndex index, int lineNumber, FileEncoding encoding, CancellationToken ct = default);
 }
+
+internal interface IIndexedLineSelectionReader
+{
+    /// <summary>Reads the selected one-based line numbers in order, or returns null if the request is superseded.</summary>
+    Task<IReadOnlyList<string>?> ReadSelectedLinesAsync(
+        string filePath, LineIndex index, IReadOnlyList<int> lineNumbers, FileEncoding encoding,
+        Func<bool> isCurrent, CancellationToken ct);
+}

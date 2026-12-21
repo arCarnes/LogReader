@@ -30,8 +30,11 @@ public partial class SearchWorkspaceView : UserControl
 
         if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            if (TryCopySelectedHits(listBox))
+            if (CopySelectedHitsAsync(listBox) is { } copy)
+            {
                 e.Handled = true;
+                await copy;
+            }
 
             return;
         }
@@ -68,6 +71,25 @@ public partial class SearchWorkspaceView : UserControl
         TryPrepareSelectionForContextMenu(listBox, TryGetResultRowFromSource(listBox, e.OriginalSource as DependencyObject));
     }
 
+    private void SearchResultsList_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+        => PrepareResultSetCopy(e.OriginalSource as DependencyObject);
+
+    internal void PrepareResultSetCopy(DependencyObject? source)
+    {
+        var row = TryGetResultRowFromSource(SearchResultsList, source);
+        CopyCurrentResultSetMenuItem.CommandParameter = row?.FileResult ?? GetCurrentFileResult(SearchResultsList);
+    }
+
+    private void SearchResultsMenu_Closed(object sender, RoutedEventArgs e)
+    {
+        // Release even a very large result set after WPF dispatches the menu command.
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!SearchResultsList.ContextMenu.IsOpen)
+                CopyCurrentResultSetMenuItem.CommandParameter = null;
+        }, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
     private async void SearchResultsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (sender is not ListBox listBox ||
@@ -80,7 +102,7 @@ public partial class SearchWorkspaceView : UserControl
         e.Handled = true;
     }
 
-    private void CopySelectedSearchHits_Click(object sender, RoutedEventArgs e)
+    private async void CopySelectedSearchHits_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem menuItem ||
             menuItem.Parent is not ContextMenu { PlacementTarget: ListBox listBox })
@@ -88,8 +110,11 @@ public partial class SearchWorkspaceView : UserControl
             return;
         }
 
-        if (TryCopySelectedHits(listBox))
+        if (CopySelectedHitsAsync(listBox) is { } copy)
+        {
             e.Handled = true;
+            await copy;
+        }
     }
 
     private void CollapseCurrentSearchResults_Click(object sender, RoutedEventArgs e)
@@ -116,20 +141,10 @@ public partial class SearchWorkspaceView : UserControl
             e.Handled = true;
     }
 
-    internal static IReadOnlyList<string> GetSelectedHitLineTexts(ListBox listBox)
-    {
-        ArgumentNullException.ThrowIfNull(listBox);
-
-        var selectedHits = listBox.SelectedItems
-            .OfType<SearchResultHitRowViewModel>()
-            .ToHashSet();
-
-        return listBox.Items
-            .OfType<SearchResultHitRowViewModel>()
-            .Where(selectedHits.Contains)
-            .Select(hit => hit.Hit.LineText)
-            .ToList();
-    }
+    internal static SearchResultHitRowViewModel[] GetSelectedHits(ListBox listBox)
+        => listBox.SelectedItems.OfType<SearchResultHitRowViewModel>()
+            .OrderBy(row => listBox.Items.IndexOf(row))
+            .ToArray();
 
     internal static bool TryPrepareSelectionForContextMenu(ListBox listBox, SearchResultHitRowViewModel? hitRow)
         => TryPrepareSelectionForContextMenu(listBox, hitRow as SearchResultsRowViewModel);
@@ -162,14 +177,12 @@ public partial class SearchWorkspaceView : UserControl
                    ?.Hit;
     }
 
-    internal static bool TryCopySelectedHits(ListBox listBox)
+    internal static Task? CopySelectedHitsAsync(ListBox listBox)
     {
-        var selectedLines = GetSelectedHitLineTexts(listBox);
-        if (selectedLines.Count == 0)
-            return false;
-
-        Clipboard.SetText(string.Join(Environment.NewLine, selectedLines));
-        return true;
+        var hits = GetSelectedHits(listBox);
+        return hits.Length > 0 && listBox.DataContext is SearchPanelViewModel panel
+            ? panel.CopySelectedResultsAsync(hits)
+            : null;
     }
 
     internal static bool TryCollapseCurrentResults(ListBox listBox)
@@ -213,6 +226,9 @@ public partial class SearchWorkspaceView : UserControl
 
     private static FileSearchResultViewModel? GetCurrentFileResult(ListBox listBox)
     {
+        if (listBox.SelectedItems.Count == 0)
+            return null;
+
         return (listBox.SelectedItem as SearchResultsRowViewModel)?.FileResult ??
                listBox.Items
                    .OfType<SearchResultsRowViewModel>()

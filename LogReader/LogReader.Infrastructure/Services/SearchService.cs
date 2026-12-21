@@ -142,7 +142,8 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         PreparedMatcher? matcher,
         CancellationToken ct)
     {
-        var enc = EncodingHelper.GetEncoding(encoding);
+        // The indexed reader skips a UTF-8 preamble even when UTF-8 was selected manually.
+        var enc = EncodingHelper.GetEncoding(encoding == FileEncoding.Utf8 ? FileEncoding.Utf8Bom : encoding);
         await using var stream = OpenSearchStream(filePath);
         var initialSnapshot = CaptureHandleSnapshot(stream, encoding);
         using var snapshotStream = new SnapshotReadStream(stream, initialSnapshot.Length);
@@ -290,6 +291,11 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
                     lineScope,
                     matcher,
                     ct).ConfigureAwait(false);
+                if (request.ResultCheckpoint is { } checkpoint)
+                {
+                    await checkpoint.ReportAsync(filePath, isUnstable ? 0 : result.Hits.Count).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                }
                 if (!isUnstable)
                     return result;
             }
@@ -424,16 +430,17 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         PreparedMatcher? matcher,
         CancellationToken ct)
     {
-        var enc = EncodingHelper.GetEncoding(encoding);
+        var enc = EncodingHelper.GetEncoding(encoding == FileEncoding.Utf8 ? FileEncoding.Utf8Bom : encoding);
         await using var stream = OpenSearchStream(filePath);
         var initialSnapshot = CaptureHandleSnapshot(stream, encoding);
         using var snapshotStream = new SnapshotReadStream(stream, initialSnapshot.Length);
         using var reader = new StreamReader(snapshotStream, enc, detectEncodingFromByteOrderMarks: false, bufferSize: BufferSize);
 
+        var progress = request.ResultCheckpoint is { } checkpoint ? new ScanProgress(checkpoint, result) : null;
         if (matcher is { IsLiteral: true } && !timestampRange.HasBounds && request.TimestampAggregation == null)
         {
             result.EvaluatedThroughLine = 0;
-            await ReadLiteralLinesAsync(reader, request.EndLineNumber, Evaluate, ct).ConfigureAwait(false);
+            await ReadLiteralLinesAsync(reader, request.EndLineNumber, Evaluate, ct, progress).ConfigureAwait(false);
 
             bool Evaluate(long number, ReadOnlySpan<char> text, string? line)
             {
@@ -451,7 +458,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         }
         else
         {
-            await ScanLinesAsync(reader, result, request, matcher, timestampRange, lineScope, ct).ConfigureAwait(false);
+            await ScanLinesAsync(reader, result, request, matcher, timestampRange, lineScope, progress, ct).ConfigureAwait(false);
         }
 
         result.IsEvaluationComplete = !result.HitLimitExceeded || request.ContinueEvaluatingAfterHitLimit;
@@ -474,15 +481,40 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         return false;
     }
 
+    private sealed class ScanProgress(SearchResultCheckpoint checkpoint, SearchResult result)
+    {
+        private const int BatchSize = 1_000;
+        private int _next = BatchSize;
+        private bool _approved;
+
+        public bool Due => !_approved && (result.Hits.Count >= _next || checkpoint.HasDecision);
+
+        public async Task ReportAsync(CancellationToken ct)
+        {
+            _next = result.Hits.Count + BatchSize;
+            // Only skip future checks if we know this report joined the shared decision.
+            _approved = checkpoint.HasDecision;
+            await checkpoint.ReportAsync(result.FilePath, result.Hits.Count).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
     private static async Task ScanLinesAsync(
         StreamReader reader, SearchResult result, SearchRequest request, PreparedMatcher? matcher,
-        TimestampRange timestampRange, LineScopeMatcher? lineScope, CancellationToken ct)
+        TimestampRange timestampRange, LineScopeMatcher? lineScope, ScanProgress? progress, CancellationToken ct)
     {
         long lineNumber = 0;
         long evaluatedThroughLine = 0;
-        string? line;
-        while ((line = await reader.ReadLineAsync(ct)) != null)
+        while (true)
         {
+            // A decision from another file also pauses reads of excluded lines.
+            if (progress?.Due == true)
+                await progress.ReportAsync(ct).ConfigureAwait(false);
+
+            var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+            if (line == null)
+                break;
+
             ct.ThrowIfCancellationRequested();
             lineNumber++;
 
@@ -509,7 +541,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
 
     // Search directly in decoded text so a literal miss needs neither a line string nor a match object.
     private static async Task ReadLiteralLinesAsync(
-        StreamReader reader, long? endLine, LiteralLineHandler evaluate, CancellationToken ct)
+        StreamReader reader, long? endLine, LiteralLineHandler evaluate, CancellationToken ct, ScanProgress? progress = null)
     {
         var buffer = new char[32 * 1024];
         var skipLf = false;
@@ -526,8 +558,17 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
                 return;
             }
 
-            if (!ScanBlock(buffer.AsSpan(0, pending + read)))
-                return;
+            var available = pending + read;
+            var offset = 0;
+            while (offset < available)
+            {
+                if (!ScanBlock(buffer.AsSpan(offset, available - offset), ref offset))
+                    return;
+                if (offset < available)
+                    await progress!.ReportAsync(ct).ConfigureAwait(false);
+            }
+            if (progress?.Due == true)
+                await progress.ReportAsync(ct).ConfigureAwait(false);
             if (pending == buffer.Length)
             {
                 // Only exceptionally long lines need a separate string before matching.
@@ -541,8 +582,9 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        bool ScanBlock(ReadOnlySpan<char> text)
+        bool ScanBlock(ReadOnlySpan<char> text, ref int offset)
         {
+            offset += text.Length;
             if (skipLf && text[0] == '\n')
                 text = text[1..];
             skipLf = false;
@@ -566,6 +608,12 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
                         skipLf = true;
                     else if (text[0] == '\n')
                         text = text[1..];
+                }
+                if (progress?.Due == true && !text.IsEmpty)
+                {
+                    // Resume in the same decoded buffer after the asynchronous decision.
+                    offset -= text.Length;
+                    return true;
                 }
             }
 
@@ -935,7 +983,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
     private static LineScopeMatcher? GetLineScope(string filePath, SearchRequest request)
     {
         var lineScope = GetLineScopeDefinition(filePath, request);
-        return lineScope == null ? null : new LineScopeMatcher(lineScope.Mode, lineScope.LineNumbers);
+        return lineScope == null ? null : new LineScopeMatcher(lineScope);
     }
 
     private static SearchLineScope? GetLineScopeDefinition(string filePath, SearchRequest request)
@@ -1195,6 +1243,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         if (hit == null)
         {
             result.HitLimitExceeded = true;
+            result.FirstOmittedMatchingLine ??= lineNumber;
             return;
         }
 
@@ -1209,7 +1258,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
     {
         var length = matcher.LiteralLength;
         SearchResultHelpers.RetainedLineText? retained = null;
-        var hit = AtHitLimit(result, request)
+        var hit = AtHitLimit(result, request, lineNumber)
             ? null : CreateLineHit(request, lineNumber, line, firstStart, length, out retained);
 
         var occurrences = 0;
@@ -1225,12 +1274,13 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
             result.Hits.Add(hit);
     }
 
-    private static bool AtHitLimit(SearchResult result, SearchRequest request)
+    private static bool AtHitLimit(SearchResult result, SearchRequest request, long lineNumber)
     {
         if (request.MaxHitsPerFile is not { } limit || result.Hits.Count < limit)
             return false;
 
         result.HitLimitExceeded = true;
+        result.FirstOmittedMatchingLine ??= lineNumber;
         return true;
     }
 
@@ -1240,6 +1290,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
     {
         retained = request.Usage == SearchRequestUsage.FilterApply
             ? null : SearchResultHelpers.RetainLineText(line, start, length, request.MaxRetainedLineTextLength);
+        var truncated = retained != null && (retained.WindowStart > 0 || retained.WindowEnd < line.Length);
         return new SearchHit
         {
             LineNumber = lineNumber,
@@ -1248,7 +1299,9 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
             MatchLength = length,
             OriginalMatchStart = start,
             OriginalMatchLength = length,
-            LineTextTruncated = retained != null && (retained.WindowStart > 0 || retained.WindowEnd < line.Length)
+            LineTextTruncated = truncated,
+            FullLineLength = truncated ? line.Length : null,
+            FullLineHashCode = truncated ? line.GetHashCode(StringComparison.Ordinal) : null
         };
     }
 
@@ -1275,7 +1328,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         ParsedTimestamp? lineTimestamp = null)
     {
         SearchResultHelpers.AccountMatchingLine(result, request, 1, lineTimestamp);
-        if (AtHitLimit(result, request))
+        if (AtHitLimit(result, request, lineNumber))
             return;
 
         result.Hits.Add(new SearchHit
@@ -1317,16 +1370,22 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         private readonly HashSet<int>? _fallbackSet;
         private readonly SearchLineScopeMode _mode;
 
-        public LineScopeMatcher(SearchLineScopeMode mode, IReadOnlyList<int> lineNumbers)
+        private int _position;
+        private int _lastLineNumber;
+
+        public LineScopeMatcher(SearchLineScope scope)
         {
-            _mode = mode;
-            _lineNumbers = lineNumbers;
-            for (var i = 1; i < lineNumbers.Count; i++)
+            _mode = scope.Mode;
+            _lineNumbers = scope.LineNumbers;
+            if (scope.HasSortedLineNumbers)
+                return;
+
+            for (var i = 1; i < _lineNumbers.Count; i++)
             {
-                if (lineNumbers[i] >= lineNumbers[i - 1])
+                if (_lineNumbers[i] >= _lineNumbers[i - 1])
                     continue;
 
-                _fallbackSet = lineNumbers
+                _fallbackSet = _lineNumbers
                     .Where(line => line > 0)
                     .ToHashSet();
                 break;
@@ -1350,25 +1409,33 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
             if (_fallbackSet != null)
                 return _fallbackSet.Contains(lineNumber);
 
-            if (_lineNumbers is List<int> list)
-                return list.BinarySearch(lineNumber) >= 0;
-
-            var low = 0;
-            var high = _lineNumbers.Count - 1;
-            while (low <= high)
+            // A range can start near the end of the list, and a scan retry can go backward.
+            if (_lastLineNumber == 0 || lineNumber < _lastLineNumber)
+                _position = FindFirstAtOrAfter(lineNumber);
+            else
             {
-                var mid = low + ((high - low) / 2);
-                var current = _lineNumbers[mid];
-                if (current == lineNumber)
-                    return true;
-
-                if (current < lineNumber)
-                    low = mid + 1;
-                else
-                    high = mid - 1;
+                while (_position < _lineNumbers.Count && _lineNumbers[_position] < lineNumber)
+                    _position++;
             }
 
-            return false;
+            _lastLineNumber = lineNumber;
+            return _position < _lineNumbers.Count && _lineNumbers[_position] == lineNumber;
+        }
+
+        private int FindFirstAtOrAfter(int lineNumber)
+        {
+            var low = 0;
+            var high = _lineNumbers.Count;
+            while (low < high)
+            {
+                var mid = low + (high - low) / 2;
+                if (_lineNumbers[mid] < lineNumber)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+
+            return low;
         }
     }
 }

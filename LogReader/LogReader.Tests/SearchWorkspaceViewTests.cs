@@ -13,7 +13,7 @@ namespace LogReader.Tests;
 public class SearchWorkspaceViewTests
 {
     [Fact]
-    public void GetSelectedHitLineTexts_ReturnsSelectedHitsInDisplayOrder()
+    public void GetSelectedHits_ReturnsSelectedHitsInDisplayOrder()
     {
         WpfTestHost.Run(() =>
         {
@@ -25,14 +25,14 @@ public class SearchWorkspaceViewTests
             listBox.SelectedItems.Add(third);
             listBox.SelectedItems.Add(first);
 
-            var lines = SearchWorkspaceView.GetSelectedHitLineTexts(listBox);
+            var lines = SearchWorkspaceView.GetSelectedHits(listBox).Select(row => row.Hit.LineText);
 
             Assert.Equal(new[] { "ten", "thirty" }, lines);
         });
     }
 
     [Fact]
-    public void GetSelectedHitLineTexts_StaleResultUsesCapturedText()
+    public void GetSelectedHits_StaleResultUsesCapturedText()
     {
         WpfTestHost.Run(() =>
         {
@@ -48,7 +48,7 @@ public class SearchWorkspaceViewTests
             var listBox = CreateSearchResultsListBox(row);
             listBox.SelectedItem = row;
 
-            var lines = SearchWorkspaceView.GetSelectedHitLineTexts(listBox);
+            var lines = SearchWorkspaceView.GetSelectedHits(listBox).Select(row => row.Hit.LineText);
 
             Assert.Equal(FileGenerationCorrelation.Stale, fileResult.GenerationEvidence.Correlation);
             Assert.Equal(new[] { "captured before rollover" }, lines);
@@ -89,7 +89,7 @@ public class SearchWorkspaceViewTests
     }
 
     [Fact]
-    public void GetSelectedHitLineTexts_LazyRowsPreserveSelectionBeyondPreviousCacheWindow()
+    public void GetSelectedHits_LazyRowsPreserveSelectionBeyondPreviousCacheWindow()
     {
         WpfTestHost.Run(() =>
         {
@@ -114,7 +114,7 @@ public class SearchWorkspaceViewTests
             listBox.UpdateLayout();
             listBox.SelectedIndex = 350;
 
-            var lines = SearchWorkspaceView.GetSelectedHitLineTexts(listBox);
+            var lines = SearchWorkspaceView.GetSelectedHits(listBox).Select(row => row.Hit.LineText);
 
             Assert.Single(listBox.SelectedItems);
             Assert.Equal(new[] { "line-350" }, lines);
@@ -122,7 +122,7 @@ public class SearchWorkspaceViewTests
     }
 
     [Fact]
-    public void GetSelectedHitLineTexts_StableRowsPreserveSelectionAndCopyBeyondTenThousandRows()
+    public void GetSelectedHits_StableRowsPreserveSelectionAndCopyBeyondTenThousandRows()
     {
         WpfTestHost.Run(() =>
         {
@@ -153,7 +153,7 @@ public class SearchWorkspaceViewTests
             listBox.UpdateLayout();
             listBox.SelectedIndex = 11_000;
 
-            var lines = SearchWorkspaceView.GetSelectedHitLineTexts(listBox);
+            var lines = SearchWorkspaceView.GetSelectedHits(listBox).Select(row => row.Hit.LineText);
 
             Assert.Single(listBox.SelectedItems);
             Assert.Equal(new[] { "line-10999" }, lines);
@@ -238,7 +238,7 @@ public class SearchWorkspaceViewTests
     }
 
     [Fact]
-    public void GetSelectedHitLineTexts_ZeroWidthMatch_UsesCapturedLineText()
+    public void GetSelectedHits_ZeroWidthMatch_UsesCapturedLineText()
     {
         WpfTestHost.Run(() =>
         {
@@ -246,7 +246,7 @@ public class SearchWorkspaceViewTests
             var listBox = CreateSearchResultsListBox(row);
             listBox.SelectedItem = row;
 
-            var lines = SearchWorkspaceView.GetSelectedHitLineTexts(listBox);
+            var lines = SearchWorkspaceView.GetSelectedHits(listBox).Select(row => row.Hit.LineText);
 
             Assert.Equal(new[] { "error here" }, lines);
         });
@@ -277,7 +277,7 @@ public class SearchWorkspaceViewTests
     }
 
     [Fact]
-    public void GetSelectedHitLineTexts_ReturnsFullLineTextForLongSelectedHits()
+    public void GetSelectedHits_ReturnsFullLineTextForLongSelectedHits()
     {
         WpfTestHost.Run(() =>
         {
@@ -286,7 +286,7 @@ public class SearchWorkspaceViewTests
             var listBox = CreateSearchHitsListBox(hit);
             listBox.SelectedItem = hit;
 
-            var lines = SearchWorkspaceView.GetSelectedHitLineTexts(listBox);
+            var lines = SearchWorkspaceView.GetSelectedHits(listBox).Select(row => row.Hit.LineText);
 
             Assert.Equal(new[] { fullLine }, lines);
         });
@@ -354,15 +354,15 @@ public class SearchWorkspaceViewTests
     }
 
     [Fact]
-    public void TryCopySelectedHits_ReturnsFalseWhenNothingIsSelected()
+    public void CopySelectedHitsAsync_DoesNotStartWhenNothingIsSelected()
     {
         WpfTestHost.Run(() =>
         {
             var listBox = CreateSearchHitsListBox(CreateHitRow(10, "ten"));
 
-            var copied = SearchWorkspaceView.TryCopySelectedHits(listBox);
+            var copy = SearchWorkspaceView.CopySelectedHitsAsync(listBox);
 
-            Assert.False(copied);
+            Assert.Null(copy);
         });
     }
 

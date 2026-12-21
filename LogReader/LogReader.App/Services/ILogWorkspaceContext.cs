@@ -114,6 +114,8 @@ internal interface ILogWorkspaceContext
 {
     string? ActiveScopeDashboardId { get; }
 
+    int? MaxSearchResultsPerFile => AppSettings.DefaultMaxSearchResultsPerFile;
+
     bool IsDashboardLoading { get; }
 
     bool IsCurrentDashboardLoading => IsDashboardLoading;

@@ -990,6 +990,9 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
 
     string? ILogWorkspaceContext.ActiveScopeDashboardId => ActiveDashboardId;
 
+    int? ILogWorkspaceContext.MaxSearchResultsPerFile
+        => _settings.MaxSearchResultsPerFile == 0 ? null : _settings.MaxSearchResultsPerFile;
+
     bool ILogWorkspaceContext.IsDashboardLoading => IsDashboardLoading;
 
     WorkspaceScopeSnapshot ILogWorkspaceContext.GetActiveScopeSnapshot()
