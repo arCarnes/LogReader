@@ -21,6 +21,10 @@ public class SearchResult
     internal long? FirstOmittedMatchingLine { get; set; }
     internal bool FileChangedDuringOrAfterScan { get; set; }
     internal FileEncoding ResolvedEncoding { get; set; } = FileEncoding.Utf8;
+    internal ByteLogSnapshot? ByteSnapshot { get; set; }
+    internal long? EvaluatedThroughByte { get; set; }
+    internal ByteLineBounds? LastEvaluatedByteLine { get; set; }
+    internal long? ReplayedByteOffset { get; set; }
 }
 
 public sealed record BoundedSearchBatchResult(
@@ -42,6 +46,7 @@ public class SearchHit
 
     // In-process check for edits outside the retained window when copying a search hit.
     internal int? FullLineHashCode { get; set; }
+    internal ByteLineBounds? SourceBounds { get; set; }
 }
 
 public class SearchMatchSpan

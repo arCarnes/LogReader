@@ -109,7 +109,7 @@ public partial class MainViewModel
             var readyTab = FindTabInScope(filePath, ActiveDashboardId);
             if (readyTab != null && GetFilteredTabsSnapshot().Contains(readyTab))
             {
-                if (!readyTab.IsIndexReady)
+                if (!readyTab.IsOpenReady)
                     return;
 
                 if (disableAutoScroll)
@@ -194,6 +194,21 @@ public partial class MainViewModel
 
             dashboardLoadSuppressionCts!.Token.ThrowIfCancellationRequested();
         }
+    }
+
+    async Task ILogWorkspaceContext.NavigateToByteSearchHitAsync(string filePath, SearchHit hit, FileGenerationToken generation,
+        FileEncoding encoding, int searchContentVersion)
+    {
+        var tab = FindTabInScope(filePath, ActiveDashboardId);
+        if (tab == null || !GetFilteredTabsSnapshot().Contains(tab) || !tab.IsOpenReady)
+            throw new IOException("Open the original log to navigate to this search result.");
+        if (!generation.IsKnown || generation != tab.CurrentGenerationToken || encoding != tab.EffectiveEncoding ||
+            searchContentVersion != tab.SearchContentVersion)
+            throw new IOException("The file changed after the search. Rerun the search to navigate to this result.");
+
+        GlobalAutoScrollEnabled = false;
+        SelectedTab = tab;
+        await tab.NavigateToByteSearchHitAsync(hit, generation, searchContentVersion);
     }
 
     private string? GetDefaultOpenDirectory()

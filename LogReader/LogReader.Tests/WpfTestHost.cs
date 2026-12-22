@@ -38,7 +38,6 @@ internal static class WpfTestHost
                         canceledStartup,
                         new AppBootstrapper(),
                         new StubMessageBoxService(),
-                        () => throw new InvalidOperationException("Test startup must not access the cache."),
                         LogReaderApplication.BuildStartupFailureMessage,
                         appInstanceCoordinator: canceledStartup),
                     startupUiCoordinator: null,

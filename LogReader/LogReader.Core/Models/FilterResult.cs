@@ -12,4 +12,5 @@ public sealed class FilterResult
     public bool HitLimitExceeded { get; set; }
     internal FileScanGenerationEvidence GenerationEvidence { get; set; } = FileScanGenerationEvidence.Unknown;
     internal int? EvaluatedThroughLine { get; set; }
+    internal ByteFilterMap? ByteMap { get; set; }
 }

@@ -41,11 +41,13 @@ internal sealed class TailCursorCodec
     public string GetGenerationIdentity(IndexedLogReadSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        var token = snapshot.GenerationToken;
-        return token.IsKnown
+        return GetGenerationIdentity(snapshot.GenerationToken);
+    }
+
+    internal string GetGenerationIdentity(FileGenerationToken token)
+        => token.IsKnown
             ? Protect($"generation:{token.VolumeId:X16}:{token.FileId:X16}")
             : Protect("generation:unknown");
-    }
 
     public string GetGenerationIdentity(FileScanGenerationEvidence evidence)
     {

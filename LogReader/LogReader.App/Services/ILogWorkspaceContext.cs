@@ -149,4 +149,7 @@ internal interface ILogWorkspaceContext
         long lineNumber,
         bool disableAutoScroll = false,
         bool suppressDuringDashboardLoad = false);
+
+    Task NavigateToByteSearchHitAsync(string filePath, SearchHit hit, FileGenerationToken generation, FileEncoding encoding,
+        int searchContentVersion) => Task.CompletedTask;
 }

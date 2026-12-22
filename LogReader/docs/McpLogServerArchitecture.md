@@ -18,11 +18,15 @@ The headless backend captures each file's byte extent at first open. Observed gr
 
 The process-owned continuation store retains original serialized query options and owns their memory accounting alongside traversal state and replay results. Cursor-only resume checks operation identity, current catalog authorization, expiry and revision under the existing session gate. A replay does not advance twice. Relative windows and selected rolling dates stay frozen. Expiry or lost continuity never silently starts a replacement investigation.
 
-Line reads capture bounded indexed offsets in one lease. Start-relative and end-relative ranges resolve against the same index snapshot; independent reads do not create observation state. Monitoring captures current ends or explicitly copied verified snapshot boundaries, then advances through fair bounded caller-driven polls. Each observer stays on its selected rolling date. Unsafe changes stop affected files instead of silently rebasing their history.
+Line reads resolve both anchors in one lease against the same captured extent. A cold `read_log_lines` counts physical rows in one forward pass to provide the exact total. The session retains sparse checkpoints and decodes only the requested rows within the response limits. A warm read reuses the verified count. Compatible growth resumes from the last stable boundary, including changes to an unfinished final row. Replacement or truncation invalidates the count. The call remains an independent read without observation state.
+
+Monitoring captures current ends or explicitly copied verified snapshot boundaries, then advances through fair bounded caller-driven polls. Each observer stays on its selected rolling date. Unsafe changes stop affected files instead of silently rebasing their history.
 
 ## Resource and security invariants
 
 Preserve topology-aware disk admission, heavy-request bounds, response/text/provenance limits, candidate caps, continuation count/memory/expiry bounds, and cache ownership. Shared tables reconstruct retained provenance without changing authorization. Sparse grids retain actual timestamp boundaries, including daylight-saving transitions. No exception detail, raw physical path or supplied value is added to protocol diagnostics.
+
+Sparse line checkpoints share the existing offset budget with supported internal indexed leases and use at most 64 KiB per retained file session. `server_status` includes sparse sessions in the active and retained session counts. `mappedLineOffsets` counts only mapped dense offsets, so ordinary public tools leave it at zero. Listing, status, search, count, and monitoring do not acquire exact-read sessions.
 
 ## Verification
 

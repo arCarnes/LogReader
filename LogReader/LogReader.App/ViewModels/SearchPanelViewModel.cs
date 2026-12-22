@@ -141,6 +141,8 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         {
             if (TargetMode == SearchFilterTargetMode.CurrentTab)
             {
+                if (_mainVm.SelectedTab is { UsesByteNavigation: true } bytes)
+                    return ByteSearchWaitReason(bytes);
                 if (_mainVm.SelectedTab is { IsIndexReady: false } tab)
                     return tab.HasLoadError && !tab.IsLoading
                         ? "Select an indexed tab to search its contents."
@@ -150,12 +152,34 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                     : string.Empty;
             }
 
+            var tabs = _mainVm.GetFilteredTabsSnapshot();
+            if (tabs.Count > 0 && tabs.All(tab => tab.UsesByteNavigation))
+            {
+                if (tabs.FirstOrDefault(tab => tab.IsAwaitingByteFilter) is { } filtered)
+                    return ByteSearchWaitReason(filtered);
+                if (_mainVm.IsCurrentDashboardLoading)
+                {
+                    var paths = tabs.Select(tab => tab.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    if (_mainVm.GetActiveScopeSnapshot().EffectiveMembership.Any(member => !paths.Contains(member.FilePath)))
+                        return "Waiting for this dashboard to establish its open tabs.";
+                }
+                return string.Empty;
+            }
             if (_mainVm.IsCurrentDashboardLoading)
                 return "Waiting for the tabs in this dashboard to finish opening.";
-            var pending = _mainVm.GetFilteredTabsSnapshot().FirstOrDefault(tab =>
-                !tab.IsIndexReady && !(tab.HasLoadError && !tab.IsLoading));
+            var pending = tabs.FirstOrDefault(tab =>
+                !tab.UsesByteNavigation && !tab.IsIndexReady && !(tab.HasLoadError && !tab.IsLoading));
             return pending == null ? string.Empty : $"Waiting for {pending.DisplayName} to finish indexing.";
         }
+    }
+
+    private static string ByteSearchWaitReason(LogTabViewModel tab)
+    {
+        if (tab.IsAwaitingByteFilter)
+            return $"Waiting for the filtered content in {tab.DisplayName}.";
+        if (tab.IsOpenReady)
+            return string.Empty;
+        return tab.HasLoadError ? "Select a readable tab to search its contents." : $"Waiting for {tab.DisplayName} to open.";
     }
 
     public bool AreTargetAndSourceToggleEnabled => true;
@@ -363,6 +387,12 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             filePaths,
             SearchDataMode.DiskSnapshot,
             filterSnapshots);
+        request.UseByteLocations = targets.Count > 0 && targets.All(target => target.Tab?.UsesByteNavigation == true);
+        if (request.UseByteLocations)
+        {
+            var targetsByPath = targets.ToDictionary(target => target.FilePath, StringComparer.OrdinalIgnoreCase);
+            request.WaitForByteSearchAdmission = (path, token) => WaitForByteSearchAdmissionAsync(targetsByPath[path], token);
+        }
         if (request.MaxHitsPerFile is not { } cap || (long)cap * filePaths.Count > SearchResultCheckpoint.Threshold)
         {
             request.ResultCheckpoint = new SearchResultCheckpoint(count =>
@@ -499,6 +529,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                 Encoding = target.Encoding,
                 Tab = tab,
                 SnapshotLine = baseline,
+                ByteCursor = monitoring ? target.ByteCursor : null,
                 RetainedHitCount = GetRetainedHitCount(target.FilePath),
                 SearchContentVersion = monitoring ? target.SearchContentVersion : tab.SearchContentVersion,
                 RequestedEncoding = tab.Encoding,
@@ -570,6 +601,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                     Encoding = selectedTab.EffectiveEncoding,
                     Tab = selectedTab,
                     SearchBoundaryLine = monitorableFile?.SearchBoundaryLine ?? Math.Max(0, selectedTab.TotalLines),
+                    ByteCursor = monitorableFile?.ByteCursor,
                     SearchContentVersion = monitorableFile?.SearchContentVersion ?? selectedTab.SearchContentVersion,
                     CorrelatedEncoding = monitorableFile?.Encoding ?? selectedTab.EffectiveEncoding,
                     CorrelatedTabInstanceId = monitorableFile?.TabInstanceId,
@@ -603,6 +635,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                 Encoding = tab.EffectiveEncoding,
                 Tab = tab,
                 SearchBoundaryLine = file.SearchBoundaryLine,
+                ByteCursor = file.ByteCursor,
                 SearchContentVersion = file.SearchContentVersion,
                 CorrelatedEncoding = file.Encoding,
                 CorrelatedTabInstanceId = file.TabInstanceId,
@@ -637,8 +670,17 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             if (tabInstanceChanged && !hasProvenGenerationContinuity)
                 return true;
 
-            if (target.Tab.SearchContentVersion != target.SearchContentVersion ||
-                target.Tab.TotalLines < target.SearchBoundaryLine)
+            if (target.Tab.SearchContentVersion != target.SearchContentVersion)
+                return true;
+
+            if (target.Tab.UsesByteNavigation)
+            {
+                if (target.ByteCursor is not { } cursor || !hasProvenGenerationContinuity ||
+                    target.Tab.ActiveSession.ReadableSnapshot is not { } current || current.RawLength < cursor.Snapshot.RawLength ||
+                    current.PreambleLength != cursor.Snapshot.PreambleLength || current.DecodableEnd < cursor.CommittedEnd)
+                    return true;
+            }
+            else if (target.Tab.TotalLines < target.SearchBoundaryLine)
             {
                 return true;
             }
@@ -683,7 +725,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         long? startLineNumber = null,
         long? endLineNumber = null)
     {
-        return SearchRequest.Create(
+        var request = SearchRequest.Create(
             sessionContext.Query,
             sessionContext.IsRegex,
             sessionContext.CaseSensitive,
@@ -699,6 +741,11 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             maxHitsPerFile: sessionContext.MaxHitsPerFile,
             maxRetainedLineTextLength: DisplaySearchMaxRetainedLineTextLength,
             cloneAllowedLineNumbers: false);
+        if (filterSnapshots != null)
+            foreach (var path in filePaths)
+                if (filterSnapshots.TryGetValue(path, out var snapshot) && snapshot.ByteMap is { } map)
+                    request.ByteFilterMaps[path] = map;
+        return request;
     }
 
     private IReadOnlyDictionary<string, LogFilterSession.FilterSnapshot> GetApplicableFilterSnapshots(SearchSessionContext sessionContext)
@@ -751,7 +798,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
         foreach (var filePath in filePaths)
         {
-            if (!filterSnapshots.TryGetValue(filePath, out var snapshot))
+            if (!filterSnapshots.TryGetValue(filePath, out var snapshot) || snapshot.ByteMap != null)
                 continue;
 
             allowed[filePath] = snapshot.MatchingLineNumbers;
@@ -770,7 +817,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
         foreach (var filePath in filePaths)
         {
-            if (!filterSnapshots.TryGetValue(filePath, out var snapshot))
+            if (!filterSnapshots.TryGetValue(filePath, out var snapshot) || snapshot.ByteMap != null)
                 continue;
 
             scopes[filePath] = new SearchLineScope
@@ -895,7 +942,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             _resultsByFilePath[result.FilePath] = fileResultVm;
             InsertResultInCanonicalOrder(fileResultVm);
         }
-        else if (result.Hits.Count == 0 && string.IsNullOrWhiteSpace(result.Error))
+        else if (result.ReplayedByteOffset == null && result.Hits.Count == 0 && string.IsNullOrWhiteSpace(result.Error))
         {
             fileResultVm.SetError(null);
             if (fileResultVm.HitCount == 0)
@@ -908,7 +955,9 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         BeginResultPresentationUpdate();
         try
         {
-            changedHits = fileResultVm.AddHits(result.Hits);
+            changedHits = result.ReplayedByteOffset is { } offset
+                ? fileResultVm.ReplaceByteHit(offset, result.Hits)
+                : fileResultVm.AddHits(result.Hits);
         }
         finally
         {
@@ -917,6 +966,8 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
         TotalHits += fileResultVm.HitCount - hitsBefore;
         fileResultVm.SetError(result.Error);
+        if (fileResultVm.HitCount == 0 && string.IsNullOrWhiteSpace(result.Error))
+            ClearResultForFile(result.FilePath);
     }
 
     private int GetRetainedHitCount(string filePath)
@@ -1046,6 +1097,19 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             var evidence = CorrelateGenerationEvidence(
                 result.GenerationEvidence,
                 target);
+            ByteSearchCursor? byteCursor = null;
+            if (target.Tab?.UsesByteNavigation == true)
+            {
+                if (result.ByteSnapshot is not { } snapshot || result.EvaluatedThroughByte != snapshot.DecodableEnd ||
+                    evidence.Correlation != FileGenerationCorrelation.Current)
+                {
+                    _monitorableResultSet = null;
+                    return;
+                }
+                var last = result.LastEvaluatedByteLine;
+                byteCursor = new(snapshot, snapshot.DecodableEnd, result.EvaluatedThroughLine, last,
+                    last is { } row && result.Hits.LastOrDefault()?.SourceBounds?.Start == row.Start);
+            }
             var evaluatedThroughLine = Math.Max(
                 0,
                 result.EvaluatedThroughLine ?? target.SearchBoundaryLine);
@@ -1058,7 +1122,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                 evaluatedThroughLine,
                 target.SearchContentVersion,
                 target.Encoding,
-                evidence));
+                evidence) { ByteCursor = byteCursor });
         }
 
         if (resultFiles.Count == 0)
@@ -1943,15 +2007,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             FromTimestamp = state.FromTimestamp,
             ToTimestamp = state.ToTimestamp,
             ExecutionState = CloneExecutionState(state.ExecutionState),
-            Files = state.Files
-                .Select(file => new MonitorableResultFileState(
-                    file.FilePath,
-                    file.TabInstanceId,
-                    file.SearchBoundaryLine,
-                    file.SearchContentVersion,
-                    file.Encoding,
-                    file.GenerationEvidence))
-                .ToList()
+            Files = state.Files.Select(file => file with { }).ToList()
         };
     }
 
@@ -1967,7 +2023,10 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             HitLimitExceeded = result.HitLimitExceeded,
             Hits = result.Hits.Select(CloneSearchHit).ToList(),
             GenerationEvidence = result.GenerationEvidence,
-            EvaluatedThroughLine = result.EvaluatedThroughLine
+            EvaluatedThroughLine = result.EvaluatedThroughLine,
+            ByteSnapshot = result.ByteSnapshot,
+            EvaluatedThroughByte = result.EvaluatedThroughByte,
+            LastEvaluatedByteLine = result.LastEvaluatedByteLine
         };
 
     private static SearchHit CloneSearchHit(SearchHit hit)
@@ -1978,6 +2037,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             LineTextTruncated = hit.LineTextTruncated,
             FullLineLength = hit.FullLineLength,
             FullLineHashCode = hit.FullLineHashCode,
+            SourceBounds = hit.SourceBounds,
             MatchStart = hit.MatchStart,
             MatchLength = hit.MatchLength,
             OriginalMatchStart = hit.OriginalMatchStart,
@@ -2297,12 +2357,13 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private sealed class SearchTarget
     {
         public string FilePath { get; init; } = string.Empty;
-        public FileEncoding Encoding { get; init; }
+        public FileEncoding Encoding { get; set; }
         public FileEncoding CorrelatedEncoding { get; init; }
         public string? CorrelatedTabInstanceId { get; init; }
         public LogTabViewModel? Tab { get; init; }
         public long SearchBoundaryLine { get; init; }
-        public int SearchContentVersion { get; init; }
+        public ByteSearchCursor? ByteCursor { get; init; }
+        public int SearchContentVersion { get; set; }
         public FileScanGenerationEvidence GenerationEvidence { get; init; } = FileScanGenerationEvidence.Unknown;
     }
 
@@ -2347,13 +2408,18 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         public void ApplyResult(SearchResult result, SearchTailResultTarget tracker)
         {
             panel.MergeResult(result, tracker);
-            if (string.IsNullOrWhiteSpace(result.Error) && result.EvaluatedThroughLine.HasValue &&
+            if (string.IsNullOrWhiteSpace(result.Error) &&
                 panel._monitorableResultSet?.Files.FirstOrDefault(file =>
                     string.Equals(file.FilePath, tracker.FilePath, StringComparison.OrdinalIgnoreCase)) is { } monitoredFile)
             {
-                monitoredFile.SearchBoundaryLine = result.FirstOmittedMatchingLine is { } omittedLine
-                    ? Math.Min(tracker.SearchBoundaryLine, omittedLine - 1)
-                    : tracker.SearchBoundaryLine;
+                if (tracker.ByteCursor is { } bytes)
+                    monitoredFile.ByteCursor = bytes;
+                else if (result.EvaluatedThroughLine.HasValue)
+                {
+                    monitoredFile.SearchBoundaryLine = result.FirstOmittedMatchingLine is { } omittedLine
+                        ? Math.Min(tracker.SearchBoundaryLine, omittedLine - 1)
+                        : tracker.SearchBoundaryLine;
+                }
             }
 
             if (_pendingDecision != null || panel._largeSearchApproved ||
@@ -2436,6 +2502,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         FileScanGenerationEvidence GenerationEvidence)
     {
         public long SearchBoundaryLine { get; set; } = SearchBoundaryLine;
+        public ByteSearchCursor? ByteCursor { get; set; }
     }
 
     private sealed class MonitorableResultSetState

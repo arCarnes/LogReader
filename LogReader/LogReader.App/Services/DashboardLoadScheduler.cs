@@ -2,6 +2,7 @@ namespace LogReader.App.Services;
 
 using System.IO;
 using LogReader.Core;
+using LogReader.Core.Models;
 
 /// <summary>Shared admission for UI previews and index quanta across dashboard scopes.</summary>
 internal sealed class DashboardLoadScheduler : IDisposable
@@ -60,6 +61,7 @@ internal sealed class DashboardLoadScheduler : IDisposable
         // A single request still uses the full four-worker UNC policy, independently of batch size.
         var plan = AdaptiveParallelismPolicy.CreatePlan(AdaptiveParallelismOperation.DashboardLoad, [path, path, path, path]);
         var work = new Work(plan.Groups, scopes, preview, ct, allowLargeLocalReads);
+        using var waiting = work.Diagnostics?.StartWork("dashboardAdmissionWait");
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -211,6 +213,7 @@ internal sealed class DashboardLoadScheduler : IDisposable
         public long Order { get; set; }
         public CancellationTokenRegistration Registration { get; set; }
         public TaskCompletionSource<Lease> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal BaselineIoDiagnostics? Diagnostics { get; } = BaselineIoDiagnostics.Current;
     }
 
     internal sealed class Lease : IDisposable
@@ -218,10 +221,21 @@ internal sealed class DashboardLoadScheduler : IDisposable
         private DashboardLoadScheduler? _owner;
         private readonly Work _work;
         private readonly bool _background;
+        private readonly IDisposable? _admitted;
         internal Lease(DashboardLoadScheduler owner, Work work, bool background)
-            => (_owner, _work, _background) = (owner, work, background);
+        {
+            (_owner, _work, _background) = (owner, work, background);
+            _admitted = work.Diagnostics?.StartWork("dashboardAdmitted");
+        }
         public bool ShouldYield() => _owner?.ShouldYield(_work, _background) ?? true;
         internal bool CanReadLargeBlocks() => _owner?.CanReadLargeBlocks(_work) == true;
-        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release(_work, _background);
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner == null)
+                return;
+            _admitted?.Dispose();
+            owner.Release(_work, _background);
+        }
     }
 }

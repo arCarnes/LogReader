@@ -2,6 +2,7 @@ namespace LogReader.App.Services;
 
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
+using LogReader.Infrastructure.Services;
 
 internal sealed class FileSessionRegistry
 {
@@ -13,6 +14,7 @@ internal sealed class FileSessionRegistry
     private readonly IUiDispatcher _uiDispatcher;
     private readonly TimeProvider _timeProvider;
     private readonly Func<string, DateTime?>? _lastModifiedLocalProvider;
+    private readonly ByteWindowPageCache? _byteWindowCache;
     private readonly object _gate = new();
     private readonly Dictionary<FileSessionKey, RegistryEntry> _entries = new();
     internal DashboardLoadScheduler LoadScheduler { get; } = new();
@@ -24,7 +26,8 @@ internal sealed class FileSessionRegistry
         IEncodingDetectionService encodingDetectionService,
         IUiDispatcher? uiDispatcher = null,
         TimeProvider? timeProvider = null,
-        Func<string, DateTime?>? lastModifiedLocalProvider = null)
+        Func<string, DateTime?>? lastModifiedLocalProvider = null,
+        bool useByteNavigation = false)
     {
         _logReader = logReader;
         _tailService = tailService;
@@ -32,6 +35,7 @@ internal sealed class FileSessionRegistry
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _lastModifiedLocalProvider = lastModifiedLocalProvider;
+        _byteWindowCache = useByteNavigation ? new() : null;
     }
 
     internal TimeSpan WarmRetentionDuration { get; set; } = DefaultWarmRetentionDuration;
@@ -59,20 +63,23 @@ internal sealed class FileSessionRegistry
 
     public FileSessionLease Acquire(FileSessionKey key)
     {
+        var diagnostics = BaselineIoDiagnostics.Current;
         SweepExpiredSessions();
 
         lock (_gate)
         {
             if (_entries.TryGetValue(key, out var existing))
             {
+                diagnostics?.Record(existing.RefCount == 0 ? "retainedSessionReuse" : "sharedSessionReuse", key.FilePath);
                 existing.RefCount++;
                 existing.ReleasedAtUtc = DateTime.MinValue;
                 return new FileSessionLease(this, key, existing.Session);
             }
 
             var session = new FileSession(key, _logReader, _tailService, _encodingDetectionService,
-                _uiDispatcher, _timeProvider, LoadScheduler, _lastModifiedLocalProvider);
+                _uiDispatcher, _timeProvider, LoadScheduler, _lastModifiedLocalProvider, _byteWindowCache);
             _entries[key] = new RegistryEntry(session);
+            diagnostics?.Record("sessionCreated", key.FilePath);
             return new FileSessionLease(this, key, session);
         }
     }

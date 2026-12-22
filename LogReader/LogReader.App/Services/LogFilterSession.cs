@@ -13,6 +13,8 @@ internal sealed class LogFilterSession
 
     private readonly object _stateSync = new();
     private List<int>? _snapshotFilteredLineNumbers;
+    private ByteFilterMap? _byteMap;
+    private bool _byteFilterHasParseableTimestamp;
     // Share one immutable copy across readers until the next membership change under _stateSync.
     private IReadOnlyList<int>? _publishedLineNumbers;
 
@@ -44,7 +46,12 @@ internal sealed class LogFilterSession
         get
         {
             lock (_stateSync)
-                return _snapshotFilteredLineNumbers?.Count ?? 0;
+            {
+                if (_byteMap is not { } bytes)
+                    return _snapshotFilteredLineNumbers?.Count ?? 0;
+                var matches = _lineSetMode == FilterLineSetMode.ExcludeMatching ? bytes.PhysicalRows - bytes.VisibleRows : bytes.VisibleRows;
+                return (int)Math.Min(int.MaxValue, matches);
+            }
         }
     }
 
@@ -54,10 +61,40 @@ internal sealed class LogFilterSession
         {
             lock (_stateSync)
             {
-                return _snapshotFilteredLineNumbers == null
+                return _byteMap is { } bytes ? (int)Math.Min(int.MaxValue, bytes.VisibleRows) : _snapshotFilteredLineNumbers == null
                     ? 0
                     : GetDisplayLineCount(_snapshotFilteredLineNumbers, _lineSetMode, _totalLinesAtSnapshot);
             }
+        }
+    }
+
+    internal ByteFilterMap? ByteMap
+    {
+        get { lock (_stateSync) return _byteMap; }
+    }
+
+    internal bool ReplaceByteMap(ByteFilterMap expected, ByteFilterMap next, bool hasParseableTimestamp)
+    {
+        lock (_stateSync)
+        {
+            if (!ReferenceEquals(_byteMap, expected))
+                return false;
+            _byteMap = next;
+            _byteFilterHasParseableTimestamp |= hasParseableTimestamp;
+            _activeFilterStatusText = $"Filter active: {next.VisibleRows:N0} matching lines.";
+            return true;
+        }
+    }
+
+    internal bool PauseByteMap(ByteFilterMap expected, string status)
+    {
+        lock (_stateSync)
+        {
+            if (!ReferenceEquals(_byteMap, expected))
+                return false;
+            _isTailEvaluationPaused = true;
+            _activeFilterStatusText = status;
+            return true;
         }
     }
 
@@ -91,6 +128,7 @@ internal sealed class LogFilterSession
     internal sealed class FilterSnapshot
     {
         internal bool HasSortedLineNumbers { get; init; }
+        internal ByteFilterMap? ByteMap { get; init; }
 
         public required IReadOnlyList<int> MatchingLineNumbers { get; init; }
 
@@ -133,6 +171,7 @@ internal sealed class LogFilterSession
         lock (_stateSync)
         {
             _publishedLineNumbers = null;
+            _byteMap = null;
             _snapshotFilteredLineNumbers = NormalizeAppliedLineNumbers(matchingLineNumbers);
             _lineSetMode = lineSetMode;
             _totalLinesAtSnapshot = Math.Max(0, totalLines);
@@ -160,12 +199,14 @@ internal sealed class LogFilterSession
             return new FilterSnapshot
             {
                 MatchingLineNumbers = PublishLineNumbersLocked(),
+                ByteMap = _byteMap,
                 HasSortedLineNumbers = true,
                 LineSetMode = _lineSetMode,
                 TotalLinesAtSnapshot = _totalLinesAtSnapshot,
                 StatusText = _activeFilterStatusText,
                 FilterRequest = CloneSearchRequest(_activeFilterRequest),
-                HasSeenParseableTimestamp = _activeTailFilterState?.HasSeenParseableTimestamp ?? false,
+                HasSeenParseableTimestamp = _byteMap != null ? _byteFilterHasParseableTimestamp :
+                    _activeTailFilterState?.HasSeenParseableTimestamp ?? false,
                 LastEvaluatedLine = _activeTailFilterState?.LastEvaluatedLine,
                 IsTailEvaluationPaused = _isTailEvaluationPaused,
                 GenerationEvidence = _generationEvidence,
@@ -176,21 +217,22 @@ internal sealed class LogFilterSession
         }
     }
 
-    internal static FilterSnapshot CloneSnapshot(FilterSnapshot snapshot)
+    internal static FilterSnapshot CloneSnapshot(FilterSnapshot snapshot, ByteFilterMap? advancedMap = null, bool hasParseableTimestamps = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
         return new FilterSnapshot
         {
             HasSortedLineNumbers = snapshot.HasSortedLineNumbers,
+            ByteMap = advancedMap ?? snapshot.ByteMap,
             MatchingLineNumbers = snapshot.MatchingLineNumbers is ImmutableArray<int>
                 ? snapshot.MatchingLineNumbers
                 : snapshot.MatchingLineNumbers.ToImmutableArray(),
             LineSetMode = snapshot.LineSetMode,
             TotalLinesAtSnapshot = snapshot.TotalLinesAtSnapshot,
-            StatusText = snapshot.StatusText,
+            StatusText = advancedMap == null ? snapshot.StatusText : $"Filter active: {advancedMap.VisibleRows:N0} matching lines.",
             FilterRequest = CloneSearchRequest(snapshot.FilterRequest),
-            HasSeenParseableTimestamp = snapshot.HasSeenParseableTimestamp,
+            HasSeenParseableTimestamp = snapshot.HasSeenParseableTimestamp || hasParseableTimestamps,
             LastEvaluatedLine = snapshot.LastEvaluatedLine,
             IsTailEvaluationPaused = snapshot.IsTailEvaluationPaused,
             GenerationEvidence = snapshot.GenerationEvidence,
@@ -207,6 +249,8 @@ internal sealed class LogFilterSession
         lock (_stateSync)
         {
             _publishedLineNumbers = null;
+            _byteMap = snapshot.ByteMap;
+            _byteFilterHasParseableTimestamp = snapshot.ByteMap != null && snapshot.HasSeenParseableTimestamp;
             _snapshotFilteredLineNumbers = snapshot.MatchingLineNumbers
                 .Where(line => line > 0 && line <= totalLines)
                 .Distinct()
@@ -220,7 +264,7 @@ internal sealed class LogFilterSession
                 Math.Max(0, snapshotTotalLines),
                 Math.Max(0, totalLines));
 
-            var canReuseStatusText = snapshot.LineSetMode == FilterLineSetMode.IncludeMatching &&
+            var canReuseStatusText = (snapshot.ByteMap != null || snapshot.LineSetMode == FilterLineSetMode.IncludeMatching) &&
                                      !string.IsNullOrWhiteSpace(snapshot.StatusText) &&
                                      _snapshotFilteredLineNumbers.Count == snapshot.MatchingLineNumbers.Count;
             _isTailEvaluationPaused = snapshot.IsTailEvaluationPaused;
@@ -235,7 +279,7 @@ internal sealed class LogFilterSession
                     : BuildStatusText(isTailing: false);
             _activeFilterRequest = CloneSearchRequest(snapshot.FilterRequest);
 
-            _activeTailFilterState = CreateTailFilterState(
+            _activeTailFilterState = snapshot.ByteMap != null ? null : CreateTailFilterState(
                 snapshot.FilterRequest,
                 snapshot.HasSeenParseableTimestamp,
                 snapshot.LastEvaluatedLine ??
@@ -251,6 +295,7 @@ internal sealed class LogFilterSession
         lock (_stateSync)
         {
             _publishedLineNumbers = null;
+            _byteMap = null;
             _snapshotFilteredLineNumbers = null;
             _lineSetMode = FilterLineSetMode.IncludeMatching;
             _totalLinesAtSnapshot = 0;

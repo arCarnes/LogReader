@@ -18,6 +18,7 @@
     <Compile Include="..\UiTestDoubles.cs" Link="UiTestDoubles.cs" />
     <Compile Include="..\InteractiveDesktop.cs" Link="InteractiveDesktop.cs" />
     <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\FixtureStore.cs" Link="FixtureStore.cs" />
+    <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\ByteBaselineMeasurements.cs" Link="ByteBaselineMeasurements.cs" />
     <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\LargeLogFixtures.cs" Link="LargeLogFixtures.cs" />
     <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\LargeLogComponentMeasurement.cs" Link="LargeLogComponentMeasurement.cs" />
     <Compile Include="..\..\LogReader.Core.Tests\UncPerformanceHarness\IndexBatchMeasurements.cs" Link="IndexBatchMeasurements.cs" />

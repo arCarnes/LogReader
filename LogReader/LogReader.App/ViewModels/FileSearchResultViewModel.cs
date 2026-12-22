@@ -105,6 +105,22 @@ public partial class FileSearchResultViewModel : ObservableObject
         return true;
     }
 
+    internal bool ReplaceByteHit(long offset, IEnumerable<SearchHit> replacements)
+    {
+        var key = new SearchHitKey(offset, 0, string.Empty);
+        var removed = _hitEntriesByKey.Remove(key, out var current);
+        if (removed)
+        {
+            _orderedHits.Remove(current!);
+            _hitRowsByKey.Remove(key);
+        }
+        if (AddHits(replacements))
+            return true;
+        if (removed)
+            PublishHits(null, Array.Empty<SearchHitEntry>());
+        return removed;
+    }
+
     public void SetError(string? error)
     {
         Error = string.IsNullOrWhiteSpace(error) ? null : error;
@@ -115,7 +131,7 @@ public partial class FileSearchResultViewModel : ObservableObject
         => _orderedHits.Select(entry => entry.Hit).ToArray();
 
     internal SearchHit GetHitForCopy(SearchHitViewModel hit)
-        => _hitEntriesByKey[new SearchHitKey(hit.LineNumber, hit.LineText)].Hit;
+        => _hitEntriesByKey[BuildHitKey(hit.SourceBounds, hit.LineNumber, hit.LineText)].Hit;
 
     internal FileSearchResultState CaptureState()
     {
@@ -161,7 +177,8 @@ public partial class FileSearchResultViewModel : ObservableObject
             return;
 
         await _mainVm.RunViewActionAsync(
-            () => _mainVm.NavigateToLineAsync(
+            () => hit.SourceBounds.HasValue ? _mainVm.NavigateToByteSearchHitAsync(FilePath, GetHitForCopy(hit),
+                GenerationEvidence.Token, CorrelatedEncoding, CorrelatedSearchContentVersion) : _mainVm.NavigateToLineAsync(
                 FilePath,
                 hit.LineNumber,
                 disableAutoScroll: true,
@@ -238,10 +255,15 @@ public partial class FileSearchResultViewModel : ObservableObject
     }
 
     private static SearchHitKey BuildHitKey(SearchHit hit)
-        => new(hit.LineNumber, hit.LineText ?? string.Empty);
+        => BuildHitKey(hit.SourceBounds, hit.LineNumber, hit.LineText);
+
+    private static SearchHitKey BuildHitKey(ByteLineBounds? bounds, long lineNumber, string? text)
+        => bounds is { } row ? new(row.Start, 0, string.Empty) : new(null, lineNumber, text ?? string.Empty);
 
     private static int CompareHits(SearchHit left, SearchHit right)
     {
+        if (left.SourceBounds is { } first && right.SourceBounds is { } second)
+            return first.Start.CompareTo(second.Start);
         var lineComparison = left.LineNumber.CompareTo(right.LineNumber);
         if (lineComparison != 0)
             return lineComparison;
@@ -275,6 +297,7 @@ public partial class FileSearchResultViewModel : ObservableObject
             LineTextTruncated = hit.LineTextTruncated,
             FullLineLength = hit.FullLineLength,
             FullLineHashCode = hit.FullLineHashCode,
+            SourceBounds = hit.SourceBounds,
             MatchStart = hit.MatchStart,
             MatchLength = hit.MatchLength,
             OriginalMatchStart = hit.OriginalMatchStart,
@@ -348,7 +371,7 @@ public partial class FileSearchResultViewModel : ObservableObject
     private static string BuildMatchKey(SearchMatchSpan match)
         => $"{match.MatchStart}:{match.MatchLength}:{match.OriginalMatchStart}:{match.OriginalMatchLength}";
 
-    private readonly record struct SearchHitKey(long LineNumber, string LineText);
+    private readonly record struct SearchHitKey(long? Offset, long LineNumber, string LineText);
 
     private sealed record SearchHitEntry(SearchHitKey Key, SearchHit Hit);
 }

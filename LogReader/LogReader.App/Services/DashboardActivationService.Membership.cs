@@ -260,7 +260,7 @@ internal sealed partial class DashboardActivationService
             return;
         var error = status.ErrorMessage;
         if (error != null && _host.Tabs.Any(tab => string.Equals(tab.FilePath, member.FilePath, StringComparison.OrdinalIgnoreCase) &&
-            !tab.HasLoadError && !tab.HasNoLineIndex))
+            !tab.HasLoadError && tab.HasReadableFile))
             error = null;
         group.ApplyMemberProbeError(member, error);
         member.IsChecking = false;
@@ -370,7 +370,7 @@ internal sealed partial class DashboardActivationService
                     }
                     members.Add(new GroupFileMemberViewModel(id, Path.GetFileName(path), path,
                         _host.ShowFullPathsInDashboard,
-                        error ?? (tab is { HasLoadError: false, HasNoLineIndex: false } ? null : known ? status.ErrorMessage :
+                        error ?? (tab is { HasLoadError: false, HasReadableFile: true } ? null : known ? status.ErrorMessage :
                             oldMembers.TryGetValue(id, out var previous) && string.Equals(previous.FilePath, path, StringComparison.OrdinalIgnoreCase)
                                 ? previous.ErrorMessage : null),
                         fileSizeText: tab == null ? null : GroupFileMemberViewModel.CreateFileSizeText(tab),

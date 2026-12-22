@@ -24,19 +24,25 @@ public sealed class MainViewModelDailyFilenameTests
 {
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(5);
 
-    [Fact]
-    public Task DirectOpen_FollowsTheSameMemberWhenReloadChangesItsDate()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DirectOpen_FollowsTheSameMemberWhenReloadChangesItsDate(bool useByteNavigation)
         => WpfTestHost.RunAsync(async () =>
         {
             await using var workspace = new DailyWorkspace();
             var firstPath = workspace.WriteLog("file.20261202.log");
             var nextPath = workspace.WriteLog("file.20261203.log");
+            File.WriteAllText(nextPath, "new daily entry\n");
             var files = new StubLogFileRepository();
             var groups = new GatedGroupRead();
             var daily = Follow(firstPath);
             await files.AddAsync(daily);
             await groups.AddAsync(Dashboard("Followed", daily));
-            var vm = workspace.Create(files, groups);
+            var reader = new StubLogReaderService();
+            if (useByteNavigation)
+                reader.BuildFailures.UnionWith(Enum.GetValues<FileEncoding>());
+            var vm = workspace.Create(files, groups, reader: reader, useByteNavigation: useByteNavigation);
             await vm.InitializeAsync().WaitAsync(WaitLimit);
             var dashboard = Assert.Single(vm.Groups);
             await vm.HandleDashboardGroupInvokedAsync(dashboard).WaitAsync(WaitLimit);
@@ -57,6 +63,12 @@ public sealed class MainViewModelDailyFilenameTests
                 Assert.Equal(nextPath, tab.FilePath);
                 Assert.Equal(dashboard.Id, tab.ScopeDashboardId);
                 Assert.Same(tab, vm.SelectedTab);
+                if (useByteNavigation)
+                {
+                    Assert.True(tab.ShowViewportContent);
+                    Assert.Equal("new daily entry", Assert.Single(tab.VisibleLines).Text);
+                    Assert.Equal(0, reader.BuildIndexCallCount);
+                }
             }
             finally
             {
@@ -2049,15 +2061,15 @@ public sealed class MainViewModelDailyFilenameTests
             IFileDialogService? dialog = null, IPersistedStateRecoveryCoordinator? recovery = null,
             Func<IReadOnlyDictionary<string, string>, Task<Dictionary<string, DashboardFileProbeResult>>>? probeMembers = null,
             Func<string, CancellationToken, Task<DashboardFileProbeResult>>? probeFile = null,
-            IEncodingDetectionService? encodingService = null)
+            IEncodingDetectionService? encodingService = null, bool useByteNavigation = false)
         {
             reader ??= new StubLogReaderService();
             var tail = new StubFileTailService();
             var encoding = encodingService ?? new FileEncodingDetectionService();
             var dispatcher = TestUiDispatcher.Current;
-            var workspace = probeMembers == null ? null : new WorkspaceServicesFactory(files, groups, reader, tail, encoding,
-                dispatcher, activationFactory: host => new DashboardActivationService(host, files, groups, probeMembers, probeFile),
-                lastModifiedLocalProvider: ReadLastModified);
+            var workspace = probeMembers == null && !useByteNavigation ? null : new WorkspaceServicesFactory(files, groups, reader, tail, encoding,
+                dispatcher, activationFactory: probeMembers == null ? null : host => new DashboardActivationService(host, files, groups, probeMembers, probeFile),
+                lastModifiedLocalProvider: ReadLastModified, useByteNavigation: useByteNavigation);
             _vm = TestMainViewModelFactory.Create(files, groups, settings ?? new StubSettingsRepository(), reader,
                 new StubSearchService(), tail, encoding, messageBoxService: messages, fileDialogService: dialog,
                 persistedStateRecoveryCoordinator: recovery, workspaceFactory: workspace);

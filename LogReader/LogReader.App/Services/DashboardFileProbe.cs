@@ -1,6 +1,7 @@
 namespace LogReader.App.Services;
 
 using System.IO;
+using LogReader.Core.Models;
 
 public enum DashboardFileProbeStatus
 {
@@ -61,6 +62,7 @@ internal static class DashboardFileProbe
 
     public static DashboardFileProbeResult Probe(string filePath)
     {
+        BaselineIoDiagnostics.Current?.Record("dashboardAvailabilityProbe", filePath);
         if (string.IsNullOrWhiteSpace(filePath))
             return DashboardFileProbeResult.InvalidPath;
 

@@ -119,6 +119,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
 
     private async Task TailLoopAsync(TailState state, CancellationToken ct)
     {
+        using var work = BaselineIoDiagnostics.Current?.StartWork("tailPollWorker");
         long lastSize = 0;
         string? lastCreationTimeId = null;
         long? missingSinceTimestamp = null;
@@ -391,13 +392,16 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
 
     private bool TryProbeFile(string filePath, out TailFileSnapshot snapshot)
     {
+        var diagnostics = BaselineIoDiagnostics.Current;
         try
         {
             snapshot = _probeFile(filePath);
+            diagnostics?.Record("tailPollProbe", filePath);
             return true;
         }
         catch (Exception ex) when (IsRecoverableMetadataException(ex))
         {
+            diagnostics?.Record("tailPollProbeFailed", filePath);
             snapshot = default;
             return false;
         }

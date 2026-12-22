@@ -127,7 +127,7 @@ internal sealed partial class DashboardOpenCoordinator
         if (group.LoadProgress.Phase is DashboardLoadPhase.Ready or DashboardLoadPhase.ReadyWithErrors or DashboardLoadPhase.Failed)
         {
             var paths = group.MemberFiles.Select(member => member.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            var indexed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && tab.IsIndexReady)
+            var indexed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && tab.IsOpenReady)
                 .Select(tab => tab.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var failed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && tab.HasLoadError)
                 .Select(tab => tab.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -363,7 +363,7 @@ internal sealed partial class DashboardOpenCoordinator
             var existing = _host.FindTabInScope(target.FilePath, cycle.Group.Id);
             if (existing != null)
             {
-                SettleFile(path, existing.IsIndexReady, existing.HasLoadError);
+                SettleFile(path, existing.IsOpenReady, existing.HasLoadError);
                 return false;
             }
             var prepared = await _host.CreateDashboardPlaceholderAsync(target, cycle.Group.Id, ct);
@@ -419,7 +419,7 @@ internal sealed partial class DashboardOpenCoordinator
             {
                 await memberOpen.WaitAsync(ct);
                 ct.ThrowIfCancellationRequested();
-                succeeded = _host.FindTabInScope(filePath, cycle.Group.Id)?.IsIndexReady == true;
+                succeeded = _host.FindTabInScope(filePath, cycle.Group.Id)?.IsOpenReady == true;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -462,12 +462,15 @@ internal sealed partial class DashboardOpenCoordinator
             var tab = prepared.Tab;
             try
             {
-                // The tab can close without releasing the scheduler lease on a still-running filesystem call.
-                var admittedProbe = tab.ActiveSession.RunInteractiveReadAsync(() => _probeFileAsync(prepared.FilePath, memberCt), memberCt);
-                var probe = await DashboardFileProbe.WaitForResultAsync(admittedProbe, memberCt);
-                memberCt.ThrowIfCancellationRequested();
-                if (!probe.IsFound)
-                    throw new IOException($"Could not read '{tab.DisplayName}'.");
+                if (!tab.UsesByteNavigation)
+                {
+                    // The tab can close without releasing the scheduler lease on a still-running filesystem call.
+                    var admittedProbe = tab.ActiveSession.RunInteractiveReadAsync(() => _probeFileAsync(prepared.FilePath, memberCt), memberCt);
+                    var probe = await DashboardFileProbe.WaitForResultAsync(admittedProbe, memberCt);
+                    memberCt.ThrowIfCancellationRequested();
+                    if (!probe.IsFound)
+                        throw new IOException($"Could not read '{tab.DisplayName}'.");
+                }
                 MarkWorkStarted();
                 await tab.AwaitDashboardLoadAsync(prepared.LoadAsync(), memberCt, supersededByRollover);
                 memberCt.ThrowIfCancellationRequested();
@@ -514,7 +517,7 @@ internal sealed partial class DashboardOpenCoordinator
         var paths = group.MemberFiles.Where(member => !member.HasPathResolutionError)
             .Select(member => member.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var tabs = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && paths.Contains(tab.FilePath)).ToArray();
-        var ready = tabs.Count(tab => tab.IsIndexReady);
+        var ready = tabs.Count(tab => tab.IsOpenReady);
         var failed = tabs.Count(tab => tab.HasLoadError);
         PublishProgress(group, new DashboardLoadProgress(progress.Revision, GetTerminalPhase(ready, failed),
             paths.Count, ready, ready + failed, failed));

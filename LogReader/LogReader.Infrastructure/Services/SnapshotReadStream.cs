@@ -1,11 +1,16 @@
 namespace LogReader.Infrastructure.Services;
 
+using LogReader.Core.Models;
+
 internal sealed class SnapshotReadStream : Stream
 {
     private readonly Stream _inner;
     private readonly long _length;
+    private readonly BaselineIoDiagnostics? _diagnostics = BaselineIoDiagnostics.Current;
+    private readonly string _source;
+    private readonly string _operation;
 
-    public SnapshotReadStream(Stream inner, long length)
+    public SnapshotReadStream(FileStream inner, long length, string operation)
     {
         ArgumentNullException.ThrowIfNull(inner);
         if (!inner.CanRead)
@@ -17,6 +22,8 @@ internal sealed class SnapshotReadStream : Stream
 
         _inner = inner;
         _length = length;
+        _source = inner.Name;
+        _operation = operation;
     }
 
     public override bool CanRead => true;
@@ -37,25 +44,54 @@ internal sealed class SnapshotReadStream : Stream
     }
 
     public override int Read(byte[] buffer, int offset, int count)
-        => _inner.Read(buffer, offset, LimitReadCount(count));
+    {
+        var position = _diagnostics == null ? 0 : Position;
+        var read = _inner.Read(buffer, offset, LimitReadCount(count));
+        _diagnostics?.Read(_operation, _source, position, read);
+        return read;
+    }
 
     public override int Read(Span<byte> buffer)
-        => _inner.Read(buffer[..LimitReadCount(buffer.Length)]);
+    {
+        var position = _diagnostics == null ? 0 : Position;
+        var read = _inner.Read(buffer[..LimitReadCount(buffer.Length)]);
+        _diagnostics?.Read(_operation, _source, position, read);
+        return read;
+    }
 
     public override Task<int> ReadAsync(
         byte[] buffer,
         int offset,
         int count,
         CancellationToken cancellationToken)
-        => _inner.ReadAsync(buffer, offset, LimitReadCount(count), cancellationToken);
+        => _diagnostics == null
+            ? _inner.ReadAsync(buffer, offset, LimitReadCount(count), cancellationToken)
+            : ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
     public override ValueTask<int> ReadAsync(
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
-        => _inner.ReadAsync(buffer[..LimitReadCount(buffer.Length)], cancellationToken);
+        => _diagnostics == null
+            ? _inner.ReadAsync(buffer[..LimitReadCount(buffer.Length)], cancellationToken)
+            : ReadObservedAsync(buffer, cancellationToken);
 
     public override int ReadByte()
-        => Position < _length ? _inner.ReadByte() : -1;
+    {
+        var position = Position;
+        if (position >= _length)
+            return -1;
+        var value = _inner.ReadByte();
+        _diagnostics?.Read(_operation, _source, position, value < 0 ? 0 : 1);
+        return value;
+    }
+
+    private async ValueTask<int> ReadObservedAsync(Memory<byte> buffer, CancellationToken ct)
+    {
+        var offset = Position;
+        var read = await _inner.ReadAsync(buffer[..LimitReadCount(buffer.Length)], ct).ConfigureAwait(false);
+        _diagnostics!.Read(_operation, _source, offset, read);
+        return read;
+    }
 
     public override long Seek(long offset, SeekOrigin origin)
     {

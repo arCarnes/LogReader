@@ -237,12 +237,10 @@ public class AppLifecycleTests : IDisposable
         };
         var messageBoxService = new StubMessageBoxService();
         var appInstanceCoordinator = new StubAppInstanceCoordinator();
-        var cleanupCallCount = 0;
         var result = await new AppStartupRunner(
             storageCoordinator,
             bootstrapper,
             messageBoxService,
-            () => cleanupCallCount++,
             App.BuildStartupFailureMessage,
             appInstanceCoordinator: appInstanceCoordinator).RunAsync();
 
@@ -252,7 +250,6 @@ public class AppLifecycleTests : IDisposable
         Assert.Equal(1, appInstanceCoordinator.CallCount);
         Assert.Equal(1, storageCoordinator.CallCount);
         Assert.Equal(1, bootstrapper.CallCount);
-        Assert.Equal(0, cleanupCallCount);
         Assert.Null(messageBoxService.LastMessage);
     }
 
@@ -270,7 +267,6 @@ public class AppLifecycleTests : IDisposable
             storageCoordinator,
             bootstrapper,
             new StubMessageBoxService(),
-            () => throw new InvalidOperationException("Cleanup should not run."),
             App.BuildStartupFailureMessage,
             appInstanceCoordinator: appInstanceCoordinator).RunAsync();
 
@@ -300,7 +296,6 @@ public class AppLifecycleTests : IDisposable
             storageCoordinator,
             bootstrapper,
             messageBoxService,
-            () => throw new InvalidOperationException("Cleanup should not run."),
             App.BuildStartupFailureMessage,
             appInstanceCoordinator: appInstanceCoordinator).RunAsync();
 
@@ -337,7 +332,6 @@ public class AppLifecycleTests : IDisposable
             storage,
             new StubBootstrapper(),
             messages,
-            () => throw new InvalidOperationException("Cleanup should not run."),
             App.BuildStartupFailureMessage,
             primary).RunAsync();
 
@@ -361,7 +355,6 @@ public class AppLifecycleTests : IDisposable
             storageCoordinator,
             bootstrapper,
             messageBoxService,
-            static () => { },
             App.BuildStartupFailureMessage,
             appInstanceCoordinator: appInstanceCoordinator).RunAsync();
 
@@ -404,13 +397,11 @@ public class AppLifecycleTests : IDisposable
         };
         var messageBoxService = new StubMessageBoxService();
         var appInstanceCoordinator = new StubAppInstanceCoordinator();
-        var cleanupCallCount = 0;
 
         var result = await new AppStartupRunner(
             storageCoordinator,
             bootstrapper,
             messageBoxService,
-            () => cleanupCallCount++,
             App.BuildStartupFailureMessage,
             appInstanceCoordinator,
             recoveryCoordinator).RunAsync();
@@ -420,7 +411,6 @@ public class AppLifecycleTests : IDisposable
         Assert.Equal(1, storageCoordinator.CallCount);
         Assert.Equal(2, bootstrapper.CallCount);
         Assert.Equal(1, recoveryCoordinator.CallCount);
-        Assert.Equal(0, cleanupCallCount);
         Assert.Equal("WeezTail Recovered Saved Data", messageBoxService.LastCaption);
         Assert.Contains("clean defaults", messageBoxService.LastMessage, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("loggroups.corrupt-20260324-120000000.json", messageBoxService.LastMessage, StringComparison.OrdinalIgnoreCase);
@@ -471,7 +461,6 @@ public class AppLifecycleTests : IDisposable
             var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseLocal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var expectedBlockedCount = saturateRemoteCapacity ? 23 : blockedPaths.Length;
-            var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             async Task<Dictionary<string, DashboardFileProbeResult>> ProbeAsync(IReadOnlyDictionary<string, string> paths)
             {
                 if (paths.Values.Any(blockedPaths.Contains))
@@ -500,7 +489,7 @@ public class AppLifecycleTests : IDisposable
             var composition = new AppComposition(vm, tail);
             var startup = App.RunStartupAsync(
                 () => new AppStartupRunner(new StubStartupStorageCoordinator(), new AppBootstrapper(new FixedCompositionBuilder(composition)),
-                    messages, () => cleanupStarted.TrySetResult(), App.BuildStartupFailureMessage, new StubAppInstanceCoordinator()),
+                    messages, App.BuildStartupFailureMessage, new StubAppInstanceCoordinator()),
                 new AppStartupUiCoordinator(windows, messages, App.BuildStartupFailureMessage), (_, _) => { }, _ => { },
                 () => throw new InvalidOperationException("Startup unexpectedly requested shutdown."), (_, _) => { },
                 new StubStartupShutdownModeCoordinator());
@@ -516,7 +505,6 @@ public class AppLifecycleTests : IDisposable
                 Assert.Equal("Saved name", rows[0].DisplayName);
                 Assert.All(rows, row => Assert.True(row.IsChecking));
                 Assert.Equal(0, Volatile.Read(ref blockedProbeCount));
-                Assert.False(cleanupStarted.Task.IsCompleted);
 
                 var memberSelectionNotifications = 0;
                 group.PropertyChanged += (_, args) =>
@@ -546,7 +534,7 @@ public class AppLifecycleTests : IDisposable
                     await targetedRefresh.WaitAsync(timeout);
                     releaseLocal.TrySetResult();
                 }
-                await Task.WhenAll([.. published, blockedProbesStarted.Task, cleanupStarted.Task]).WaitAsync(timeout);
+                await Task.WhenAll(published).WaitAsync(timeout);
                 Assert.All(rows.Skip(blockedPaths.Length), row =>
                 {
                     Assert.False(row.IsChecking);
@@ -691,13 +679,20 @@ public class AppLifecycleTests : IDisposable
                 Directory.CreateDirectory(_testRoot);
                 var filePath = Path.Combine(_testRoot, "composition.log");
                 await File.WriteAllTextAsync(filePath, "first line\nsecond line\n");
+                using var reads = new BaselineIoDiagnostics([filePath]);
                 await composition.MainViewModel.InitializeAsync();
                 await composition.MainViewModel.OpenFilePathAsync(filePath);
                 var opened = Assert.Single(composition.MainViewModel.Tabs);
                 Assert.False(opened.HasLoadError);
-                Assert.False(opened.HasNoLineIndex);
+                Assert.True(opened.UsesByteNavigation);
+                Assert.True(opened.HasNoLineIndex);
+                Assert.True(opened.ShowViewportContent);
+                Assert.Equal(new[] { "first line", "second line" }, opened.VisibleLines.Select(line => line.Text));
                 Assert.Same(opened, composition.MainViewModel.SelectedTab);
                 Assert.Same(opened, ((IDashboardWorkspaceHost)composition.MainViewModel).FindTabInScope(filePath, null));
+                var openWork = reads.TakeInterval("opened", 0);
+                Assert.DoesNotContain(openWork.Events, item => item.Operation.EndsWith("IndexAttempt", StringComparison.Ordinal));
+                Assert.Equal(0, openWork.Cache.Created);
             }
             finally
             {
@@ -733,7 +728,6 @@ public class AppLifecycleTests : IDisposable
                     OnCreateInitializedAsync = _ => Task.FromResult(new AppComposition(mainViewModel, tailService))
                 },
                 new StubMessageBoxService(),
-                static () => { },
                 App.BuildStartupFailureMessage,
                 appInstanceCoordinator: new StubAppInstanceCoordinator()),
             startupUiCoordinator: new AppStartupUiCoordinator(
@@ -788,7 +782,6 @@ public class AppLifecycleTests : IDisposable
                 },
                 new StubBootstrapper(),
                 new StubMessageBoxService(),
-                () => throw new InvalidOperationException("Cleanup should not run."),
                 App.BuildStartupFailureMessage,
                 appInstanceCoordinator: new StubAppInstanceCoordinator()),
             startupUiCoordinator: new AppStartupUiCoordinator(

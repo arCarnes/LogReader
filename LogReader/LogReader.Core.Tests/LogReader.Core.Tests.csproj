@@ -19,6 +19,8 @@
 
   <ItemGroup>
     <Compile Remove="UncPerformanceHarness\**\*.cs" />
+    <Compile Include="UncPerformanceHarness\ByteFramingBaseline.cs" />
+    <Compile Include="UncPerformanceHarness\ByteFramingFixtures.cs" />
     <Compile Include="UncPerformanceHarness\FixtureStore.cs" />
     <Compile Include="UncPerformanceHarness\SearchMatchingMeasurements.cs" />
     <Compile Include="UncPerformanceHarness\LargeLogFixtures.cs" />

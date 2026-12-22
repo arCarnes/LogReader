@@ -144,10 +144,16 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         {
             if (TargetMode == SearchFilterTargetMode.CurrentTab)
             {
+                if (_mainVm.SelectedTab is { UsesByteNavigation: true, IsOpenReady: false } candidate)
+                    return candidate.HasLoadError ? "Select a readable tab to apply a filter." : $"Waiting for {candidate.DisplayName} to open.";
                 if (_mainVm.SelectedTab is { IsIndexReady: false } tab)
+                {
+                    if (tab.UsesByteNavigation)
+                        return string.Empty;
                     return tab.HasLoadError && !tab.IsLoading
                         ? "Select an indexed tab to apply a filter."
                         : $"Waiting for {tab.DisplayName} to finish indexing.";
+                }
                 return _mainVm.SelectedTab == null && _mainVm.IsCurrentDashboardLoading
                     ? "Waiting for this dashboard to open a tab."
                     : string.Empty;
@@ -156,7 +162,9 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             if (_mainVm.IsCurrentDashboardLoading)
                 return "Waiting for the tabs in this dashboard to finish opening.";
             var pending = _mainVm.GetFilteredTabsSnapshot().FirstOrDefault(tab =>
-                !tab.IsIndexReady && !IsSettledDashboardFilterFailure(tab));
+                !tab.IsOpenReady && !IsSettledDashboardFilterFailure(tab));
+            if (pending is { UsesByteNavigation: true })
+                return pending.HasLoadError ? $"{pending.DisplayName} could not be opened for filtering." : $"Waiting for {pending.DisplayName} to open.";
             if (pending is { HasLoadError: true, IsLoading: false })
                 return $"{pending.DisplayName} could not be indexed. Close it or reopen it to filter all open tabs.";
             return pending == null ? string.Empty : $"Waiting for {pending.DisplayName} to finish indexing.";
@@ -318,7 +326,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
                 if (clearExecutionState is not AllOpenTabsExecutionState)
                     return;
 
-                await ClearAllOpenTabsApplicationAsync(clearAppliedPaths, clearScopeDashboardId);
+                await ClearAllOpenTabsApplicationAsync(clearAppliedPaths, clearScopeDashboardId, clearPendingRestore: true);
                 ClearCommittedOutputState();
                 _inFlightRollbackScopeState = null;
                 SetBaseStatusText("All open tabs filter cleared.");
@@ -624,6 +632,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         var target = FilterEvaluationTarget.Capture(selectedTab);
         ObserveFilterInvalidation(selectedTab);
         var request = CreateFilterSearchRequest(new[] { selectedTab.FilePath });
+        request.UseByteLocations = selectedTab.UsesByteNavigation;
+        request.ByteFilterExcludeMatches = ExcludeMatches;
         var result = await _searchService.FilterFileAsync(selectedTab.FilePath, request, target.Encoding, ct);
         if (!IsCurrentSession(sessionCts) || ct.IsCancellationRequested)
             return;
@@ -650,7 +660,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             evaluatedThroughLine,
             GetLineSetMode(),
             result.GenerationEvidence,
-            target);
+            target, result.ByteMap);
         if (!selectedTab.IsFilterSnapshotCompatible(snapshot))
         {
             SetBaseStatusText("Filter error: file content changed while the filter was being evaluated.");
@@ -814,6 +824,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             StringComparer.OrdinalIgnoreCase);
 
         var request = CreateFilterSearchRequest(evaluationPaths);
+        request.UseByteLocations = evaluationTargets.Count > 0 && evaluationTargets.All(target => target.Tab.UsesByteNavigation);
+        request.ByteFilterExcludeMatches = ExcludeMatches;
         var plan = AdaptiveParallelismPolicy.CreatePlan(
             AdaptiveParallelismOperation.FilterApply,
             evaluationPaths);
@@ -876,7 +888,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
                 evaluatedThroughLine,
                 GetLineSetMode(),
                 result.GenerationEvidence,
-                target);
+                target, result.ByteMap);
             if (!target.Tab.IsFilterSnapshotCompatible(snapshot))
             {
                 warnings.Add(new FilterWarningState(filePath, "Filter error: file content changed while the filter was being evaluated."));
@@ -1097,7 +1109,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         IEnumerable<string> filePaths,
         string? scopeDashboardId,
         IReadOnlySet<LogTabViewModel>? preservedTabs = null,
-        FilterRollbackState? rollbackState = null)
+        FilterRollbackState? rollbackState = null,
+        bool clearPendingRestore = false)
     {
         var normalizedPaths = filePaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -1116,7 +1129,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
                      string.Equals(tab.ScopeDashboardId, scopeDashboardId, StringComparison.Ordinal) &&
                      normalizedPaths.Contains(tab.FilePath)))
         {
-            if (tab.IsFilterActive && preservedTabs?.Contains(tab) != true)
+            if ((tab.IsFilterActive || clearPendingRestore && tab.IsAwaitingByteFilter) && preservedTabs?.Contains(tab) != true)
             {
                 if (rollbackState != null)
                     CaptureRollbackTab(rollbackState, tab);
@@ -1283,9 +1296,9 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         if (!excludeMatches && HasTimestampRange(request) && !result.HasParseableTimestamps)
             return CurrentTabNoParseableTimestampStatusText;
 
-        var displayLineCount = excludeMatches
+        var displayLineCount = result.ByteMap?.VisibleRows ?? (excludeMatches
             ? Math.Max(0, totalLines - matchingLineCount)
-            : matchingLineCount;
+            : matchingLineCount);
         return $"Filter active: {displayLineCount:N0} matching lines.";
     }
 
@@ -1314,7 +1327,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         => ExcludeMatches ? FilterLineSetMode.ExcludeMatching : FilterLineSetMode.IncludeMatching;
 
     private static int GetSnapshotDisplayCount(LogFilterSession.FilterSnapshot snapshot)
-        => snapshot.LineSetMode == FilterLineSetMode.ExcludeMatching
+        => snapshot.ByteMap is { } bytes ? (int)Math.Min(int.MaxValue, bytes.VisibleRows) : snapshot.LineSetMode == FilterLineSetMode.ExcludeMatching
             ? Math.Max(0, (snapshot.TotalLinesAtSnapshot ?? 0) - snapshot.MatchingLineNumbers.Count)
             : snapshot.MatchingLineNumbers.Count;
 
@@ -1326,11 +1339,13 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         int evaluatedThroughLine,
         FilterLineSetMode lineSetMode,
         FileScanGenerationEvidence generationEvidence,
-        FilterEvaluationTarget target)
+        FilterEvaluationTarget target,
+        ByteFilterMap? byteMap = null)
     {
         return new LogFilterSession.FilterSnapshot
         {
             MatchingLineNumbers = matchingLineNumbers.ToList(),
+            ByteMap = byteMap,
             StatusText = statusText,
             FilterRequest = CloneSearchRequest(request),
             HasSeenParseableTimestamp = hasParseableTimestamps,

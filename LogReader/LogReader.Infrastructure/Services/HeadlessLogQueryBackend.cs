@@ -16,6 +16,7 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
     private readonly IEncodingDetectionService _encodingDetection;
     private readonly IBoundedLogReaderService _logReader;
     private readonly IIndexedLogSessionProvider _indexedSessions;
+    private readonly bool _useSparseExactReads;
     private readonly DashboardSelectionResolver _selectionResolver;
     private readonly ConfiguredLogTreeProjector _treeProjector;
     private readonly TailCursorCodec _cursorCodec;
@@ -50,7 +51,8 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
             () => DateOnly.FromDateTime(DateTime.Today),
             new TailCursorCodec(),
             now: () => DateTimeOffset.Now,
-            localTimeZone: TimeZoneInfo.Local)
+            localTimeZone: TimeZoneInfo.Local,
+            useSparseExactReads: indexedSessions is IndexedLogSessionCache)
     {
     }
 
@@ -66,13 +68,17 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
         Func<string, bool>? pathExists = null,
         Func<DateTimeOffset>? now = null,
         TimeZoneInfo? localTimeZone = null,
-        Func<long>? scanTimestamp = null)
+        Func<long>? scanTimestamp = null,
+        bool useSparseExactReads = false)
     {
         _catalogReader = catalogReader ?? throw new ArgumentNullException(nameof(catalogReader));
         _scanner = scanner ?? throw new ArgumentNullException(nameof(scanner));
         _encodingDetection = encodingDetection ?? throw new ArgumentNullException(nameof(encodingDetection));
         _logReader = logReader ?? throw new ArgumentNullException(nameof(logReader));
         _indexedSessions = indexedSessions ?? throw new ArgumentNullException(nameof(indexedSessions));
+        if (useSparseExactReads && indexedSessions is not IndexedLogSessionCache)
+            throw new ArgumentException("Sparse exact reads require the process-owned session cache.", nameof(indexedSessions));
+        _useSparseExactReads = useSparseExactReads;
         _selectionResolver = new DashboardSelectionResolver();
         _treeProjector = new ConfiguredLogTreeProjector();
         _cursorCodec = cursorCodec ?? throw new ArgumentNullException(nameof(cursorCodec));
@@ -201,6 +207,14 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
                         async token =>
                         {
                             using var lease = _indexedSessions.AcquireSession(file.PhysicalPath);
+                            if (_useSparseExactReads)
+                            {
+                                var range = new SparseExactLineRequest(request.Anchor == "end", request.StartLine, request.Offset, count);
+                                var exact = await ((IndexedLogSessionLease)lease).ReadSparseExactAsync(range, _limits.MaximumCharactersPerLine,
+                                    responseBudget.Remaining, token).ConfigureAwait(false);
+                                return CreateReadResult(exact.Snapshot.Encoding, _cursorCodec.GetGenerationIdentity(exact.Snapshot.Generation),
+                                    exact.TotalLineCount, exact.Lines);
+                            }
                             var snapshot = await lease.CaptureCurrentIndexAsync(
                                 [new IndexedLogReadRange(request.Anchor == "end" ? -1 : request.StartLine - 1 + request.Offset, count, request.Anchor == "end" ? request.Offset : null)],
                                 token).ConfigureAwait(false);
@@ -210,29 +224,29 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
                                 snapshot,
                                 responseBudget.Remaining,
                                 token).ConfigureAwait(false);
-                            var mapped = MapLines(lines, responseBudget);
-                            return new LogReadLinesResult
-                            {
-                                File = new LogReadFileResult(
-                                    file.FileId,
-                                    file.DisplayName,
-                                    retainedProvenance.Items,
-                                    EncodingName(snapshot.Encoding),
-                                    _cursorCodec.GetGenerationIdentity(snapshot),
-                                    mapped,
-                                    Error: null)
-                                {
-                                    ProvenanceTotalCount = retainedProvenance.TotalCount,
-                                    IsProvenanceTruncated = retainedProvenance.IsTruncated
-                                },
-                                RequestedStartLine = request.StartLine,
-                                RequestedCount = count,
-                                ActualStartLine = mapped.IsEmpty ? null : mapped[0].LineNumber,
-                                ActualEndLine = mapped.IsEmpty ? null : mapped[^1].LineNumber,
-                                TotalLineCount = snapshot.TotalLineCount
-                            };
+                            return CreateReadResult(snapshot.Encoding, _cursorCodec.GetGenerationIdentity(snapshot), snapshot.TotalLineCount, lines);
                         },
                         scope.Token).ConfigureAwait(false);
+
+                    LogReadLinesResult CreateReadResult(FileEncoding encoding, string generation, int totalLines,
+                        IReadOnlyList<BoundedIndexedLine> lines)
+                    {
+                        var mapped = MapLines(lines, responseBudget);
+                        return new LogReadLinesResult
+                        {
+                            File = new LogReadFileResult(file.FileId, file.DisplayName, retainedProvenance.Items,
+                                EncodingName(encoding), generation, mapped, Error: null)
+                            {
+                                ProvenanceTotalCount = retainedProvenance.TotalCount,
+                                IsProvenanceTruncated = retainedProvenance.IsTruncated
+                            },
+                            RequestedStartLine = request.StartLine,
+                            RequestedCount = count,
+                            ActualStartLine = mapped.IsEmpty ? null : mapped[0].LineNumber,
+                            ActualEndLine = mapped.IsEmpty ? null : mapped[^1].LineNumber,
+                            TotalLineCount = totalLines
+                        };
+                    }
                 }
                 catch (Exception ex) when (IsPerFileException(ex))
                 {

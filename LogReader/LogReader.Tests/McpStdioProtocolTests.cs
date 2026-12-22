@@ -83,6 +83,26 @@ public sealed class McpStdioProtocolTests
                 Assert.Equal("unknown_target", Assert.Single(response.StructuredContent!.Value.GetProperty("issues").EnumerateArray()).GetProperty("code").GetString());
                 Assert.Equal(JsonValueKind.Null, response.StructuredContent.Value.GetProperty("data").ValueKind);
             });
+            if (populatedCatalog)
+            {
+                foreach (var anchor in new[] { "start", "end" })
+                {
+                    var lines = await client.CallToolAsync("read_log_lines", new Dictionary<string, object?>
+                    {
+                        ["fileId"] = "fixture-file", ["anchor"] = anchor, ["count"] = 1
+                    }, cancellationToken: cancellation.Token);
+                    AssertStructuredSuccess(lines);
+                    var physical = lines.StructuredContent!.Value.GetProperty("data");
+                    Assert.Equal(1, physical.GetProperty("totalLineCount").GetInt32());
+                    var line = Assert.Single(physical.GetProperty("file").GetProperty("lines").EnumerateArray());
+                    Assert.Equal("2026-11-02 10:00:00 needle", line.GetProperty("text").GetString());
+                }
+                var afterReads = await client.CallToolAsync("server_status", arguments: null, cancellationToken: cancellation.Token);
+                AssertStructuredSuccess(afterReads);
+                var cache = afterReads.StructuredContent!.Value.GetProperty("data").GetProperty("queryBackend");
+                Assert.Equal(1, cache.GetProperty("retainedIndexedSessions").GetInt32());
+                Assert.Equal(0, cache.GetProperty("mappedLineOffsets").GetInt32());
+            }
             Assert.Empty(standardError);
         }
         finally

@@ -30,6 +30,7 @@ internal static class LargeLogFixtures
     private static readonly string Dump = DumpPrefix +
         new string('p', 10_000 - DumpPrefix.Length - DumpEnd.Length) + DumpEnd;
     private static readonly string ShortLine = ShortPrefix + new string('a', 117);
+    private static readonly string MediumLine = ShortPrefix + new string('m', 509);
     internal const string UnfinishedLine = "unfinished final property";
     private const int DenseLines = 110;
 
@@ -43,7 +44,7 @@ internal static class LargeLogFixtures
         text.AsSpan(DumpPrefix.Length + RowNumberWidth).IndexOfAnyExcept('p') < 0;
 
     internal static async Task PrepareAsync(string localDirectory, string? approvedUncRoot, CancellationToken ct,
-        bool utf16Only = false)
+        bool utf16Only = false, bool navigationMatrix = false)
     {
         localDirectory = FixtureStore.RequireLocalPath(localDirectory);
         if (Directory.Exists(localDirectory))
@@ -58,7 +59,16 @@ internal static class LargeLogFixtures
             FixtureStore.RejectReparsePoint(uncDirectory);
         }
 
-        (string Label, long Bytes, FileEncoding Encoding)[] profiles = utf16Only
+        (string Label, long Bytes, FileEncoding Encoding)[] profiles = navigationMatrix
+            ? [
+                ("byte-small", 768L * 1024, FileEncoding.Utf8),
+                ("byte-medium", 64L * MiB, FileEncoding.Utf8),
+                ("byte-utf16", 64L * MiB, FileEncoding.Utf16Be),
+                ("byte-over-1gib", 1280L * MiB, FileEncoding.Utf8),
+                ("byte-3.5gib", 3584L * MiB, FileEncoding.Utf8),
+                ("byte-near-5gb", 4_900_000_000, FileEncoding.Utf8)
+            ]
+            : utf16Only
             ? [(Utf16, 16L * MiB, FileEncoding.Utf16), (Utf16Be, 16L * MiB, FileEncoding.Utf16Be)]
             : [
                 (Single, 3584L * MiB, FileEncoding.Utf8),
@@ -73,10 +83,10 @@ internal static class LargeLogFixtures
         foreach (var (label, bytes, encoding) in profiles)
         {
             var localPath = FixtureStore.RequireDescendant(localDirectory, Path.Combine(localDirectory, label + ".log"));
-            var expected = Generate(localPath, bytes, encoding, ct);
+            var expected = Generate(localPath, bytes, encoding, ct, navigationMatrix);
             var local = await FixtureStore.CaptureLargeAsync(label, localPath, encoding, true, null, ct);
             FixtureFile? remote = null;
-            if (uncDirectory != null && (utf16Only || encoding != FileEncoding.Utf16))
+            if (uncDirectory != null && (navigationMatrix || utf16Only || encoding != FileEncoding.Utf16))
             {
                 var remotePath = FixtureStore.RequireDescendant(uncDirectory, Path.Combine(uncDirectory, label + ".log"));
                 await using (var source = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, MiB, true))
@@ -121,7 +131,7 @@ internal static class LargeLogFixtures
         }
     }
 
-    private static async Task VerifyFileAsync(FixtureFile expected, string? uncDirectory, bool hashContent, CancellationToken ct)
+    internal static async Task VerifyFileAsync(FixtureFile expected, string? uncDirectory, bool hashContent, CancellationToken ct)
     {
         var actual = await FixtureStore.CaptureLargeAsync(expected.Label, expected.Path, expected.Encoding,
             hashContent, uncDirectory, ct);
@@ -130,7 +140,7 @@ internal static class LargeLogFixtures
             throw new IOException("Large-log fixture changed.");
     }
 
-    private static string RequireUncDirectory(string path)
+    internal static string RequireUncDirectory(string path)
     {
         var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (!path.StartsWith(@"\\", StringComparison.Ordinal) || !Path.IsPathFullyQualified(path) ||
@@ -142,7 +152,7 @@ internal static class LargeLogFixtures
     }
 
     internal static (int Lines, string OffsetDigest, int DenseStart, int[] WitnessLines) Generate(
-        string path, long size, FileEncoding encoding, CancellationToken ct)
+        string path, long size, FileEncoding encoding, CancellationToken ct, bool navigationMatrix = false)
     {
         var utf16 = encoding is FileEncoding.Utf16 or FileEncoding.Utf16Be;
         var textEncoding = encoding switch
@@ -153,12 +163,15 @@ internal static class LargeLogFixtures
         };
         var preamble = textEncoding.GetPreamble();
         var shortLine = textEncoding.GetBytes(ShortLine + "\r\n");
+        var mediumLine = navigationMatrix ? textEncoding.GetBytes(MediumLine + "\r\n") : [];
+        var longLine = navigationMatrix ? textEncoding.GetBytes(ShortPrefix + new string('l', 1990) + "\r\n") : [];
         var dumpLine = textEncoding.GetBytes(Dump + "\r\n");
         var shortNumberOffset = textEncoding.GetByteCount(ShortPrefix);
         var dumpNumberOffset = textEncoding.GetByteCount(DumpPrefix);
         var ending = textEncoding.GetBytes("\r\n");
         var unfinished = textEncoding.GetBytes(UnfinishedLine);
-        var denseBytes = (long)DenseLines * dumpLine.Length + unfinished.Length;
+        var denseLines = navigationMatrix ? (int)Math.Min(DenseLines, size / (4L * dumpLine.Length)) : DenseLines;
+        var denseBytes = (long)denseLines * dumpLine.Length + unfinished.Length;
         if (size <= denseBytes || utf16 && (size & 1) != 0)
             throw new ArgumentOutOfRangeException(nameof(size));
         using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, MiB);
@@ -169,7 +182,8 @@ internal static class LargeLogFixtures
         long position = preamble.Length;
         var lines = 0;
         var witnesses = new List<int>();
-        foreach (var boundary in new[] { 64L * 1024, 4L * MiB, 2048L * MiB })
+        long[] boundaries = navigationMatrix ? [64L * 1024, 4L * MiB, 2048L * MiB, 4096L * MiB] : [64L * 1024, 4L * MiB, 2048L * MiB];
+        foreach (var boundary in boundaries)
         {
             var start = boundary - dumpLine.Length / 2;
             if (utf16)
@@ -183,7 +197,7 @@ internal static class LargeLogFixtures
         Fill(size - denseBytes);
         var denseStart = lines;
         witnesses.Add(denseStart);
-        for (var i = 0; i < DenseLines; i++)
+        for (var i = 0; i < denseLines; i++)
             WriteNumberedLine(dumpLine, dumpNumberOffset);
         WriteLine(unfinished);
         offsetHash.AppendData(offsets.AsSpan(0, offsetBytes));
@@ -196,6 +210,10 @@ internal static class LargeLogFixtures
             {
                 if (++group % 64 == 0 && target - position >= dumpLine.Length + ending.Length)
                     WriteNumberedLine(dumpLine, dumpNumberOffset);
+                else if (navigationMatrix && group % 31 == 0 && target - position >= longLine.Length + ending.Length)
+                    WriteNumberedLine(longLine, shortNumberOffset);
+                else if (navigationMatrix && group % 7 == 0 && target - position >= mediumLine.Length + ending.Length)
+                    WriteNumberedLine(mediumLine, shortNumberOffset);
                 else
                     WriteNumberedLine(shortLine, shortNumberOffset);
             }

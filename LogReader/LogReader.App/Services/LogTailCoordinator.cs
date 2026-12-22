@@ -4,7 +4,7 @@ using System.IO;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 
-internal sealed class LogTailCoordinator : IDisposable
+internal sealed partial class LogTailCoordinator : IDisposable
 {
     private static readonly int[] RecoveryBackoffSeconds = [2, 5, 15, 30, 60, 120, 300];
     private readonly TimeProvider _timeProvider;
@@ -59,6 +59,12 @@ internal sealed class LogTailCoordinator : IDisposable
             await StartTailRequestAsync(_tailPollingIntervalMs).ConfigureAwait(false);
             await PublishSuspendedStateAsync(false).ConfigureAwait(false);
 
+            if (_owner.UsesByteNavigation)
+            {
+                await UpdateByteTailAsync(FileChangeHint.None, _recoveryLifetime.Token).ConfigureAwait(false);
+                return;
+            }
+
             var previousTotalLines = await ReadPublishedTotalLinesAsync().ConfigureAwait(false);
             var updateResult = await _owner.UpdateLineIndexAsync(CancellationToken.None).ConfigureAwait(false);
             if (_owner.IsShutdownOrDisposed)
@@ -75,7 +81,7 @@ internal sealed class LogTailCoordinator : IDisposable
         {
             await PauseForAutomaticReloadAsync(ex, FileChangeHint.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (HasPendingIndexNotification)
+        catch (Exception ex) when (HasPendingContentNotification || _owner.UsesByteNavigation && IsRecoverableIo(ex))
         {
             await PauseForAutomaticReloadAsync(CreateRecoveryFailure(ex), FileChangeHint.None).ConfigureAwait(false);
         }
@@ -161,7 +167,7 @@ internal sealed class LogTailCoordinator : IDisposable
             return;
         }
 
-        if (_owner.HasNoLineIndex || _owner.IsLoading)
+        if (!_owner.HasReadableFile || _owner.IsLoading)
             return;
 
         if (!_owner.HasClientsForTailing)
@@ -175,6 +181,12 @@ internal sealed class LogTailCoordinator : IDisposable
         var needsRestart = wasSuspended || !IsTailRequestActive;
         if (!needsRestart && _tailPollingIntervalMs == pollingIntervalMs)
             return;
+
+        if (_owner.UsesByteNavigation)
+        {
+            await ResumeByteTailAsync(pollingIntervalMs).ConfigureAwait(false);
+            return;
+        }
 
         string? catchUpErrorMessage = null;
         var startedDuringResume = false;
@@ -255,7 +267,7 @@ internal sealed class LogTailCoordinator : IDisposable
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
-        catch (Exception ex) when (HasPendingIndexNotification)
+        catch (Exception ex) when (HasPendingContentNotification)
         {
             await PauseForAutomaticReloadAsync(CreateRecoveryFailure(ex), FileChangeHint.None).ConfigureAwait(false);
         }
@@ -362,6 +374,12 @@ internal sealed class LogTailCoordinator : IDisposable
                             client => client.SetStatusText("File changed, checking...")).ConfigureAwait(false);
                     }
 
+                    if (_owner.UsesByteNavigation)
+                    {
+                        await UpdateByteTailAsync(changeHint, _recoveryLifetime.Token).ConfigureAwait(false);
+                        continue;
+                    }
+
                     var previousTotalLines = await ReadPublishedTotalLinesAsync().ConfigureAwait(false);
                     var updateResult = await _owner.UpdateLineIndexAsync(
                         CancellationToken.None,
@@ -378,10 +396,10 @@ internal sealed class LogTailCoordinator : IDisposable
                     await PauseForAutomaticReloadAsync(ex, changeHint).ConfigureAwait(false);
                     return;
                 }
-                catch (Exception ex) when (changeHint != FileChangeHint.None || HasPendingIndexNotification || IsRecoverableIo(ex))
+                catch (Exception ex) when (changeHint != FileChangeHint.None || HasPendingContentNotification || IsRecoverableIo(ex))
                 {
                     await PauseForAutomaticReloadAsync(CreateRecoveryFailure(ex),
-                        HasPendingIndexNotification ? FileChangeHint.None : changeHint).ConfigureAwait(false);
+                        HasPendingContentNotification ? FileChangeHint.None : changeHint).ConfigureAwait(false);
                     return;
                 }
                 catch (Exception ex)
@@ -463,6 +481,7 @@ internal sealed class LogTailCoordinator : IDisposable
             _appendPending = false;
             _pendingChangeHint = FileChangeHint.None;
             _pendingIndexNotification = null;
+            _pendingByteNotification = null;
         }
     }
 
@@ -482,6 +501,19 @@ internal sealed class LogTailCoordinator : IDisposable
 
         try
         {
+            if (_owner.UsesByteNavigation)
+            {
+                MarkTailRequestInactive();
+                await _tailUpdateGate.WaitAsync(_recoveryLifetime.Token).ConfigureAwait(false);
+                try
+                {
+                    if (!_owner.IsShutdownOrDisposed)
+                        await PauseForAutomaticReloadAsync(CreateRecoveryFailure(new IOException(e.ErrorMessage)),
+                            FileChangeHint.None).ConfigureAwait(false);
+                }
+                finally { _tailUpdateGate.Release(); }
+                return;
+            }
             ClearPendingTailUpdates();
             await _owner.InvokeOnSessionContextAsync(() =>
             {
@@ -493,6 +525,7 @@ internal sealed class LogTailCoordinator : IDisposable
                 NotifyClients(client => client.SetStatusText($"Tailing stopped: {e.ErrorMessage}"));
             }).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (Exception ex)
         {
@@ -531,11 +564,11 @@ internal sealed class LogTailCoordinator : IDisposable
                 _recoveryMonitorError = null;
             }
 
-            if (pendingNotification == null || revalidate)
+            if (_owner.UsesByteNavigation || pendingNotification == null || revalidate)
             {
-                if (isManual && pendingNotification == null)
+                if (isManual && !_owner.UsesByteNavigation && pendingNotification == null)
                     await _owner.ResetAutomaticReloadDelayAsync().ConfigureAwait(false);
-                await UpdateRecoveryIndexAsync().ConfigureAwait(false);
+                await UpdateRecoveryContentAsync().ConfigureAwait(false);
             }
 
             if (_owner.IsShutdownOrDisposed)
@@ -547,7 +580,7 @@ internal sealed class LogTailCoordinator : IDisposable
             {
                 await StartTailRequestAsync(_tailPollingIntervalMs).ConfigureAwait(false);
                 if (_owner.HasClientsForTailing && !_owner.IsShutdownOrDisposed)
-                    await UpdateRecoveryIndexAsync().ConfigureAwait(false);
+                    await UpdateRecoveryContentAsync().ConfigureAwait(false);
                 else
                     StopTailRequest();
             }
@@ -555,8 +588,11 @@ internal sealed class LogTailCoordinator : IDisposable
             PendingIndexNotification? notification;
             lock (_pendingUpdateGate)
                 notification = _pendingIndexNotification;
-            await NotifyIndexUpdateAsync(notification?.PreviousTotalLines, notification?.UpdateResult,
-                _recoveryLifetime.Token).ConfigureAwait(false);
+            if (_owner.UsesByteNavigation)
+                await NotifyPendingByteTailAsync(_recoveryLifetime.Token).ConfigureAwait(false);
+            else
+                await NotifyIndexUpdateAsync(notification?.PreviousTotalLines, notification?.UpdateResult,
+                    _recoveryLifetime.Token).ConfigureAwait(false);
             if (_owner.IsShutdownOrDisposed)
                 return;
 
@@ -579,9 +615,12 @@ internal sealed class LogTailCoordinator : IDisposable
             else
                 StopTailRequest();
 
-            var totalLines = await ReadPublishedTotalLinesAsync().ConfigureAwait(false);
-            await NotifyClientsOnSessionContextAsync(
-                client => client.SetStatusText($"{totalLines:N0} lines")).ConfigureAwait(false);
+            if (!_owner.UsesByteNavigation)
+            {
+                var totalLines = await ReadPublishedTotalLinesAsync().ConfigureAwait(false);
+                await NotifyClientsOnSessionContextAsync(
+                    client => client.SetStatusText($"{totalLines:N0} lines")).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
@@ -603,7 +642,7 @@ internal sealed class LogTailCoordinator : IDisposable
         }
     }
 
-    private async Task UpdateRecoveryIndexAsync()
+    private async Task UpdateRecoveryContentAsync()
     {
         FileChangeHint hint;
         bool appendPending;
@@ -616,6 +655,11 @@ internal sealed class LogTailCoordinator : IDisposable
         }
         try
         {
+            if (_owner.UsesByteNavigation)
+            {
+                RecordCommittedByteUpdate(await _owner.AdvanceByteSourceAsync(hint, _recoveryLifetime.Token).ConfigureAwait(false));
+                return;
+            }
             var previousTotal = await ReadPublishedTotalLinesAsync().ConfigureAwait(false);
             var update = await _owner.UpdateLineIndexAsync(_recoveryLifetime.Token, hint).ConfigureAwait(false);
             RecordCommittedIndexUpdate(previousTotal, update);
@@ -827,9 +871,9 @@ internal sealed class LogTailCoordinator : IDisposable
     private Task NotifyContentAdvancedAsync(int previousTotalLines, int updatedLineCount, CancellationToken ct)
         => NotifyClientsOnSessionContextAsync(client => client.HandleSessionContentAdvancedAsync(previousTotalLines, updatedLineCount, ct));
 
-    private bool HasPendingIndexNotification
+    private bool HasPendingContentNotification
     {
-        get { lock (_pendingUpdateGate) return _pendingIndexNotification != null; }
+        get { lock (_pendingUpdateGate) return _pendingIndexNotification != null || _pendingByteNotification != null; }
     }
 
     private void RecordCommittedIndexUpdate(int? previousTotalLines, LineIndexUpdateResult? updateResult)

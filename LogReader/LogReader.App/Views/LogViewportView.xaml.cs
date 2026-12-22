@@ -639,7 +639,7 @@ public partial class LogViewportView : UserControl
             tab.EndSelectionExtension();
     }
 
-    private void LogListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    private async void LogListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not ListBox listBox || listBox.DataContext is not LogTabViewModel tab ||
             !ReferenceEquals(ViewModel?.SelectedTab, tab) || !ReferenceEquals(GetActiveLogListBox(tab), listBox) ||
@@ -647,8 +647,20 @@ public partial class LogViewportView : UserControl
             ItemsControl.ContainerFromElement(listBox, source) is not ListBoxItem { DataContext: LogLineViewModel line } container)
             return;
 
-        HandleLineClick(tab, line.LineNumber, Keyboard.Modifiers);
-        if (Keyboard.Modifiers != ModifierKeys.None)
+        var modifiers = Keyboard.Modifiers;
+        if (tab.UsesByteNavigation)
+        {
+            e.Handled = true;
+            listBox.Focus();
+            container.Focus();
+            if (ViewModel is { } viewModel)
+                await viewModel.RunViewActionAsync(() => tab.SelectByteRowAsync(line,
+                    modifiers.HasFlag(ModifierKeys.Shift), modifiers.HasFlag(ModifierKeys.Control)), "Select Line Failed");
+            return;
+        }
+        else
+            HandleLineClick(tab, line.LineNumber, modifiers);
+        if (modifiers != ModifierKeys.None)
         {
             ProjectSelection(listBox, tab);
             listBox.Focus();
@@ -684,7 +696,14 @@ public partial class LogViewportView : UserControl
 
         if (!tab.AutoScrollEnabled)
         {
-            _ = tab.RequestScrollTo((int)Math.Round(e.NewValue));
+            _ = tab.UsesByteNavigation ? e.ScrollEventType switch
+            {
+                ScrollEventType.SmallDecrement => tab.RequestScrollBy(-3),
+                ScrollEventType.SmallIncrement => tab.RequestScrollBy(3),
+                ScrollEventType.LargeDecrement => tab.RequestScrollBy(-tab.ViewportLineCount),
+                ScrollEventType.LargeIncrement => tab.RequestScrollBy(tab.ViewportLineCount),
+                _ => tab.RequestScrollTo((int)Math.Round(e.NewValue))
+            } : tab.RequestScrollTo((int)Math.Round(e.NewValue));
         }
 
         // A standalone WPF ScrollBar replaces its one-way Value binding during native input.
@@ -698,7 +717,7 @@ public partial class LogViewportView : UserControl
     private void LogListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_projectingSelection || sender is not ListBox listBox || listBox.DataContext is not LogTabViewModel tab ||
-            tab.IsViewportMutationInProgress || !ReferenceEquals(ViewModel?.SelectedTab, tab) ||
+            tab.UsesByteNavigation || tab.IsViewportMutationInProgress || !ReferenceEquals(ViewModel?.SelectedTab, tab) ||
             !ReferenceEquals(GetActiveLogListBox(tab), listBox) || !ReferenceEquals(listBox.ItemsSource, tab.VisibleLines))
             return;
 
@@ -721,7 +740,21 @@ public partial class LogViewportView : UserControl
     private void ProjectSelection(ListBox listBox, LogTabViewModel tab)
     {
         _projectingSelection = true;
-        try { RestoreSelectionByLineNumber(listBox, tab.SelectedLineNumbers.ToArray()); }
+        try
+        {
+            if (!tab.UsesByteNavigation)
+            {
+                RestoreSelectionByLineNumber(listBox, tab.SelectedLineNumbers.ToArray());
+                return;
+            }
+
+            foreach (var row in listBox.SelectedItems.OfType<LogLineViewModel>().ToArray())
+                if (!tab.IsByteRowSelected(row))
+                    listBox.SelectedItems.Remove(row);
+            foreach (var row in listBox.Items.OfType<LogLineViewModel>())
+                if (tab.IsByteRowSelected(row) && !listBox.SelectedItems.Contains(row))
+                    listBox.SelectedItems.Add(row);
+        }
         finally { _projectingSelection = false; }
     }
 
@@ -784,7 +817,22 @@ public partial class LogViewportView : UserControl
         Key key,
         ModifierKeys modifiers)
     {
-        if (TryMoveSelectionByLine(listBox, tab, key, modifiers, viewModel))
+        if (tab.UsesByteNavigation && key is Key.Up or Key.Down && (modifiers & ~(ModifierKeys.Shift | ModifierKeys.Control)) == 0)
+        {
+            DisableStickyAutoScrollIfNeeded(viewModel, key == Key.Up);
+            var delta = key == Key.Up ? -1 : 1;
+            if (tab.HasByteCaret || modifiers.HasFlag(ModifierKeys.Shift))
+            {
+                if (viewModel != null)
+                    _ = viewModel.RunViewActionAsync(() => tab.MoveByteSelectionAsync(delta,
+                        modifiers.HasFlag(ModifierKeys.Shift), modifiers.HasFlag(ModifierKeys.Control)), "Move Selection Failed");
+            }
+            else
+                _ = tab.RequestScrollBy(delta);
+            return true;
+        }
+
+        if (!tab.UsesByteNavigation && TryMoveSelectionByLine(listBox, tab, key, modifiers, viewModel))
             return true;
 
         if (!TryGetVerticalNavigationRequest(key, modifiers, tab.ViewportLineCount, out var request))
@@ -955,7 +1003,7 @@ public partial class LogViewportView : UserControl
     {
         e.CanExecute = sender is ListBox { DataContext: LogTabViewModel tab } listBox &&
             ReferenceEquals(ViewModel?.SelectedTab, tab) && ReferenceEquals(GetActiveLogListBox(tab), listBox) &&
-            tab.SelectedLineNumbers.Count > 0;
+            tab.HasCopyableSelection;
         e.Handled = true;
     }
 

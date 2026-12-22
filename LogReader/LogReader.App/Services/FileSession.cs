@@ -6,6 +6,7 @@ using LogReader.App.Helpers;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
+using LogReader.Infrastructure.Services;
 
 internal interface IFileSessionClient
 {
@@ -19,6 +20,7 @@ internal interface IFileSessionClient
     Task HandleSessionContentAdvancedAsync(int previousTotalLines, int updatedLineCount, CancellationToken ct);
 
     Task HandleSessionReloadedAsync(CancellationToken ct);
+    Task HandleSessionByteContentChangedAsync(ByteSnapshotAdvance update, CancellationToken ct) => Task.CompletedTask;
 
     void SetStatusText(string statusText);
 }
@@ -28,7 +30,7 @@ internal readonly record struct LineIndexUpdateResult(
     int UpdatedLineCount,
     bool IsGenerationReset);
 
-internal enum FileLoadPhase { Pending, Resolving, Queued, Indexing, Indexed, Failed }
+internal enum FileLoadPhase { Pending, Resolving, Queued, Indexing, Indexed, Failed, Readable }
 
 internal sealed partial class FileSession : ObservableObject, IDisposable
 {
@@ -107,7 +109,8 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         IUiDispatcher? uiDispatcher = null,
         TimeProvider? timeProvider = null,
         DashboardLoadScheduler? loadScheduler = null,
-        Func<string, DateTime?>? lastModifiedLocalProvider = null)
+        Func<string, DateTime?>? lastModifiedLocalProvider = null,
+        ByteWindowPageCache? byteWindowCache = null)
     {
         Key = key;
         _logReader = logReader;
@@ -115,6 +118,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         _uiDispatcher = new ContextUiDispatcher(uiDispatcher ?? WpfUiDispatcher.Instance);
         _loadScheduler = loadScheduler;
         _lastModifiedLocalProvider = lastModifiedLocalProvider ?? GetLastModifiedLocal;
+        _byteWindowCache = byteWindowCache;
         _tailCoordinator = new LogTailCoordinator(this, tailService, timeProvider ?? TimeProvider.System);
     }
 
@@ -124,7 +128,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
 
     public FileEncoding RequestedEncoding => Key.RequestedEncoding;
 
-    private bool SupportsInteractiveLoading => _logReader is IInteractiveLogReaderService && _loadScheduler != null;
+    private bool SupportsInteractiveLoading => _loadScheduler != null && (UsesByteNavigation || _logReader is IInteractiveLogReaderService);
 
     internal InteractiveIndexProgress IndexProgress { get; private set; }
 
@@ -192,7 +196,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
 
     private async Task<RecentLogPreview?> ReadRecentPreviewCoreAsync(CancellationToken ct)
     {
-        if (!SupportsInteractiveLoading)
+        if (UsesByteNavigation || !SupportsInteractiveLoading)
             return null;
         FileEncoding encoding;
         if (_encodingReady is { } ready && IsLoading)
@@ -247,13 +251,13 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
     internal LineIndex? DebugLineIndex => Volatile.Read(ref _lineIndex);
 
     internal FileGenerationToken CurrentGenerationToken
-        => Volatile.Read(ref _lineIndex)?.GenerationToken ?? FileGenerationToken.Unknown;
+        => ReadableSnapshot?.Generation ?? Volatile.Read(ref _lineIndex)?.GenerationToken ?? FileGenerationToken.Unknown;
 
     internal int DebugIsDisposed => Volatile.Read(ref _isDisposed);
 
     public void EnsureInitialEncodingResolved()
     {
-        if (IsShutdownOrDisposed)
+        if (UsesByteNavigation || IsShutdownOrDisposed)
             return;
 
         TryCaptureSessionContext();
@@ -262,7 +266,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
 
     internal void SeedPendingEncodingDisplay(EncodingHelper.EncodingDecision decision)
     {
-        if (!HasNoLineIndex || IsLoading)
+        if (HasReadableFile || IsLoading)
             return;
 
         ApplyEncodingDecision(decision);
@@ -397,6 +401,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
 
     private async Task RunLoadAsync(bool startLoadedTailing)
     {
+        using var work = BaselineIoDiagnostics.Current?.StartWork("fileSessionLoad");
         if (IsShutdownOrDisposed)
             return;
 
@@ -418,6 +423,14 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         var priorGenerationToken = CurrentGenerationToken;
         try
         {
+            if (UsesByteNavigation)
+            {
+                encodingReady.TrySetResult(await LoadByteSourceAsync(loadToken).ConfigureAwait(false));
+                if (startLoadedTailing && HasClientsForTailing)
+                    await _tailCoordinator.StartLoadedTailingAsync().ConfigureAwait(false);
+                return;
+            }
+
             var encodingDecision = await ResolveEffectiveEncodingAsync(loadToken).ConfigureAwait(false);
             var resolvedEncoding = encodingDecision.ResolvedEncoding;
             await PublishEncodingDecisionAsync(encodingDecision).ConfigureAwait(false);
@@ -570,8 +583,10 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
     }
 
     internal Task<FileTailBaseline?> ReadTailBaselineAsync(CancellationToken ct)
-        => WithLineIndexLeaseAsync<FileTailBaseline?>(
-            (index, _, _) => Task.FromResult<FileTailBaseline?>(new(index.FileSize, index.GenerationToken)), ct);
+        => UsesByteNavigation
+            ? Task.FromResult<FileTailBaseline?>(ReadableSnapshot is { } bytes ? new(bytes.RawLength, bytes.Generation) : null)
+            : WithLineIndexLeaseAsync<FileTailBaseline?>(
+                (index, _, _) => Task.FromResult<FileTailBaseline?>(new(index.FileSize, index.GenerationToken)), ct);
 
     internal async Task<int?> UpdateLineIndexLineCountAsync(CancellationToken ct)
         => (await UpdateLineIndexAsync(ct).ConfigureAwait(false))?.UpdatedLineCount;
@@ -899,14 +914,17 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         var previousGenerationToken = FileGenerationToken.Unknown;
         using (await _lineIndexGate.EnterWriteAsync(CancellationToken.None).ConfigureAwait(false))
         {
-            previousGenerationToken = _lineIndex?.GenerationToken ?? FileGenerationToken.Unknown;
+            previousGenerationToken = CurrentGenerationToken;
             _lineIndex?.Dispose();
             _lineIndex = null;
+            await DisposeByteSourceAsync().ConfigureAwait(false);
         }
 
         await PublishCurrentGenerationTokenChangedAsync(
             previousGenerationToken,
             FileGenerationToken.Unknown).ConfigureAwait(false);
+        if (UsesByteNavigation)
+            await InvokeOnSessionContextAsync(() => OnPropertyChanged(nameof(ReadableSnapshot))).ConfigureAwait(false);
     }
 
     private Task PublishLoadStartedAsync()
@@ -924,7 +942,8 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         => InvokeOnSessionContextAsync(() =>
         {
             IsLoading = false;
-            LoadPhase = HasLoadError ? FileLoadPhase.Failed : HasNoLineIndex ? FileLoadPhase.Pending : FileLoadPhase.Indexed;
+            LoadPhase = HasLoadError ? FileLoadPhase.Failed : ReadableSnapshot.HasValue ? FileLoadPhase.Readable :
+                HasNoLineIndex ? FileLoadPhase.Pending : FileLoadPhase.Indexed;
         });
 
     private Task PublishLoadFailureAsync(string errorMessage, CancellationToken loadToken = default)
@@ -966,6 +985,7 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
 
     private static DateTime? GetLastModifiedLocal(string filePath)
     {
+        BaselineIoDiagnostics.Current?.Record("sessionLastModifiedProbe", filePath);
         try
         {
             if (!File.Exists(filePath))

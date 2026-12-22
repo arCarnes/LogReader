@@ -20,6 +20,8 @@ public sealed class MappedLineOffsets : IDisposable
     // A private interactive build can already have a mapping while scanning continues.
     private bool _spillDuringBuild;
     private readonly InteractiveIndexDiagnostics? _diagnostics;
+    private readonly BaselineIoDiagnostics? _baseline = BaselineIoDiagnostics.Current;
+    private long _mappedBytes;
 
     // Build-mode state
     private List<long>? _buildList;
@@ -231,6 +233,7 @@ public sealed class MappedLineOffsets : IDisposable
         _overflow = _spillDuringBuild ? _buildList : new List<long>();
         _overflow.Clear();
         _buildList = null;
+        RecordMappedStorage(byteLength);
         _diagnostics?.Record(InteractiveIndexOperation.OffsetWriteAndMap, diagnosticStart);
     }
 
@@ -240,6 +243,7 @@ public sealed class MappedLineOffsets : IDisposable
         _disposed = true;
         _accessor?.Dispose();
         _mmf?.Dispose();
+        RecordMappedStorage(0);
         TryDeleteFile(_tempFilePath);
         _buildList = null;
         _overflow = null;
@@ -343,6 +347,16 @@ public sealed class MappedLineOffsets : IDisposable
 
         oldAccessor?.Dispose();
         oldMmf?.Dispose();
+        RecordMappedStorage(byteLength);
         _diagnostics?.Record(InteractiveIndexOperation.OffsetWriteAndMap, diagnosticStart);
+    }
+
+    private void RecordMappedStorage(long bytes)
+    {
+        if (_baseline == null || bytes == _mappedBytes)
+            return;
+
+        _baseline.ChangeMappedStorage(_mappedBytes, bytes);
+        _mappedBytes = bytes;
     }
 }

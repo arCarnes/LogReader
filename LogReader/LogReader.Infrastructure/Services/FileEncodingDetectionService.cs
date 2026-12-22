@@ -15,6 +15,7 @@ public sealed class FileEncodingDetectionService : IEncodingDetectionService
         if (string.IsNullOrWhiteSpace(filePath))
             return normalizedFallback;
 
+        BaselineIoDiagnostics.Current?.Record("encodingAvailabilityProbe", filePath);
         if (!File.Exists(filePath) && !Directory.Exists(filePath))
             return normalizedFallback;
 
@@ -43,6 +44,7 @@ public sealed class FileEncodingDetectionService : IEncodingDetectionService
                 "Auto -> UTF-8 (fallback: file not found)");
         }
 
+        BaselineIoDiagnostics.Current?.Record("encodingAvailabilityProbe", filePath);
         if (!File.Exists(filePath) && !Directory.Exists(filePath))
         {
             return new EncodingHelper.EncodingDecision(
@@ -71,11 +73,13 @@ public sealed class FileEncodingDetectionService : IEncodingDetectionService
 
     private static EncodingSample ReadSample(FileStream stream)
     {
+        var diagnostics = BaselineIoDiagnostics.Current;
         var buffer = new byte[Math.Min(MaxDetectionBytes, (int)Math.Min(int.MaxValue, stream.Length))];
         var totalRead = 0;
         while (totalRead < buffer.Length)
         {
             var read = stream.Read(buffer, totalRead, buffer.Length - totalRead);
+            diagnostics?.Read("encodingSample", stream.Name, totalRead, read);
             if (read == 0)
                 break;
 

@@ -1,8 +1,6 @@
 namespace LogReader.Infrastructure.Services;
 
 using System.Buffers;
-using System.Buffers.Binary;
-using System.Runtime.InteropServices;
 using System.Text;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
@@ -78,6 +76,9 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         int maximumLineCount,
         CancellationToken ct)
     {
+        var diagnostics = BaselineIoDiagnostics.Current;
+        using var work = diagnostics?.StartWork("plainIndexBuild");
+        diagnostics?.Record("plainIndexAttempt", filePath);
         var snapshotLength = snapshot.Length;
         var index = new LineIndex
         {
@@ -102,14 +103,14 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             index.LineOffsets[0] = position;
             stream.Position = position;
 
-            var newlineScanState = new NewlineScanState();
+            var newlineScanState = new ByteNewlineScanner.State();
             while (stream.Position < snapshotLength)
             {
                 var bytesRead = await ReadWithinSnapshotAsync(
                     stream,
                     buffer,
                     snapshotLength,
-                    ct).ConfigureAwait(false);
+                    ct, "plainIndexScan").ConfigureAwait(false);
                 if (bytesRead == 0)
                     break;
 
@@ -118,7 +119,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
                 position += bytesRead;
             }
 
-            FlushPendingNewline(index.LineOffsets, ref newlineScanState);
+            FlushPendingNewline(index.LineOffsets, encoding, ref newlineScanState);
             TrimTrailingEmptyLine(index.LineOffsets, position);
             TrimEmptyFileLine(index.LineOffsets, position);
             EnforceFinalLineCount(index.LineOffsets, maximumLineCount);
@@ -128,6 +129,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
                 snapshot.LastWriteTimeUtc,
                 GetLastWriteTimeUtcOrDefault(stream));
             index.LineOffsets.Freeze();
+            diagnostics?.Record("plainIndexCompleted", filePath);
             return index;
         }
         catch (LineIndexCapacityExceededException) when (maximumLineCount != int.MaxValue)
@@ -203,9 +205,12 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         FileChangeHint changeHint,
         CancellationToken ct = default)
     {
+        var diagnostics = BaselineIoDiagnostics.Current;
+        using var work = diagnostics?.StartWork("indexUpdate");
         for (var attempt = 0; attempt < GenerationStabilityAttemptCount; attempt++)
         {
             ct.ThrowIfCancellationRequested();
+            diagnostics?.Record("indexUpdateAttempt", filePath);
             await using var stream = OpenReadStream(filePath, FileOptions.SequentialScan | FileOptions.Asynchronous);
             var (openedGenerationToken, currentSize, openedLastWriteTimeUtc) = CaptureIndexSnapshot(stream, encoding);
             var openedSnapshot = new FileMetadataSnapshot(currentSize, openedGenerationToken);
@@ -216,6 +221,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
                 changeHint);
             if (rebuildDecision.Reason != FileChangeHint.None)
             {
+                diagnostics?.Record("indexUpdateRebuild", filePath);
                 return await BuildAutomaticReplacementIndexAsync(
                     filePath,
                     existingIndex,
@@ -474,8 +480,8 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         var buffer = new byte[BufferSize];
         long position = scanStart;
         var newlineScanState = boundary == AppendBoundary.PendingCarriageReturn
-            ? NewlineScanState.CreatePendingCarriageReturn(existingIndex.FileSize)
-            : new NewlineScanState();
+            ? ByteNewlineScanner.State.CreatePendingCarriageReturn(existingIndex.FileSize)
+            : new ByteNewlineScanner.State();
 
         while (stream.Position < scanEnd)
         {
@@ -483,7 +489,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
                 stream,
                 buffer,
                 scanEnd,
-                ct).ConfigureAwait(false);
+                ct, "indexAppendScan").ConfigureAwait(false);
             if (bytesRead == 0)
                 break;
 
@@ -492,7 +498,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             position += bytesRead;
         }
 
-        FlushPendingNewline(existingIndex.LineOffsets, ref newlineScanState);
+        FlushPendingNewline(existingIndex.LineOffsets, encoding, ref newlineScanState);
         TrimTrailingEmptyLine(existingIndex.LineOffsets, position);
     }
 
@@ -501,7 +507,8 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         long snapshotLength,
         FileEncoding encoding,
         CancellationToken ct,
-        Action<int>? observeRead = null)
+        Action<int>? observeRead = null,
+        string operation = "indexPreamble")
     {
         byte[]? expectedPreamble = encoding switch
         {
@@ -519,7 +526,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             stream,
             observed,
             snapshotLength,
-            ct).ConfigureAwait(false);
+            ct, operation).ConfigureAwait(false);
         observeRead?.Invoke(observedCount);
         stream.Position = 0;
 
@@ -539,14 +546,29 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         FileStream stream,
         Memory<byte> buffer,
         long snapshotLength,
-        CancellationToken ct)
+        CancellationToken ct,
+        string operation)
     {
         var remaining = snapshotLength - stream.Position;
         if (remaining <= 0)
             return 0;
 
         var readLength = (int)Math.Min(buffer.Length, remaining);
-        return await stream.ReadAsync(buffer[..readLength], ct).ConfigureAwait(false);
+        return await ReadSourceAsync(stream, buffer[..readLength], ct, operation).ConfigureAwait(false);
+    }
+
+    private static ValueTask<int> ReadSourceAsync(FileStream stream, Memory<byte> buffer, CancellationToken ct, string operation)
+        => BaselineIoDiagnostics.Current is { } diagnostics
+            ? ReadObservedAsync(diagnostics, stream, buffer, ct, operation)
+            : stream.ReadAsync(buffer, ct);
+
+    private static async ValueTask<int> ReadObservedAsync(BaselineIoDiagnostics diagnostics, FileStream stream,
+        Memory<byte> buffer, CancellationToken ct, string operation)
+    {
+        var offset = stream.Position;
+        var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+        diagnostics.Read(operation, stream.Name, offset, read);
+        return read;
     }
 
     private static long GetSnapshotLength(long fileLength, FileEncoding encoding)
@@ -609,7 +631,10 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
     }
 
     private FileHandleSnapshot? TryCaptureSnapshot(FileStream stream)
-        => _useCombinedMetadata ? FileGenerationTokenProvider.TryCaptureSnapshot(stream) : null;
+    {
+        BaselineIoDiagnostics.Current?.Record("readerMetadataProbe", stream.Name);
+        return _useCombinedMetadata ? FileGenerationTokenProvider.TryCaptureSnapshot(stream) : null;
+    }
 
     private FileHandleSnapshot CaptureIndexSnapshot(FileStream stream, FileEncoding encoding, long? admittedLength = null)
     {
@@ -742,6 +767,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
     private FileGenerationToken GetGenerationTokenOrUnknown(FileStream stream)
     {
+        BaselineIoDiagnostics.Current?.Record("readerIdentityProbe", stream.Name);
         try
         {
             return _generationTokenProvider(stream);
@@ -774,6 +800,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
     private DateTime GetLastWriteTimeUtcOrDefault(FileStream stream)
     {
+        BaselineIoDiagnostics.Current?.Record("readerTimestampProbe", stream.Name);
         try
         {
             return _lastWriteTimeUtcProvider(stream);
@@ -1053,176 +1080,22 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         return lines;
     }
 
-    internal static void ScanNewlines(
-        byte[] buffer,
-        int bytesRead,
-        FileEncoding encoding,
-        long basePosition,
-        MappedLineOffsets offsets,
-        ref NewlineScanState state)
+    internal static void ScanNewlines(byte[] buffer, int bytesRead, FileEncoding encoding, long basePosition,
+        MappedLineOffsets offsets, ref ByteNewlineScanner.State state)
     {
-        if (encoding == FileEncoding.Utf16)
-        {
-            ScanUtf16Newlines(buffer, bytesRead, basePosition, offsets, ref state, littleEndian: true);
-        }
-        else if (encoding == FileEncoding.Utf16Be)
-        {
-            ScanUtf16Newlines(buffer, bytesRead, basePosition, offsets, ref state, littleEndian: false);
-        }
-        else
-        {
-            // UTF-8 / ANSI: scan for CR, LF, and CRLF byte line endings.
-            for (int i = 0; i < bytesRead; i++)
-            {
-                var current = buffer[i];
-                // Resolve a pending CR against the next byte before skipping ordinary content.
-                if (!state.HasPendingCarriageReturn && current != (byte)'\r' && current != (byte)'\n')
-                {
-                    var next = buffer.AsSpan(i + 1, bytesRead - i - 1).IndexOfAny((byte)'\r', (byte)'\n');
-                    if (next < 0) break;
-                    i += next + 1;
-                    current = buffer[i];
-                }
-
-                if (state.HasPendingCarriageReturn)
-                {
-                    if (current == (byte)'\n')
-                    {
-                        offsets.Add(basePosition + i + 1);
-                        state = state with { HasPendingCarriageReturn = false };
-                        continue;
-                    }
-
-                    offsets.Add(state.PendingCarriageReturnOffset);
-                    state = state with { HasPendingCarriageReturn = false };
-                }
-
-                if (current == (byte)'\r')
-                {
-                    state = state with
-                    {
-                        HasPendingCarriageReturn = true,
-                        PendingCarriageReturnOffset = basePosition + i + 1
-                    };
-                }
-                else if (current == (byte)'\n')
-                {
-                    offsets.Add(basePosition + i + 1);
-                }
-            }
-        }
+        var sink = new IndexOffsetSink(offsets);
+        ByteNewlineScanner.Scan(buffer.AsSpan(0, bytesRead), encoding, basePosition, ref state, ref sink);
     }
 
-    private static void ScanUtf16Newlines(
-        byte[] buffer,
-        int bytesRead,
-        long basePosition,
-        MappedLineOffsets offsets,
-        ref NewlineScanState state,
-        bool littleEndian)
+    private static void FlushPendingNewline(MappedLineOffsets offsets, FileEncoding encoding, ref ByteNewlineScanner.State state)
     {
-        var startIndex = 0;
-        if (state.HasPendingByte)
-        {
-            if (bytesRead > 0)
-            {
-                var codeUnit = littleEndian
-                    ? (char)(state.PendingByte | (buffer[0] << 8))
-                    : (char)((state.PendingByte << 8) | buffer[0]);
-                AddUtf16NewlineOffset(codeUnit, basePosition + 1, offsets, ref state);
-            }
-
-            state = state with { HasPendingByte = false };
-            startIndex = 1;
-        }
-
-        if (startIndex >= bytesRead)
-            return;
-
-        // Cast only at code-unit boundaries. Match the delimiters in the buffer's byte order.
-        var codeUnits = MemoryMarshal.Cast<byte, ushort>(buffer.AsSpan(startIndex, bytesRead - startIndex));
-        var swap = littleEndian != BitConverter.IsLittleEndian;
-        var cr = swap ? (ushort)0x0D00 : (ushort)'\r';
-        var lf = swap ? (ushort)0x0A00 : (ushort)'\n';
-        for (int i = 0; i < codeUnits.Length; i++)
-        {
-            var codeUnit = codeUnits[i];
-            if (!state.HasPendingCarriageReturn && codeUnit != cr && codeUnit != lf)
-            {
-                var next = codeUnits[(i + 1)..].IndexOfAny(cr, lf);
-                if (next < 0) break;
-                i += next + 1;
-                codeUnit = codeUnits[i];
-            }
-
-            var delimiter = (char)(swap ? BinaryPrimitives.ReverseEndianness(codeUnit) : codeUnit);
-            AddUtf16NewlineOffset(delimiter, basePosition + startIndex + (i + 1) * sizeof(ushort), offsets, ref state);
-        }
-
-        if ((bytesRead - startIndex) % sizeof(ushort) != 0)
-            state = state with { PendingByte = buffer[bytesRead - 1], HasPendingByte = true };
+        var sink = new IndexOffsetSink(offsets);
+        ByteNewlineScanner.Finish(encoding, ref state, ref sink);
     }
 
-    private static void AddUtf16NewlineOffset(
-        char codeUnit,
-        long offsetAfterCodeUnit,
-        MappedLineOffsets offsets,
-        ref NewlineScanState state)
+    private readonly struct IndexOffsetSink(MappedLineOffsets offsets) : ByteNewlineScanner.ISink
     {
-        if (state.HasPendingCarriageReturn)
-        {
-            if (codeUnit == '\n')
-            {
-                offsets.Add(offsetAfterCodeUnit);
-                state = state with { HasPendingCarriageReturn = false };
-                return;
-            }
-
-            offsets.Add(state.PendingCarriageReturnOffset);
-            state = state with { HasPendingCarriageReturn = false };
-        }
-
-        if (codeUnit == '\r')
-        {
-            state = state with
-            {
-                HasPendingCarriageReturn = true,
-                PendingCarriageReturnOffset = offsetAfterCodeUnit
-            };
-        }
-        else if (codeUnit == '\n')
-        {
-            offsets.Add(offsetAfterCodeUnit);
-        }
-    }
-
-    private static void FlushPendingNewline(MappedLineOffsets offsets, ref NewlineScanState state)
-    {
-        if (!state.HasPendingCarriageReturn)
-            return;
-
-        offsets.Add(state.PendingCarriageReturnOffset);
-        state = state with { HasPendingCarriageReturn = false };
-    }
-
-    internal readonly record struct NewlineScanState(
-        byte PendingByte,
-        bool HasPendingByte,
-        bool HasPendingCarriageReturn,
-        long PendingCarriageReturnOffset)
-    {
-        public NewlineScanState()
-            : this(default, false, false, 0)
-        {
-        }
-
-        public NewlineScanState(byte pendingByte)
-            : this(pendingByte, true, false, 0)
-        {
-        }
-
-        public static NewlineScanState CreatePendingCarriageReturn(long pendingCarriageReturnOffset)
-            => new(default, false, true, pendingCarriageReturnOffset);
+        public void Add(long contentEnd, long nextStart) => offsets.Add(nextStart);
     }
 
     private static async Task<string> ReadLineSegmentAsync(
@@ -1242,9 +1115,9 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             var totalRead = 0;
             while (totalRead < byteCount)
             {
-                var read = await stream.ReadAsync(
+                var read = await ReadSourceAsync(stream,
                     rented.AsMemory(totalRead, (int)byteCount - totalRead),
-                    ct).ConfigureAwait(false);
+                    ct, "indexedText").ConfigureAwait(false);
                 if (read == 0)
                     break;
 
@@ -1280,9 +1153,9 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             var totalRead = 0;
             while (totalRead < bytesToRead)
             {
-                var read = await stream.ReadAsync(
+                var read = await ReadSourceAsync(stream,
                     rented.AsMemory(totalRead, bytesToRead - totalRead),
-                    ct).ConfigureAwait(false);
+                    ct, "indexedText").ConfigureAwait(false);
                 if (read == 0)
                     break;
 
@@ -1331,7 +1204,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
             var buffer = new byte[2];
             stream.Position = previousFileSize - 2;
-            var read = await stream.ReadAsync(buffer.AsMemory(0, 2), ct).ConfigureAwait(false);
+            var read = await ReadSourceAsync(stream, buffer.AsMemory(0, 2), ct, "appendBoundary").ConfigureAwait(false);
             if (read != 2)
                 return AppendBoundary.NoLineEnding;
 
@@ -1355,7 +1228,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
         }
 
         stream.Position = previousFileSize - 1;
-        var previousByte = stream.ReadByte();
+        var previousByte = ReadBoundaryByte(stream, previousFileSize - 1);
         return previousByte switch
         {
             '\n' => AppendBoundary.CompleteLineEnding,
@@ -1378,7 +1251,7 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
 
         var buffer = new byte[2];
         stream.Position = offset;
-        var read = await stream.ReadAsync(buffer.AsMemory(0, 2), ct).ConfigureAwait(false);
+        var read = await ReadSourceAsync(stream, buffer.AsMemory(0, 2), ct, "appendBoundary").ConfigureAwait(false);
         if (read != 2)
             return null;
 
@@ -1393,7 +1266,14 @@ public partial class ChunkedLogReaderService : ILogReaderService, IBoundedLogRea
             return null;
 
         stream.Position = offset;
-        return stream.ReadByte();
+        return ReadBoundaryByte(stream, offset);
+    }
+
+    private static int ReadBoundaryByte(FileStream stream, long offset)
+    {
+        var value = stream.ReadByte();
+        BaselineIoDiagnostics.Current?.Read("appendBoundary", stream.Name, offset, value < 0 ? 0 : 1);
+        return value;
     }
 
     private enum AppendBoundary
