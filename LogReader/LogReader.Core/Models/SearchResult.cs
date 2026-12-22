@@ -18,6 +18,7 @@ public class SearchResult
     internal long? ScannedFileSize { get; set; }
     internal DateTime ScannedLastWriteTimeUtc { get; set; }
     internal long? EvaluatedThroughLine { get; set; }
+    internal long? FirstOmittedMatchingLine { get; set; }
     internal bool FileChangedDuringOrAfterScan { get; set; }
     internal FileEncoding ResolvedEncoding { get; set; } = FileEncoding.Utf8;
 }
@@ -36,6 +37,11 @@ public class SearchHit
     public int? OriginalMatchLength { get; set; }
     public List<SearchMatchSpan> Matches { get; set; } = new();
     public bool LineTextTruncated { get; set; }
+
+    internal int? FullLineLength { get; set; }
+
+    // In-process check for edits outside the retained window when copying a search hit.
+    internal int? FullLineHashCode { get; set; }
 }
 
 public class SearchMatchSpan

@@ -11,6 +11,7 @@ using LogReader.Core.Models;
 internal interface ISearchTailMonitoringSink
 {
     bool IsCurrent { get; }
+    Task PendingDecision { get; }
     LogFilterSession.FilterSnapshot? GetFilterSnapshot(string path);
     SearchRequest CreateRequest(string path, long startLine, long endLine);
     void ApplyResult(SearchResult result, SearchTailResultTarget target);
@@ -24,7 +25,6 @@ internal interface ISearchTailMonitoringSink
 internal sealed class SearchTailMonitoringSession
 {
     private static readonly TimeSpan TailRetryDelay = TimeSpan.FromMilliseconds(300);
-    private const int DisplaySearchMaxHitsPerFile = 10_000;
     private const int TailSearchRangeChunkLineCount = 2_000;
     private readonly ISearchService _searchService;
     private readonly IUiDispatcher _uiDispatcher;
@@ -150,6 +150,8 @@ internal sealed class SearchTailMonitoringSession
                             tracker.Signal.Wait(0); // Consume signals already represented by this version.
                             version = Volatile.Read(ref tracker.PendingSignalVersion);
                         }
+                        // A modal warning on another tracker still pumps dispatcher callbacks.
+                        await WaitForPendingDecisionAsync();
                         var outcome = await ProcessTailTrackerAsync(tracker);
                         if (outcome == TailTrackerProcessOutcome.RetryPendingRange)
                         {
@@ -242,6 +244,12 @@ internal sealed class SearchTailMonitoringSession
             new FileScanGenerationEvidence(tracker.ExpectedGenerationToken,
                 tracker.ExpectedGenerationToken.IsKnown ? FileGenerationCorrelation.Current : FileGenerationCorrelation.Unknown))));
 
+    private async Task WaitForPendingDecisionAsync()
+    {
+        while (IsActive && _sink!.PendingDecision is { IsCompletedSuccessfully: false } decision)
+            await decision.WaitAsync(Token);
+    }
+
     private Task ResetTrackerAsync(TailSearchTracker tracker)
         => PublishAsync(() =>
         {
@@ -324,16 +332,6 @@ internal sealed class SearchTailMonitoringSession
         var expectedContentVersion = tracker.SearchContentVersion;
         var startLine = tracker.LastProcessedLine + 1;
         var searchEndLine = Math.Min(currentTotalLines, tracker.LastProcessedLine + TailSearchRangeChunkLineCount);
-        var remainingHitBudget = DisplaySearchMaxHitsPerFile - tracker.RetainedHitCount;
-        if (remainingHitBudget <= 0)
-        {
-            tracker.LastProcessedLine = searchEndLine;
-            await ApplyResultAsync(CreateCappedTailResult(tracker.FilePath), tracker);
-            return searchEndLine < currentTotalLines
-                ? TailTrackerProcessOutcome.ContinuePendingRange
-                : TailTrackerProcessOutcome.Success;
-        }
-
         var filterSnapshot = _sink!.GetFilterSnapshot(tracker.FilePath);
         if (filterSnapshot is { LastEvaluatedLine: { } filterEvaluatedLine } &&
             filterEvaluatedLine < searchEndLine &&
@@ -349,6 +347,16 @@ internal sealed class SearchTailMonitoringSession
         }
 
         var request = _sink!.CreateRequest(tracker.FilePath, startLine, searchEndLine);
+        var remainingHitBudget = request.MaxHitsPerFile - tracker.RetainedHitCount;
+        if (remainingHitBudget <= 0)
+        {
+            tracker.LastProcessedLine = searchEndLine;
+            await ApplyResultAsync(CreateCappedTailResult(tracker.FilePath), tracker);
+            return searchEndLine < currentTotalLines
+                ? TailTrackerProcessOutcome.ContinuePendingRange
+                : TailTrackerProcessOutcome.Success;
+        }
+
         request.MaxHitsPerFile = remainingHitBudget;
         SearchResult result;
         try
@@ -371,6 +379,10 @@ internal sealed class SearchTailMonitoringSession
         {
             result = new SearchResult { FilePath = tracker.FilePath, Error = ex.Message };
         }
+
+        // A read already in flight can finish during another worker's warning.
+        // Release its index lease before waiting and recheck continuity after approval.
+        await WaitForPendingDecisionAsync();
         if (!IsActive || ct.IsCancellationRequested)
             return TailTrackerProcessOutcome.NoWork;
 
@@ -402,10 +414,13 @@ internal sealed class SearchTailMonitoringSession
         if (evaluatedThroughLine < startLine)
             return TailTrackerProcessOutcome.RetryPendingRange;
 
-        result = EnforceTailHitBudget(result, remainingHitBudget);
-        tracker.RetainedHitCount += result.Hits.Count;
-        if (tracker.RetainedHitCount >= DisplaySearchMaxHitsPerFile)
-            result.HitLimitExceeded = true;
+        if (remainingHitBudget is { } remaining)
+        {
+            result = EnforceTailHitBudget(result, remaining);
+            tracker.RetainedHitCount += result.Hits.Count;
+            if (result.Hits.Count == remaining)
+                result.HitLimitExceeded = true;
+        }
 
         tracker.LastProcessedLine = evaluatedThroughLine;
         await ApplyResultAsync(result, tracker);
@@ -445,6 +460,8 @@ internal sealed class SearchTailMonitoringSession
         if (result.Hits.Count <= remainingHitBudget)
             return result;
 
+        var firstOmittedLine = result.Hits[remainingHitBudget].LineNumber;
+        result.FirstOmittedMatchingLine = Math.Min(result.FirstOmittedMatchingLine ?? firstOmittedLine, firstOmittedLine);
         result.Hits = result.Hits.Take(remainingHitBudget).ToList();
         result.HitLimitExceeded = true;
         return result;

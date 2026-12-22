@@ -80,7 +80,7 @@ public partial class SearchPanelViewModel
                             targetsByPath.TryGetValue(file.FilePath, out var target);
                             CorrelateAndTrackResult(file, target);
                             _resultsByFilePath[file.FilePath] = file;
-                            _totalHits += file.HitCount;
+                            TotalHits += file.HitCount;
                             InsertResultInCanonicalOrder(file, incremental: true);
                         }
                         _snapshotCoverage = coverage;

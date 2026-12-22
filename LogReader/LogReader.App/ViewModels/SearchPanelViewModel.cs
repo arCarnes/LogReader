@@ -19,12 +19,13 @@ public enum SearchDataMode
 
 public partial class SearchPanelViewModel : ObservableObject, IDisposable
 {
-    private const int DisplaySearchMaxHitsPerFile = 10_000;
     private const int DisplaySearchMaxRetainedLineTextLength = 8_192;
     private const string ScopeExitCancelledStatusText = "Search stopped when leaving this scope. Rerun search to refresh these results.";
     private const string SelectedTabChangedStatusText = "Search results cleared because the selected tab changed. Rerun search to refresh.";
     private const string SearchOutputStaleStatusText = "Search output is for a previous context, target, or source. Rerun search to refresh.";
     private readonly ISearchService _searchService;
+    private readonly IClipboardService _clipboard;
+    private readonly Func<SearchWarning, CancellationToken, bool> _confirmWarning;
     private readonly ILogWorkspaceContext _mainVm;
     private readonly SearchFilterSharedOptions _sharedOptions;
     private readonly IUiDispatcher _uiDispatcher;
@@ -38,6 +39,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private readonly HashSet<string> _filesWithParseableTimestamps = new(StringComparer.OrdinalIgnoreCase);
     private WorkspaceScopeSnapshot _activeScopeSnapshot;
     private SearchTailMonitoringSession? _searchSession;
+    private bool _largeSearchApproved;
     private SearchSessionContext? _activeSessionContext;
     private string _baseStatusText = string.Empty;
     private string? _snapshotCoverage;
@@ -54,7 +56,6 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private int _activeMonitoringFileCount;
     private int _resultPresentationUpdateDepth;
     private bool _pendingVisibleRowsRefresh;
-    private long _totalHits;
     private SearchStatusPresentation _baseStatusPresentation;
     private bool _hasCappedResults;
 
@@ -163,6 +164,18 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
     public bool AreResultsInteractionEnabled => true;
 
+    private long TotalHits
+    {
+        get;
+        set
+        {
+            var hadHits = field > 0;
+            field = value;
+            if (hadHits != (value > 0))
+                CopyAllResultsCommand.NotifyCanExecuteChanged();
+        }
+    }
+
     public bool IsMonitoringNewMatches => _activeMonitoringExecutionState != null;
 
     public bool IsMonitorNewMatchesVisible => CanStartMonitoringNewMatches();
@@ -193,9 +206,13 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         ISearchService searchService,
         ILogWorkspaceContext mainVm,
         SearchFilterSharedOptions? sharedOptions = null,
-        IUiDispatcher? uiDispatcher = null)
+        IUiDispatcher? uiDispatcher = null,
+        IClipboardService? clipboard = null,
+        Func<SearchWarning, CancellationToken, bool>? confirmWarning = null)
     {
         _searchService = searchService;
+        _clipboard = clipboard ?? new WpfClipboardService();
+        _confirmWarning = confirmWarning ?? SearchWarning.Confirm;
         _mainVm = mainVm;
         _sharedOptions = sharedOptions ?? new SearchFilterSharedOptions();
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
@@ -278,6 +295,8 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             if (selectedMode == SearchDataMode.DiskSnapshot)
             {
                 var results = await RunDiskSnapshotSearchAsync(targets, sessionContext, session, ct);
+                // Also cover providers that only return completed files.
+                CheckSearchSize(session, TotalHits);
                 if (IsCurrentSession(session))
                 {
                     UpdateMonitorableResultSet(sessionContext, targets, results);
@@ -344,6 +363,11 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             filePaths,
             SearchDataMode.DiskSnapshot,
             filterSnapshots);
+        if (request.MaxHitsPerFile is not { } cap || (long)cap * filePaths.Count > SearchResultCheckpoint.Threshold)
+        {
+            request.ResultCheckpoint = new SearchResultCheckpoint(count =>
+                RunSessionUiMutationAsync(session, ct, () => CheckSearchSize(session, count)));
+        }
         var plan = AdaptiveParallelismPolicy.CreatePlan(
             AdaptiveParallelismOperation.DiskSearch,
             filePaths);
@@ -637,6 +661,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         return new SearchSessionContext
         {
             TargetMode = resultSet.TargetMode,
+            MaxHitsPerFile = _mainVm.MaxSearchResultsPerFile,
             SearchDataMode = SearchDataMode.DiskSnapshot,
             Query = resultSet.Query,
             IsRegex = resultSet.IsRegex,
@@ -671,7 +696,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             BuildLineScopes(filePaths, filterSnapshots),
             startLineNumber,
             endLineNumber,
-            maxHitsPerFile: DisplaySearchMaxHitsPerFile,
+            maxHitsPerFile: sessionContext.MaxHitsPerFile,
             maxRetainedLineTextLength: DisplaySearchMaxRetainedLineTextLength,
             cloneAllowedLineNumbers: false);
     }
@@ -753,6 +778,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
                 Mode = snapshot.LineSetMode == FilterLineSetMode.ExcludeMatching
                     ? SearchLineScopeMode.Exclude
                     : SearchLineScopeMode.IncludeOnly,
+                HasSortedLineNumbers = snapshot.HasSortedLineNumbers,
                 LineNumbers = snapshot.MatchingLineNumbers
             };
         }
@@ -778,8 +804,9 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         if (!_resultsByFilePath.Remove(filePath, out var fileResultVm))
             return;
 
-        _totalHits -= fileResultVm.HitCount;
+        TotalHits -= fileResultVm.HitCount;
         Results.Remove(fileResultVm);
+        CopyCurrentResultSetCommand.NotifyCanExecuteChanged();
         RequestVisibleRowsRefresh();
     }
 
@@ -888,13 +915,13 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             EndResultPresentationUpdate(fileResultVm.IsExpanded && changedHits);
         }
 
-        _totalHits += fileResultVm.HitCount - hitsBefore;
+        TotalHits += fileResultVm.HitCount - hitsBefore;
         fileResultVm.SetError(result.Error);
     }
 
     private int GetRetainedHitCount(string filePath)
         => _resultsByFilePath.TryGetValue(filePath, out var result)
-            ? Math.Min(result.HitCount, DisplaySearchMaxHitsPerFile)
+            ? result.HitCount
             : 0;
 
     private static SearchTarget CreateTailSearchTarget(SearchTailResultTarget tracker)
@@ -957,24 +984,24 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
     private string BuildSnapshotStatus()
     {
-        if (_totalHits == 0)
+        if (TotalHits == 0)
         {
             var fileFailures = _resultsByFilePath.Values.Count(result => result.Error != null);
             return AppendCapStatus(fileFailures == 0 ? "No matches" : $"No matches. {fileFailures:N0} file(s) could not be searched.");
         }
         var filesWithHits = _resultsByFilePath.Values.Count(r => r.HitCount > 0);
-        return AppendCapStatus($"{_totalHits:N0} line(s) in {filesWithHits} file(s)");
+        return AppendCapStatus($"{TotalHits:N0} line(s) in {filesWithHits} file(s)");
     }
 
     private string BuildTailStatus(SearchDataMode searchDataMode)
     {
         var filesWithHits = _resultsByFilePath.Values.Count(r => r.HitCount > 0);
         if (IsMonitoringNewMatches)
-            return AppendCapStatus($"Monitoring new matches for {_activeMonitoringFileCount:N0} file(s): {_totalHits:N0} line(s) in {filesWithHits} file(s)");
+            return AppendCapStatus($"Monitoring new matches for {_activeMonitoringFileCount:N0} file(s): {TotalHits:N0} line(s) in {filesWithHits} file(s)");
 
         return searchDataMode switch
         {
-            SearchDataMode.Tail => AppendCapStatus($"Monitoring tail: {_totalHits:N0} line(s) in {filesWithHits} file(s)"),
+            SearchDataMode.Tail => AppendCapStatus($"Monitoring tail: {TotalHits:N0} line(s) in {filesWithHits} file(s)"),
             _ => BuildSnapshotStatus()
         };
     }
@@ -1264,17 +1291,41 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         CancelActiveSearchSession(updateUi: true);
     }
 
+    private void CheckSearchSize(SearchTailMonitoringSession session, long count)
+    {
+        if (!IsCurrentSession(session) || _largeSearchApproved || count <= SearchResultCheckpoint.Threshold)
+            return;
+
+        var warning = new SearchWarning("Large number of search results",
+            $"This search has collected {count:N0} matching lines. Continuing may use a large amount of memory " +
+            "and make WeezTail unresponsive.\n\nStopping clears the results and keeps your query.",
+            "Stop and clear results", "Continue searching");
+        var approved = _confirmWarning(warning, session.Token);
+        // The dialog can run queued UI work, including a change of search or scope.
+        if (!IsCurrentSession(session))
+            return;
+
+        if (approved)
+            _largeSearchApproved = true;
+        else
+            ClearSearchOutput(keepQuery: true);
+    }
+
     [RelayCommand]
     private void ClearResults()
     {
-        if (!AreResultsInteractionEnabled)
-            return;
+        if (AreResultsInteractionEnabled)
+            ClearSearchOutput(keepQuery: false);
+    }
 
+    private void ClearSearchOutput(bool keepQuery)
+    {
         CancelActiveSearchSession(updateUi: false);
         IsSearching = false;
         ClearVisibleResults();
         _resultFileOrderByPath.Clear();
-        Query = string.Empty;
+        if (!keepQuery)
+            Query = string.Empty;
         _baseStatusText = string.Empty;
         _baseStatusPresentation = SearchStatusPresentation.None;
         _visibleOutputExecutionState = null;
@@ -1365,13 +1416,14 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         get
         {
             lock (_searchOwnershipGate)
-                return Task.WhenAll(_ownedSearchSessions.Select(session => session.Completion));
+                return Task.WhenAll(_ownedSearchSessions.Select(session => session.Completion).Append(_copyTask));
         }
     }
 
     internal void BeginShutdown()
     {
         if (Interlocked.Exchange(ref _shutdownStarted, 1) != 0) return;
+        _copyCancellation?.Cancel();
         CancelActiveSearchSession(updateUi: false);
         _scopeStateStore.Persist(CaptureCurrentScopeState());
         DetachResultGenerationTrackers();
@@ -1485,6 +1537,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             FromTimestamp = FromTimestamp,
             ToTimestamp = ToTimestamp,
             SearchDataMode = SearchDataMode,
+            LargeSearchApproved = _largeSearchApproved,
             Results = CaptureResultStates(),
             BaseStatusText = _baseStatusText,
             BaseStatusPresentation = _baseStatusPresentation,
@@ -1509,6 +1562,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         ClearVisibleResults();
         _activeSessionContext = null;
         _activeSessionExecutionState = null;
+        _largeSearchApproved = state.LargeSearchApproved;
         _baseStatusText = state.BaseStatusText;
         _baseStatusPresentation = state.BaseStatusPresentation;
         _visibleOutputExecutionState = CloneExecutionState(state.ExecutionState);
@@ -1557,7 +1611,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         foreach (var resultVm in resultVms)
         {
             _resultsByFilePath[resultVm.FilePath] = resultVm;
-            _totalHits += resultVm.HitCount;
+            TotalHits += resultVm.HitCount;
         }
 
         ResultItems.ReplaceAll(resultVms);
@@ -1671,11 +1725,14 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private void ClearVisibleResults()
     {
         AssertUiThread();
+        _copyCancellation?.Cancel();
         DetachResultGenerationTrackers();
         ResultItems.ReplaceAll(Array.Empty<FileSearchResultViewModel>());
         _resultsByFilePath.Clear();
         _filesWithParseableTimestamps.Clear();
-        _totalHits = 0;
+        TotalHits = 0;
+        _largeSearchApproved = false;
+        CopyCurrentResultSetCommand.NotifyCanExecuteChanged();
         _hasCappedResults = false;
         _monitorableResultSet = null;
         RefreshVisibleRows();
@@ -1701,6 +1758,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         return new SearchSessionContext
         {
             TargetMode = targetMode,
+            MaxHitsPerFile = _mainVm.MaxSearchResultsPerFile,
             SearchDataMode = searchDataMode,
             Query = Query,
             IsRegex = IsRegex,
@@ -1744,7 +1802,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
     private void RefreshVisibleStatusText()
     {
         StatusText = GetVisibleInlineStatusText();
-        ResultsHeaderText = GetVisibleResultsHeaderText();
+        ResultsHeaderText = _copyingResults ? "Copying results…" : GetVisibleResultsHeaderText();
         RaiseMonitoringStateChanged();
     }
 
@@ -1848,6 +1906,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             FromTimestamp = state.FromTimestamp,
             ToTimestamp = state.ToTimestamp,
             SearchDataMode = state.SearchDataMode,
+            LargeSearchApproved = state.LargeSearchApproved,
             Results = state.Results
                 .Select(result => new FileSearchResultState(
                     result.FilePath,
@@ -1916,6 +1975,9 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         {
             LineNumber = hit.LineNumber,
             LineText = hit.LineText,
+            LineTextTruncated = hit.LineTextTruncated,
+            FullLineLength = hit.FullLineLength,
+            FullLineHashCode = hit.FullLineHashCode,
             MatchStart = hit.MatchStart,
             MatchLength = hit.MatchLength,
             OriginalMatchStart = hit.OriginalMatchStart,
@@ -1949,13 +2011,13 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         foreach (var path in preparedResults.ParseableTimestampPaths)
             _filesWithParseableTimestamps.Add(path);
 
-        _totalHits = 0;
+        TotalHits = 0;
         foreach (var resultVm in preparedResults.Results)
         {
             preparedResults.TargetsByPath.TryGetValue(resultVm.FilePath, out var target);
             CorrelateAndTrackResult(resultVm, target);
             _resultsByFilePath[resultVm.FilePath] = resultVm;
-            _totalHits += resultVm.HitCount;
+            TotalHits += resultVm.HitCount;
         }
 
         _hasCappedResults = preparedResults.HasCappedResults;
@@ -2273,13 +2335,43 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         SearchTailMonitoringSession session,
         SearchSessionContext context) : ISearchTailMonitoringSink
     {
+        private TaskCompletionSource? _pendingDecision;
+
         public bool IsCurrent => panel.IsCurrentSession(session);
+        public Task PendingDecision => _pendingDecision?.Task ?? Task.CompletedTask;
         public LogFilterSession.FilterSnapshot? GetFilterSnapshot(string path)
             => panel.GetApplicableFilterSnapshot(path, context);
         public SearchRequest CreateRequest(string path, long startLine, long endLine)
             => panel.CreateSearchRequest(context, [path], context.SearchDataMode,
                 panel.GetApplicableFilterSnapshotMap(path, context), startLine, endLine);
-        public void ApplyResult(SearchResult result, SearchTailResultTarget tracker) => panel.MergeResult(result, tracker);
+        public void ApplyResult(SearchResult result, SearchTailResultTarget tracker)
+        {
+            panel.MergeResult(result, tracker);
+            if (string.IsNullOrWhiteSpace(result.Error) && result.EvaluatedThroughLine.HasValue &&
+                panel._monitorableResultSet?.Files.FirstOrDefault(file =>
+                    string.Equals(file.FilePath, tracker.FilePath, StringComparison.OrdinalIgnoreCase)) is { } monitoredFile)
+            {
+                monitoredFile.SearchBoundaryLine = result.FirstOmittedMatchingLine is { } omittedLine
+                    ? Math.Min(tracker.SearchBoundaryLine, omittedLine - 1)
+                    : tracker.SearchBoundaryLine;
+            }
+
+            if (_pendingDecision != null || panel._largeSearchApproved ||
+                panel.TotalHits <= SearchResultCheckpoint.Threshold)
+                return;
+
+            _pendingDecision = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                panel.CheckSearchSize(session, panel.TotalHits);
+            }
+            finally
+            {
+                _pendingDecision.TrySetResult();
+                _pendingDecision = null;
+            }
+        }
+
         public void ClearResult(string path) => panel.ClearResultForFile(path);
         public void MonitoringStopped(string statusText, int remainingFiles)
         {
@@ -2299,6 +2391,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
 
     private sealed class SearchSessionContext
     {
+        public required int? MaxHitsPerFile { get; init; }
         public SearchFilterTargetMode TargetMode { get; init; }
         public SearchDataMode SearchDataMode { get; init; }
         public string Query { get; init; } = string.Empty;
@@ -2340,7 +2433,10 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         long SearchBoundaryLine,
         int SearchContentVersion,
         FileEncoding Encoding,
-        FileScanGenerationEvidence GenerationEvidence);
+        FileScanGenerationEvidence GenerationEvidence)
+    {
+        public long SearchBoundaryLine { get; set; } = SearchBoundaryLine;
+    }
 
     private sealed class MonitorableResultSetState
     {
@@ -2364,6 +2460,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
         public string FromTimestamp { get; init; } = string.Empty;
         public string ToTimestamp { get; init; } = string.Empty;
         public SearchDataMode SearchDataMode { get; init; } = SearchDataMode.DiskSnapshot;
+        public bool LargeSearchApproved { get; init; }
         public IReadOnlyList<FileSearchResultState> Results { get; init; } = Array.Empty<FileSearchResultState>();
         public string BaseStatusText { get; init; } = string.Empty;
         public SearchStatusPresentation BaseStatusPresentation { get; init; }

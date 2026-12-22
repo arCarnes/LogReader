@@ -19,7 +19,8 @@ internal sealed class WorkspaceServicesFactory(
     TabWorkspaceService? tabWorkspace = null,
     DashboardWorkspaceService? dashboardWorkspace = null,
     DashboardActivationService? dashboardActivation = null,
-    Func<IDashboardWorkspaceHost, DashboardActivationService>? activationFactory = null) : IWorkspaceServicesFactory
+    Func<IDashboardWorkspaceHost, DashboardActivationService>? activationFactory = null,
+    Func<string, DateTime?>? lastModifiedLocalProvider = null) : IWorkspaceServicesFactory
 {
     public WorkspaceServices Create(ITabWorkspaceHost tabHost, IDashboardWorkspaceHost dashboardHost)
     {
@@ -29,7 +30,8 @@ internal sealed class WorkspaceServicesFactory(
         DashboardWorkspaceService? resolvedDashboards = dashboardWorkspace;
         try
         {
-            resolvedTabs ??= new TabWorkspaceService(tabHost, fileRepository, logReader, tailService, encodingDetection, resolvedCatalog, dispatcher);
+            resolvedTabs ??= new TabWorkspaceService(tabHost, fileRepository, logReader, tailService, encodingDetection,
+                resolvedCatalog, dispatcher, lastModifiedLocalProvider);
             resolvedActivation ??= activationFactory?.Invoke(dashboardHost)
                 ?? new DashboardActivationService(dashboardHost, fileRepository, groupRepository);
             resolvedDashboards ??= new DashboardWorkspaceService(dashboardHost, fileRepository, groupRepository, resolvedCatalog, null, resolvedActivation);

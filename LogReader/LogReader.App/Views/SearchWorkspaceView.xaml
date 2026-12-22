@@ -389,6 +389,12 @@
                     <StackPanel DockPanel.Dock="Right"
                                 Orientation="Horizontal"
                                 Margin="10,8,0,0">
+                        <Button x:Name="CopyAllResultsButton"
+                                Content="Copy All"
+                                Command="{Binding CopyAllResultsCommand}"
+                                ToolTip="Copy matching lines from all files, including collapsed results"
+                                Padding="10,2"
+                                Margin="0,0,10,0"/>
                         <CheckBox Content="Monitor New Matches"
                                 Command="{Binding ToggleMonitoringNewMatchesCommand}"
                                 IsChecked="{Binding IsMonitorNewMatchesChecked, Mode=OneWay}"
@@ -400,11 +406,13 @@
                     </StackPanel>
                     <TextBlock DockPanel.Dock="Left"
                                Margin="0,8,10,0"
+                               VerticalAlignment="Center"
                                Text="SEARCH RESULTS"
                                FontSize="10"
                                FontWeight="Bold"
                                Foreground="{DynamicResource AppMutedTextBrush}"/>
                     <TextBlock Margin="0,8,0,0"
+                               VerticalAlignment="Center"
                                Text="{Binding ResultsHeaderText}"
                                Foreground="{DynamicResource AppMutedTextBrush}"
                                TextTrimming="CharacterEllipsis"/>
@@ -423,6 +431,7 @@
                      SelectionMode="Extended"
                      PreviewKeyDown="SearchResultsList_PreviewKeyDown"
                      PreviewMouseRightButtonDown="SearchResultsList_PreviewMouseRightButtonDown"
+                     ContextMenuOpening="SearchResultsList_ContextMenuOpening"
                      MouseDoubleClick="SearchResultsList_MouseDoubleClick"
                      ScrollViewer.CanContentScroll="True"
                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
@@ -431,10 +440,14 @@
                      VirtualizingPanel.VirtualizationMode="Recycling"
                      VirtualizingPanel.ScrollUnit="Pixel">
                 <ListBox.ContextMenu>
-                    <ContextMenu>
+                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}"
+                                 Closed="SearchResultsMenu_Closed">
                         <MenuItem Header="Copy Selected Lines"
                                   InputGestureText="Ctrl+C"
                                   Click="CopySelectedSearchHits_Click"/>
+                        <MenuItem x:Name="CopyCurrentResultSetMenuItem"
+                                  Header="Copy Current Result Set"
+                                  Command="{Binding CopyCurrentResultSetCommand}"/>
                         <Separator/>
                         <MenuItem Header="Collapse Current Result Set"
                                   Click="CollapseCurrentSearchResults_Click"/>

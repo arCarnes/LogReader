@@ -111,7 +111,25 @@ public partial class SettingsViewModel : ObservableObject
     public List<string> ColorPickerCustomColors { get; set; } = new();
     public ObservableCollection<string> RecentHighlightColors { get; } = new();
 
-    public bool HasValidationErrors => DateRollingPatterns.Any(pattern => pattern.HasErrors);
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ValidationError))]
+    [NotifyPropertyChangedFor(nameof(HasValidationErrors))]
+    private string _maxSearchResultsPerFileText = AppSettings.DefaultMaxSearchResultsPerFile.ToString(CultureInfo.InvariantCulture);
+
+    public string? ValidationError
+    {
+        get
+        {
+            if (!int.TryParse(MaxSearchResultsPerFileText, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                return "Max results per file must be a whole number from 0 to 2147483647. Use 0 for unlimited results.";
+
+            return DateRollingPatterns.Any(pattern => pattern.HasErrors)
+                ? "One or more date rolling patterns have validation errors."
+                : null;
+        }
+    }
+
+    public bool HasValidationErrors => ValidationError != null;
 
     public SettingsViewModel(
         ISettingsRepository settingsRepo,
@@ -209,10 +227,10 @@ public partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     private async Task ExportSettings()
     {
-        if (HasValidationErrors)
+        if (ValidationError is { } error)
         {
             _messageBoxService.Show(
-                "One or more date rolling patterns have validation errors. Please fix them before exporting settings.",
+                error,
                 "Export Settings Failed",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -267,8 +285,8 @@ public partial class SettingsViewModel : ObservableObject
 
     public async Task SaveAsync()
     {
-        if (HasValidationErrors)
-            throw new InvalidOperationException("One or more date rolling patterns have validation errors.");
+        if (ValidationError is { } error)
+            throw new InvalidOperationException(error);
 
         _settings = BuildSettingsFromInputs();
         await _settingsRepo.SaveAsync(_settings);
@@ -296,6 +314,7 @@ public partial class SettingsViewModel : ObservableObject
 
     private void ApplySettings(AppSettings settings)
     {
+        MaxSearchResultsPerFileText = settings.MaxSearchResultsPerFile.ToString(CultureInfo.InvariantCulture);
         DefaultOpenDirectory = settings.DefaultOpenDirectory;
         LogFontFamily = NormalizeLogFont(settings.LogFontFamily);
         LogFontSize = NormalizeLogFontSize(settings.LogFontSize);
@@ -332,6 +351,7 @@ public partial class SettingsViewModel : ObservableObject
     private AppSettings BuildSettingsFromInputs()
         => new()
         {
+            MaxSearchResultsPerFile = int.Parse(MaxSearchResultsPerFileText, NumberStyles.None, CultureInfo.InvariantCulture),
             McpContinuationLimits = _settings.McpContinuationLimits,
             DefaultOpenDirectory = DefaultOpenDirectory,
             LogFontFamily = NormalizeLogFont(LogFontFamily),

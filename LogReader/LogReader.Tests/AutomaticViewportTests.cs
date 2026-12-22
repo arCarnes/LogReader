@@ -201,6 +201,47 @@ public class AutomaticViewportTests
         });
     }
 
+    [Fact]
+    public Task FilteredResize_SupersededRequestStopsAfterItsInFlightRead()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var reader = new ControlledReader();
+            var capacity = new LogViewportCapacity();
+            var tab = CreateTab(reader, capacity);
+            BlockedRead? blocked = null;
+            Task<bool> first = Task.FromResult(false);
+            Task<bool> latest = Task.FromResult(false);
+            try
+            {
+                await tab.LoadAsync();
+                await tab.ApplyFilterAsync(Enumerable.Range(1, 100).Select(line => line * 2).ToArray(), "matches");
+                tab.AutoScrollEnabled = false;
+                await tab.LoadViewportAsync(0, capacity.LineCount);
+                reader.ReadRequests.Clear();
+
+                blocked = reader.BlockNextRead();
+                capacity.UpdateLineCount(40);
+                first = tab.SynchronizeViewportCapacityAsync();
+                await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                capacity.UpdateLineCount(44);
+                latest = tab.SynchronizeViewportCapacityAsync();
+                blocked.Release.TrySetResult();
+
+                Assert.False(await first.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.True(await latest.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(44, tab.VisibleLines.Count);
+                var expected = new[] { (1, 1) }.Concat(Enumerable.Range(1, 44).Select(line => (2 * line - 1, 1)));
+                Assert.Equal(expected.OrderBy(read => read.Item1), reader.ReadRequests.OrderBy(read => read.Start));
+            }
+            finally
+            {
+                blocked?.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(first, latest));
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(tab.ActiveSession.ShutdownTask);
+            }
+        });
+
     private sealed class TrackingUiDispatcher : IUiDispatcher
     {
         public Task? LastAsyncInvocation { get; private set; }

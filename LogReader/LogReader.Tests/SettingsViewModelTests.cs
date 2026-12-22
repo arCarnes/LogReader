@@ -548,6 +548,40 @@ public class SettingsViewModelTests : IDisposable
         Assert.Equal(18, highVm.LogFontSize);
     }
 
+    [Theory]
+    [InlineData("0", 0)]
+    [InlineData("275", 275)]
+    public async Task MaxSearchResultsPerFile_RoundTripsThroughSettings(string text, int expected)
+    {
+        var repo = new JsonSettingsRepository();
+        var vm = new SettingsViewModel(repo);
+        await vm.LoadAsync();
+        Assert.Equal("10000", vm.MaxSearchResultsPerFileText);
+        vm.MaxSearchResultsPerFileText = text;
+        await vm.SaveAsync();
+        Assert.Equal(expected, (await repo.LoadAsync()).MaxSearchResultsPerFile);
+        await vm.LoadAsync();
+        Assert.Equal(text, vm.MaxSearchResultsPerFileText);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("")]
+    [InlineData("1.5")]
+    [InlineData("2147483648")]
+    public async Task MaxSearchResultsPerFile_InvalidInputBlocksSaveAndExport(string text)
+    {
+        var repo = new StubSettingsRepository();
+        var messages = new StubMessageBoxService();
+        var vm = new SettingsViewModel(repo, messageBoxService: messages) { MaxSearchResultsPerFileText = text };
+        Assert.True(vm.HasValidationErrors);
+        await Assert.ThrowsAsync<InvalidOperationException>(vm.SaveAsync);
+        await vm.ExportSettingsCommand.ExecuteAsync(null);
+        Assert.Equal("Export Settings Failed", messages.LastCaption);
+        Assert.Null(repo.LastSavedToFileSettings);
+        Assert.Equal(10_000, repo.Settings.MaxSearchResultsPerFile);
+    }
+
     [Fact]
     public async Task SaveAsync_PersistsLogFontSize()
     {

@@ -72,6 +72,117 @@ public sealed class SearchTailMonitoringSessionTests
         });
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task PendingDecision_PausesNextRangeUntilApprovalOrRetirement(bool approve)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            using var tab = await CreateTabAsync();
+            tab.TotalLines = 1;
+            var decision = NewSignal();
+            var settled = NewSignal();
+            var sink = new Sink { GetPendingDecision = () => decision.Task, OnSettled = () => settled.TrySetResult() };
+            var scans = 0;
+            var path = tab.FilePath;
+            var session = new SearchTailMonitoringSession(new Search(request =>
+            {
+                Interlocked.Increment(ref scans);
+                return Task.FromResult(Result(path, request));
+            }), WpfUiDispatcher.Instance);
+            try
+            {
+                session.Start([Tracker(tab)], sink);
+                Assert.Equal(1, session.ActiveWorkerCount);
+                tab.TotalLines = 3;
+                Assert.Equal(0, Volatile.Read(ref scans));
+                if (approve)
+                {
+                    decision.TrySetResult();
+                    await settled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(3, sink.LastEvaluated);
+                    Assert.Equal(1, Volatile.Read(ref scans));
+                }
+                else
+                {
+                    await session.Retire().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(0, Volatile.Read(ref scans));
+                }
+            }
+            finally
+            {
+                decision.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(session.Retire());
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(tab.ActiveSession.ShutdownTask);
+            }
+        });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task PendingDecision_HoldsAnInFlightResultUntilApprovalOrRetirement(bool approve)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var tab = await CreateTabAsync();
+            tab.TotalLines = 1;
+            var scanStarted = NewSignal();
+            var finishScan = NewSignal();
+            var waitingForDecision = NewSignal();
+            var decision = NewSignal();
+            var settled = NewSignal();
+            var warningOpen = false;
+            var sink = new Sink
+            {
+                GetPendingDecision = () =>
+                {
+                    if (!warningOpen)
+                        return Task.CompletedTask;
+                    waitingForDecision.TrySetResult();
+                    return decision.Task;
+                },
+                OnSettled = () => settled.TrySetResult()
+            };
+            var path = tab.FilePath;
+            var session = new SearchTailMonitoringSession(new Search(async request =>
+            {
+                scanStarted.TrySetResult();
+                await finishScan.Task;
+                return Result(path, request);
+            }), WpfUiDispatcher.Instance);
+            try
+            {
+                session.Start([Tracker(tab)], sink);
+                await scanStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                warningOpen = true;
+                finishScan.TrySetResult();
+                var first = await Task.WhenAny(waitingForDecision.Task, settled.Task).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Same(waitingForDecision.Task, first);
+                Assert.Empty(sink.Results);
+
+                if (approve)
+                {
+                    warningOpen = false;
+                    decision.TrySetResult();
+                    await settled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Single(sink.Results);
+                }
+                else
+                {
+                    await session.Retire().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Empty(sink.Results);
+                }
+            }
+            finally
+            {
+                decision.TrySetResult();
+                finishScan.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(session.Retire());
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(tab.ActiveSession.ShutdownTask);
+            }
+        });
+
     [Fact]
     public async Task Retirement_RetainsHeldRetryAndTokenSourceUntilTheWorkerDrains()
     {
@@ -264,6 +375,8 @@ public sealed class SearchTailMonitoringSessionTests
     private sealed class Sink : ISearchTailMonitoringSink
     {
         public bool IsCurrent { get; set; } = true;
+        public Func<Task> GetPendingDecision { get; init; } = () => Task.CompletedTask;
+        public Task PendingDecision => GetPendingDecision();
         public List<SearchResult> Results { get; } = new();
         public Action? OnSettled { get; set; }
         public long LastEvaluated { get; private set; }

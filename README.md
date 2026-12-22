@@ -16,6 +16,12 @@ The main product lives in `LogReader/`, which is also the solution and packaging
 
 MCP design details and release evidence are recorded separately in the [architecture decision](./LogReader/docs/McpLogServerArchitecture.md), [security and resilience model](./LogReader/docs/McpSecurityModel.md), [mainline impact analysis](./LogReader/docs/McpMainlineImpact.md), and [performance measurements](./LogReader/docs/McpPerformanceMeasurements.md).
 
+## Append-only logs
+
+WeezTail’s desktop index assumes that writers append data to local and UNC logs. It handles rotation and truncation. Indexing and recent-line previews tolerate changes to the reported last-write time when the file identity, required extent, and sampled bytes still agree. This helps when network shares report fluctuating timestamps.
+
+**Same-size in-place rewrites are unsupported.** If a writer moves line breaks without changing the file’s identity, size, or sampled bytes, line numbers and navigation can be wrong. Use log rotation when replacing earlier content. See the [indexing review notes](./LogReader/docs/DeveloperGuide.md#reviewing-append-only-indexing).
+
 ## Repository Layout
 
 - `LogReader/LogReader.App/` - WPF desktop application, published as `WeezTail.exe`.

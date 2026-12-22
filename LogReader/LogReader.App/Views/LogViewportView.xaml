@@ -2,9 +2,11 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="clr-namespace:LogReader.App.Controls"
+             xmlns:converters="clr-namespace:LogReader.App.Converters"
              xmlns:vm="clr-namespace:LogReader.App.ViewModels"
              Background="{DynamicResource AppViewportCanvasBrush}">
     <UserControl.Resources>
+        <converters:LineNumberWidthConverter x:Key="LineNumberWidthConverter"/>
         <Style x:Key="ViewportScrollThumb" TargetType="Thumb">
             <Setter Property="Template">
                 <Setter.Value>
@@ -199,6 +201,17 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="LineNumberWidthMeasure" Visibility="Hidden" HorizontalAlignment="Left"
+                                    FontFamily="{DynamicResource LogFontFamilyResource}"
+                                    FontSize="{DynamicResource LogViewportFontSizeResource}">
+                                <TextBlock.Width>
+                                    <MultiBinding Converter="{StaticResource LineNumberWidthConverter}">
+                                        <Binding Path="TotalLines"/>
+                                        <Binding Path="FontFamily" RelativeSource="{RelativeSource Self}"/>
+                                        <Binding Path="FontSize" RelativeSource="{RelativeSource Self}"/>
+                                    </MultiBinding>
+                                </TextBlock.Width>
+                            </TextBlock>
                             <ListBox Grid.Column="0"
                                      ItemsSource="{Binding VisibleLines}"
                                      SelectionMode="Extended"
@@ -252,7 +265,7 @@
                                             <controls:LogLinePanel Orientation="Horizontal" LineText="{Binding Text}">
                                                 <TextBlock x:Name="LineNumberText" Text="{Binding LineNumber}"
                                                            Visibility="{DynamicResource LogLineNumbersVisibilityResource}"
-                                                           Width="45"
+                                                           Width="{Binding Width, ElementName=LineNumberWidthMeasure}"
                                                            Foreground="{DynamicResource AppMutedTextBrush}"
                                                            TextAlignment="Right"
                                                            Margin="0,0,6,0"/>

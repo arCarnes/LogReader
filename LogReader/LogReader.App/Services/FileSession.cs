@@ -505,6 +505,35 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
         => Task.Run(async () =>
             await _logReader.ReadLinesAsync(FilePath, lineIndex, startLine, count, encoding, ct).ConfigureAwait(false), ct);
 
+    internal Task<IReadOnlyList<string>?> ReadSelectedLinesOffUiAsync(
+        LineIndex index, IReadOnlyList<int> lineNumbers, FileEncoding encoding, Func<bool> isCurrent, CancellationToken ct)
+        => Task.Run<IReadOnlyList<string>?>(async () =>
+        {
+            if (_logReader is IIndexedLineSelectionReader reader)
+                return await reader.ReadSelectedLinesAsync(FilePath, index, lineNumbers, encoding, isCurrent, ct).ConfigureAwait(false);
+
+            var result = new string[lineNumbers.Count];
+            for (var first = 0; first < lineNumbers.Count;)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!isCurrent())
+                    return null;
+
+                var next = first + 1;
+                while (next < lineNumbers.Count && lineNumbers[next] == lineNumbers[next - 1] + 1)
+                    next++;
+
+                var lines = await _logReader.ReadLinesAsync(
+                    FilePath, index, lineNumbers[first] - 1, next - first, encoding, ct).ConfigureAwait(false);
+                for (var i = first; i < next; i++)
+                    result[i] = i - first < lines.Count ? lines[i - first] : string.Empty;
+
+                first = next;
+            }
+
+            return isCurrent() ? result : null;
+        }, ct);
+
     internal Task<string> ReadLineOffUiAsync(
         LineIndex lineIndex,
         int lineNumber,
@@ -737,7 +766,10 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
                                     fallback = true;
                                 }
                             }
-                            completed = !created && build != null && await build.AdvanceAsync(InteractiveLogLoadLimits.ScanQuantumBytes,
+                            var turnBytes = !created && lease.CanReadLargeBlocks()
+                                ? InteractiveLogLoadLimits.UncontendedScanQuantumBytes
+                                : InteractiveLogLoadLimits.ScanQuantumBytes;
+                            completed = !created && build != null && await build.AdvanceAsync(turnBytes,
                                 lease.ShouldYield, lease.CanReadLargeBlocks, ct).ConfigureAwait(false);
                             if (!completed && build != null)
                                 await build.SuspendAsync().ConfigureAwait(false);

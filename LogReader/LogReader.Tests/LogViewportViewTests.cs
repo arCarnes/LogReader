@@ -17,6 +17,54 @@ namespace LogReader.Tests;
 public class LogViewportViewTests
 {
     [Fact]
+    public async Task LineNumberGutter_TracksTotalLinesAndFontSize()
+    {
+        await WpfTestHost.RunAsync(async () =>
+        {
+            var service = new LogReader.App.Services.WpfLogAppearanceService();
+            service.Apply(new AppSettings());
+            using var viewModel = TestMainViewModelFactory.Create(
+                new StubLogFileRepository(), new StubLogGroupRepository(), new StubSettingsRepository(),
+                new StubLogReaderService(), new StubSearchService(), new StubFileTailService(),
+                new StubEncodingDetectionService(), enableLifecycleTimer: false);
+            var tab = CreateTab("line-number-width");
+            await tab.LoadAsync();
+            viewModel.Tabs.Add(tab);
+            viewModel.SelectedTab = tab;
+            var viewport = new LogViewportView { DataContext = viewModel };
+            var window = new Window { Style = new Style(typeof(Window)), Content = viewport, Width = 640, Height = 320 };
+            try
+            {
+                WpfTestHost.ShowHidden(window);
+                await WpfTestHost.FlushAsync();
+                var number = Assert.IsType<TextBlock>(FindDescendant<TextBlock>(viewport, "LineNumberText"));
+                tab.TotalLines = 999;
+                await WpfTestHost.FlushAsync();
+                var smallWidth = number.Width;
+                tab.TotalLines = 999999999;
+                await WpfTestHost.FlushAsync();
+                var largeWidth = number.Width;
+                Assert.True(largeWidth > smallWidth);
+                var text = new FormattedText("999999999", System.Globalization.CultureInfo.InvariantCulture,
+                    FlowDirection.LeftToRight, new Typeface(number.FontFamily, number.FontStyle, number.FontWeight, number.FontStretch),
+                    number.FontSize, Brushes.Black, 1.0);
+                Assert.True(largeWidth >= text.WidthIncludingTrailingWhitespace);
+                service.Apply(new AppSettings { LogFontSize = 20 });
+                await WpfTestHost.FlushAsync();
+                Assert.True(number.Width > largeWidth);
+                tab.TotalLines = 10;
+                await WpfTestHost.FlushAsync();
+                Assert.True(number.Width < largeWidth);
+            }
+            finally
+            {
+                window.Close();
+                service.Apply(new AppSettings());
+            }
+        });
+    }
+
+    [Fact]
     public async Task ViewportScrollBars_UseLiveAppearanceColors()
     {
         await WpfTestHost.RunAsync(async () =>

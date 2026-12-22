@@ -1,7 +1,11 @@
 using System.Collections.Concurrent;
+using System.Windows;
+using System.Windows.Controls;
 using LogReader.App.Models;
 using LogReader.App.Services;
 using LogReader.App.ViewModels;
+using LogReader.App.Views;
+using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
@@ -171,6 +175,25 @@ public partial class SearchPanelViewModelTests : IDisposable
         public Task SaveAsync(AppSettings settings) { Settings = settings; return Task.CompletedTask; }
         public Task<AppSettings> LoadFromFileAsync(string filePath) => Task.FromResult(Settings);
         public Task SaveToFileAsync(string filePath, AppSettings settings) => Task.CompletedTask;
+    }
+
+    private sealed class RecordingClipboard : IClipboardService
+    {
+        public ConcurrentQueue<string> Writes { get; } = new();
+
+        public void SetText(string text) => Writes.Enqueue(text);
+    }
+
+    private sealed class CopyReadTrackingReader : ChunkedLogReaderService, ILogReaderService
+    {
+        public ConcurrentQueue<(int StartLine, int Count)> ReadRequests { get; } = new();
+
+        Task<IReadOnlyList<string>> ILogReaderService.ReadLinesAsync(string filePath, LineIndex index, int startLine,
+            int count, FileEncoding encoding, CancellationToken ct)
+        {
+            ReadRequests.Enqueue((startLine, count));
+            return ReadLinesAsync(filePath, index, startLine, count, encoding, ct);
+        }
     }
 
     private sealed class RecordingSearchService : ISearchService
@@ -702,6 +725,325 @@ public partial class SearchPanelViewModelTests : IDisposable
         Assert.All(panel.Results, result => Assert.Equal(matchingFiles == 1, result.IsExpanded));
         Assert.Equal(matchingFiles == 1 ? 2 : matchingFiles, panel.VisibleRows.Count);
     }
+
+    [Fact]
+    public Task CopySearchResults_UsesCapturedLinesAndTargetsTheInvokedGroupAcrossSelections()
+        => RunSearchTestAsync(async () =>
+        {
+            var second = CreateSearchResult(@"C:\logs\b.log", 20, "twenty");
+            second.Hits.Add(new SearchHit { LineNumber = 10, LineText = "ten" });
+            var search = new RecordingSearchService
+            {
+                NextResults = [second, CreateSearchResult(@"C:\logs\a.log", 1, "first")]
+            };
+            var mainVm = CreateMainViewModel(new StubLogFileRepository(), new StubLogGroupRepository(),
+                new StubSettingsRepository(), search);
+            await mainVm.InitializeAsync();
+            await mainVm.OpenFilePathAsync(@"C:\logs\a.log");
+            await mainVm.OpenFilePathAsync(@"C:\logs\b.log");
+            var clipboard = new RecordingClipboard();
+            using var panel = new SearchPanelViewModel(search, mainVm, uiDispatcher: TestUiDispatcher.Current, clipboard: clipboard)
+            {
+                Query = "t",
+                TargetMode = SearchFilterTargetMode.AllOpenTabs
+            };
+            var view = new SearchWorkspaceView { DataContext = new { SearchPanel = panel, mainVm.FilterPanel } };
+            view.Measure(new Size(800, 500));
+            view.Arrange(new Rect(0, 0, 800, 500));
+            view.UpdateLayout();
+            var button = Assert.IsType<Button>(view.FindName("CopyAllResultsButton"));
+            var list = Assert.IsType<ListBox>(view.FindName("SearchResultsList"));
+            list.ContextMenu.PlacementTarget = list;
+            var menuItem = Assert.Single(list.ContextMenu.Items.OfType<MenuItem>(),
+                item => Equals(item.Header, "Copy Current Result Set"));
+            Assert.False(button.IsEnabled);
+
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
+            panel.Results[0].IsExpanded = true;
+            panel.Results[1].MarkGenerationStale();
+            view.UpdateLayout();
+            Assert.True(button.IsEnabled);
+            Assert.Same(panel.CopyAllResultsCommand, button.Command);
+            await panel.CopyAllResultsCommand.ExecuteAsync(null);
+            Assert.Equal($"first{Environment.NewLine}ten{Environment.NewLine}twenty", Assert.Single(clipboard.Writes));
+            Assert.False(panel.Results[1].IsExpanded);
+            Assert.All(panel.Results, file => Assert.False(file.HasMaterializedHits));
+
+            view.PrepareResultSetCopy(null);
+            Assert.Same(panel.CopyCurrentResultSetCommand, menuItem.Command);
+            Assert.False(menuItem.IsEnabled);
+            var hit = panel.Results[0].GetHitRow(0);
+            list.SelectedItems.Add(hit);
+            var hitItem = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromItem(hit));
+            view.PrepareResultSetCopy(hitItem);
+            Assert.Same(panel.Results[0], menuItem.CommandParameter);
+
+            list.SelectedItems.Add(panel.Results[1].HeaderRow);
+            var header = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromItem(panel.Results[1].HeaderRow));
+            view.PrepareResultSetCopy(header);
+            Assert.True(menuItem.IsEnabled);
+            await panel.CopyCurrentResultSetCommand.ExecuteAsync(menuItem.CommandParameter);
+            Assert.Equal($"ten{Environment.NewLine}twenty", clipboard.Writes.Last());
+            Assert.Equal(2, list.SelectedItems.Count);
+
+            var original = menuItem.CommandParameter;
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
+            Assert.False(panel.CopyCurrentResultSetCommand.CanExecute(original));
+            await panel.CopyCurrentResultSetCommand.ExecuteAsync(original);
+            Assert.Equal(2, clipboard.Writes.Count);
+
+            panel.ClearResultsCommand.Execute(null);
+            Assert.False(button.IsEnabled);
+            Assert.False(menuItem.Command.CanExecute(menuItem.CommandParameter));
+            Assert.Equal(2, clipboard.Writes.Count);
+        });
+
+    [Theory]
+    [InlineData("rotation")]
+    [InlineData("rotation between batches")]
+    [InlineData("clear")]
+    [InlineData("shutdown")]
+    [InlineData("complete")]
+    [InlineData("decline")]
+    [InlineData("shutdown during warning")]
+    public Task CopySearchResults_ValidatesSourceAfterPendingRead(string action)
+        => RunSearchTestAsync(async () =>
+        {
+            const string path = @"C:\logs\copy.log";
+            var reader = new AutomaticViewportTests.ControlledReader();
+            var result = CreateGenerationAwareSearchResult(path, 1, "Line 1", reader.Generation);
+            var full = new string('x', 12_000) + " match";
+            var rotatesBetweenBatches = action == "rotation between batches";
+            var shutsDownDuringWarning = action == "shutdown during warning";
+            reader.Append(full);
+            if (rotatesBetweenBatches)
+                reader.Append("skip");
+            reader.Append(full);
+            foreach (var number in new[] { 201, rotatesBetweenBatches ? 203 : 202 })
+            {
+                result.Hits.Add(new SearchHit
+                {
+                    LineNumber = number,
+                    LineText = "... match",
+                    LineTextTruncated = true,
+                    FullLineLength = action == "decline" || shutsDownDuringWarning ? 25_000_000 : full.Length,
+                    FullLineHashCode = full.GetHashCode(StringComparison.Ordinal)
+                });
+            }
+            var search = new RecordingSearchService { NextResults = [result] };
+            var messages = new StubMessageBoxService();
+            var main = TestMainViewModelFactory.Create(new StubLogFileRepository(), new StubLogGroupRepository(),
+                new StubSettingsRepository(), reader, search, new StubFileTailService(), new FileEncodingDetectionService(),
+                messageBoxService: messages);
+            _createdViewModels.Add(main);
+            await main.InitializeAsync();
+            await main.OpenFilePathAsync(path);
+            var clipboard = new RecordingClipboard();
+            var warnings = new List<SearchWarning>();
+            SearchPanelViewModel? activePanel = null;
+            Task? shutdownDuringWarning = null;
+            bool? shutdownCompletedDuringWarning = null;
+            using var panel = new SearchPanelViewModel(search, main, uiDispatcher: TestUiDispatcher.Current, clipboard: clipboard,
+                confirmWarning: (warning, _) =>
+                {
+                    warnings.Add(warning);
+                    if (shutsDownDuringWarning)
+                    {
+                        activePanel!.BeginShutdown();
+                        shutdownDuringWarning = activePanel.ShutdownTask;
+                        shutdownCompletedDuringWarning = shutdownDuringWarning.IsCompleted;
+                    }
+                    return false;
+                })
+            {
+                Query = "match"
+            };
+            activePanel = panel;
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
+            var file = Assert.Single(panel.Results);
+            reader.ReadRequests.Clear();
+            if (shutsDownDuringWarning)
+            {
+                panel.CancelSearchCommand.Execute(null);
+                await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
+                var copyWithWarning = panel.CopyAllResultsCommand.ExecuteAsync(null);
+                await WpfTestHost.DrainOwnedWorkAsync(copyWithWarning);
+                await WpfTestHost.DrainOwnedWorkAsync(shutdownDuringWarning ?? Task.CompletedTask);
+                Assert.Single(warnings);
+                Assert.False(shutdownCompletedDuringWarning);
+                Assert.Empty(reader.ReadRequests);
+                Assert.Empty(clipboard.Writes);
+                return;
+            }
+
+            if (action == "decline")
+            {
+                await panel.CopyAllResultsCommand.ExecuteAsync(null);
+                await panel.CopyCurrentResultSetCommand.ExecuteAsync(file);
+                await panel.CopySelectedResultsAsync([file.GetHitRow(1)]);
+                Assert.Equal(3, warnings.Count);
+                Assert.Contains("memory", warnings[0].Message);
+                Assert.Contains("memory", warnings[1].Message);
+                Assert.DoesNotContain("memory", warnings[2].Message);
+                Assert.Empty(reader.ReadRequests);
+                Assert.Empty(clipboard.Writes);
+                Assert.True(panel.CopyAllResultsCommand.CanExecute(null));
+                return;
+            }
+
+            var blocked = reader.BlockNextRead();
+            var copy = panel.CopyCurrentResultSetCommand.ExecuteAsync(file);
+            try
+            {
+                await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("Copying results…", panel.ResultsHeaderText);
+                Assert.False(panel.CopyAllResultsCommand.CanExecute(null));
+                Assert.Equal((200, rotatesBetweenBatches ? 1 : 2), Assert.Single(reader.ReadRequests));
+                switch (action)
+                {
+                    case "rotation between batches":
+                        var session = main.SelectedTab!.ActiveSession;
+                        var acquire = session.DebugLineIndexLock.WaitAsync(TimeSpan.FromSeconds(5));
+                        var waitedForRead = !acquire.IsCompleted;
+                        blocked.Release.TrySetResult();
+                        Assert.True(await acquire);
+                        try
+                        {
+                            Assert.True(waitedForRead);
+                            session.DebugLineIndex!.GenerationToken = FileGenerationToken.Create(2, 2);
+                        }
+                        finally
+                        {
+                            session.DebugLineIndexLock.Release();
+                        }
+                        break;
+                    case "rotation":
+                        main.SelectedTab!.ActiveSession.DebugLineIndex!.GenerationToken = FileGenerationToken.Create(2, 2);
+                        break;
+                    case "clear":
+                        panel.ClearResultsCommand.Execute(null);
+                        break;
+                    case "shutdown":
+                        panel.BeginShutdown();
+                        break;
+                    case "complete":
+                        file.AddHits([new SearchHit { LineNumber = 203, LineText = "later" }]);
+                        break;
+                }
+            }
+            finally
+            {
+                blocked.Release.TrySetResult();
+                await WpfTestHost.DrainOwnedWorkAsync(copy);
+            }
+
+            Assert.NotEqual("Copying results…", panel.ResultsHeaderText);
+            if (action == "complete")
+                Assert.Equal(string.Join(Environment.NewLine, "Line 1", full, full), Assert.Single(clipboard.Writes));
+            else
+                Assert.Empty(clipboard.Writes);
+            if (rotatesBetweenBatches)
+                Assert.Single(reader.ReadRequests);
+            Assert.Equal(action.StartsWith("rotation", StringComparison.Ordinal) ? "Copy Search Results Failed" : null, messages.LastCaption);
+        });
+
+    [Theory]
+    [InlineData(FileEncoding.Utf8, false)]
+    [InlineData(FileEncoding.Utf8, true)]
+    [InlineData(FileEncoding.Utf16, false)]
+    public Task CopySearchResults_RecoversUnchangedFullLinesAndRejectsEdits(FileEncoding fileEncoding, bool hasUtf8Bom)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("WeezTailCopy-");
+            try
+            {
+                using var paths = AppPaths.BeginTestScope(rootPath: root.FullName);
+                var path = Path.Combine(root.FullName, "copy.log");
+                var first = new string('漢', 10_000) + " match";
+                var second = "match " + new string('é', 12_000);
+                var contents = string.Join(Environment.NewLine, "skip", "match short", first, second);
+                var encoding = EncodingHelper.GetEncoding(hasUtf8Bom ? FileEncoding.Utf8Bom : fileEncoding);
+                await File.WriteAllTextAsync(path, contents, encoding);
+                var messages = new StubMessageBoxService();
+                var search = new SearchService();
+                var reader = new CopyReadTrackingReader();
+                var main = TestMainViewModelFactory.Create(new StubLogFileRepository(), new StubLogGroupRepository(),
+                    new StubSettingsRepository(), reader, search, new StubFileTailService(),
+                    new FileEncodingDetectionService(), messageBoxService: messages);
+                try
+                {
+                    await main.InitializeAsync();
+                    await main.OpenFilePathAsync(path);
+                    var tab = Assert.Single(main.Tabs);
+                    tab.Encoding = fileEncoding;
+                    await WaitForConditionAsync(() => tab.IsIndexReady || tab.HasLoadError);
+                    Assert.False(tab.HasLoadError, tab.ActiveSession.LastErrorMessage);
+                    Assert.Equal(fileEncoding, tab.EffectiveEncoding);
+                    var clipboard = new RecordingClipboard();
+                    using var panel = new SearchPanelViewModel(search, main, uiDispatcher: TestUiDispatcher.Current, clipboard: clipboard)
+                    {
+                        Query = "match"
+                    };
+                    await panel.ExecuteSearchCommand.ExecuteAsync(null);
+                    var file = Assert.Single(panel.Results);
+                    Assert.Equal(3, file.HitCount);
+                    Assert.Equal(first.Length, file.CaptureHitsForCopy()[1].FullLineLength);
+                    Assert.True(file.GetHitRow(1).Hit.LineText.Length < first.Length);
+                    file.IsExpanded = false;
+                    reader.ReadRequests.Clear();
+                    await panel.CopyAllResultsCommand.ExecuteAsync(null);
+                    var expected = string.Join(Environment.NewLine, "match short", first, second);
+                    Assert.Null(messages.LastMessage);
+                    Assert.Contains((2, 2), reader.ReadRequests);
+                    Assert.Equal(expected, Assert.Single(clipboard.Writes));
+                    await panel.CopyCurrentResultSetCommand.ExecuteAsync(file);
+                    Assert.Equal(expected, clipboard.Writes.Last());
+                    Assert.False(file.HasMaterializedHits);
+
+                    file.IsExpanded = true;
+                    var list = new ListBox { DataContext = panel, ItemsSource = panel.VisibleRows, SelectionMode = SelectionMode.Extended };
+                    list.SelectedItems.Add(file.GetHitRow(2));
+                    list.SelectedItems.Add(file.GetHitRow(1));
+                    await SearchWorkspaceView.CopySelectedHitsAsync(list)!;
+                    Assert.Equal($"{first}{Environment.NewLine}{second}", clipboard.Writes.Last());
+                    Assert.Equal(3, clipboard.Writes.Count);
+
+                    await File.WriteAllTextAsync(path, contents.Replace(first, "字" + first[1..]), encoding);
+                    await panel.CopyAllResultsCommand.ExecuteAsync(null);
+                    Assert.Equal("Copy Search Results Failed", messages.LastCaption);
+                    Assert.Equal(3, clipboard.Writes.Count);
+
+                    var session = tab.ActiveSession;
+                    var index = session.DebugLineIndex!;
+                    var oldSize = index.FileSize;
+                    var version = session.SearchContentVersion;
+                    var generation = session.CurrentGenerationToken;
+                    var suffix = new string('z', 1024 * 1024);
+                    await File.AppendAllTextAsync(path, suffix, encoding);
+                    await session.UpdateLineIndexAsync(default);
+                    Assert.Same(index, session.DebugLineIndex);
+                    Assert.Equal(version, session.SearchContentVersion);
+                    Assert.Equal(generation, session.CurrentGenerationToken);
+                    Assert.Equal(oldSize + encoding.GetByteCount(suffix), index.FileSize);
+
+                    reader.ReadRequests.Clear();
+                    clipboard.SetText("previous clipboard text");
+                    await panel.CopySelectedResultsAsync([file.GetHitRow(2)]);
+                    Assert.DoesNotContain((3, 1), reader.ReadRequests);
+                    Assert.Equal(4, clipboard.Writes.Count);
+                    Assert.Equal("previous clipboard text", clipboard.Writes.Last());
+                }
+                finally
+                {
+                    main.Dispose();
+                    await WpfTestHost.DrainOwnedWorkAsync(main.ShutdownTask);
+                }
+            }
+            finally
+            {
+                root.Delete(recursive: true);
+            }
+        });
 
     [Fact]
     public async Task ExecuteSearch_CappedResult_ShowsCapStatus()
@@ -4395,6 +4737,114 @@ public partial class SearchPanelViewModelTests : IDisposable
         });
     }
 
+    [Theory]
+    [InlineData(0, null, 4)]
+    [InlineData(3, 3, 3)]
+    public Task ExecuteSearch_ConfiguredLimitAppliesToDiskAndMonitoring(int setting, int? limit, int expectedHits)
+        => RunSearchTestAsync(async () =>
+        {
+            const string path = @"C:\logs\a.log";
+            var repo = new StubSettingsRepository { Settings = new AppSettings { MaxSearchResultsPerFile = setting } };
+            var snapshot = CreateSearchResult(path, 1, "error");
+            snapshot.EvaluatedThroughLine = 1;
+            var search = new RecordingSearchService
+            {
+                NextResults = [snapshot],
+                SearchFileRangeAsyncHandler = (file, _, _, _, _) => Task.FromResult(new SearchResult
+                {
+                    FilePath = file,
+                    Hits = Enumerable.Range(2, 3).Select(i => new SearchHit { LineNumber = i, LineText = "error" }).ToList()
+                })
+            };
+            var main = CreateMainViewModel(new StubLogFileRepository(), new StubLogGroupRepository(), repo, search,
+                new RecordingLogReaderService(Enumerable.Repeat("error", 4)));
+            await main.InitializeAsync();
+            await main.OpenFilePathAsync(path);
+            main.SelectedTab!.TotalLines = 1;
+            var panel = main.SearchPanel;
+            panel.Query = "error";
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
+            Assert.Equal(limit, search.LastRequest!.MaxHitsPerFile);
+            panel.ToggleMonitoringNewMatchesCommand.Execute(null);
+            main.SelectedTab.TotalLines = 4;
+            await WaitForConditionAsync(() => panel.Results.Single().HitCount == expectedHits);
+            Assert.Equal(limit - 1, Assert.Single(search.SearchFileRangeRequests).MaxHitsPerFile);
+            Assert.Equal(limit.HasValue, panel.ResultsHeaderText.Contains("Results capped", StringComparison.Ordinal));
+        });
+
+    [Fact]
+    public Task MonitoringNewMatches_RestartDoesNotSpendTheRemainingBudgetOnRetainedHits()
+        => RunSearchTestAsync(async () =>
+        {
+            const string path = @"C:\logs\a.log";
+            var repo = new StubSettingsRepository { Settings = new AppSettings { MaxSearchResultsPerFile = 3 } };
+            var snapshot = CreateSearchResult(path, 1, "error");
+            snapshot.EvaluatedThroughLine = 1;
+            var rangeSearch = new SearchService();
+            var search = new RecordingSearchService
+            {
+                NextResults = [snapshot],
+                SearchFileRangeAsyncHandler = rangeSearch.SearchFileRangeAsync
+            };
+            var main = CreateMainViewModel(new StubLogFileRepository(), new StubLogGroupRepository(), repo, search,
+                new RecordingLogReaderService(Enumerable.Repeat("error", 3)));
+            await main.InitializeAsync();
+            await main.OpenFilePathAsync(path);
+            var tab = main.SelectedTab!;
+            tab.TotalLines = 1;
+            var panel = main.SearchPanel;
+            panel.Query = "error";
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
+
+            panel.ToggleMonitoringNewMatchesCommand.Execute(null);
+            tab.TotalLines = 2;
+            await WaitForConditionAsync(() => panel.Results.Single().HitCount == 2);
+            panel.StopMonitoringNewMatchesCommand.Execute(null);
+
+            tab.TotalLines = 3;
+            panel.ToggleMonitoringNewMatchesCommand.Execute(null);
+            await WaitForConditionAsync(() => panel.ResultsHeaderText.Contains("Results capped", StringComparison.Ordinal));
+            Assert.Equal(new long[] { 1, 2, 3 }, panel.Results.Single().CaptureHitsForCopy().Select(hit => hit.LineNumber));
+            Assert.Equal(new long?[] { 2, 3 }, search.SearchFileRangeRequests.Select(request => request.StartLineNumber));
+        });
+
+    [Fact]
+    public Task MonitoringNewMatches_RestartWithHigherLimitRecoversFirstOmittedMatch()
+        => RunSearchTestAsync(async () =>
+        {
+            const string path = @"C:\logs\a.log";
+            var repo = new StubSettingsRepository { Settings = new AppSettings { MaxSearchResultsPerFile = 2 } };
+            var snapshot = CreateSearchResult(path, 1, "error");
+            snapshot.EvaluatedThroughLine = 1;
+            var rangeSearch = new SearchService();
+            var search = new RecordingSearchService
+            {
+                NextResults = [snapshot],
+                SearchFileRangeAsyncHandler = rangeSearch.SearchFileRangeAsync
+            };
+            var main = CreateMainViewModel(new StubLogFileRepository(), new StubLogGroupRepository(), repo, search,
+                new RecordingLogReaderService(["error", "error", "normal", "error", "error"]));
+            await main.InitializeAsync();
+            await main.OpenFilePathAsync(path);
+            var tab = main.SelectedTab!;
+            tab.TotalLines = 1;
+            var panel = main.SearchPanel;
+            panel.Query = "error";
+            await panel.ExecuteSearchCommand.ExecuteAsync(null);
+
+            panel.ToggleMonitoringNewMatchesCommand.Execute(null);
+            tab.TotalLines = 5;
+            await WaitForConditionAsync(() => panel.ResultsHeaderText.Contains("Results capped", StringComparison.Ordinal));
+            Assert.Equal(new long[] { 1, 2 }, panel.Results.Single().CaptureHitsForCopy().Select(hit => hit.LineNumber));
+            panel.StopMonitoringNewMatchesCommand.Execute(null);
+
+            repo.Settings.MaxSearchResultsPerFile = 5;
+            panel.ToggleMonitoringNewMatchesCommand.Execute(null);
+            await WaitForConditionAsync(() => panel.Results.Single().HitCount == 4);
+            Assert.Equal(new long[] { 1, 2, 4, 5 }, panel.Results.Single().CaptureHitsForCopy().Select(hit => hit.LineNumber));
+            Assert.Equal(new long?[] { 2, 4 }, search.SearchFileRangeRequests.Select(request => request.StartLineNumber));
+        });
+
     [Fact]
     public async Task ExecuteSearch_TailMode_EnforcesHitCapAcrossChunks()
     {
@@ -4969,7 +5419,7 @@ public partial class SearchPanelViewModelTests : IDisposable
                 panel.Results[0].Hits.Select(hit => hit.LineNumber).SequenceEqual(new long[] { 5, 11, 12, 13 }));
 
             Assert.Contains(search.SearchFileRequests, request =>
-                request.StartLineNumber == 11 && request.EndLineNumber == 13);
+                request.StartLineNumber == 13 && request.EndLineNumber == 13);
         });
     }
 

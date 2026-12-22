@@ -2,6 +2,14 @@ namespace LogReader.Core.Models;
 
 public class AppSettings
 {
+    public const int DefaultMaxSearchResultsPerFile = 10_000;
+
+    public int MaxSearchResultsPerFile
+    {
+        get;
+        set => field = value < 0 ? DefaultMaxSearchResultsPerFile : value;
+    } = DefaultMaxSearchResultsPerFile;
+
     public McpContinuationLimits? McpContinuationLimits { get; set; }
     public string? DefaultOpenDirectory { get; set; }
     public string LogFontFamily { get; set; } = "Consolas";

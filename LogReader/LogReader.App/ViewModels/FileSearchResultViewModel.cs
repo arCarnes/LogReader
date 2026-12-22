@@ -30,7 +30,7 @@ public partial class FileSearchResultViewModel : ObservableObject
     public string FileName => System.IO.Path.GetFileName(FilePath);
     public bool IsGenerationStale => GenerationEvidence.Correlation == FileGenerationCorrelation.Stale;
     public string GenerationStatusToolTip => IsGenerationStale
-        ? "This result was captured before the file changed. Copy uses the captured text; navigation uses the previous line number and may open unrelated content."
+        ? "This result was captured before the file changed. Copy uses captured text and cannot recover shortened lines from a changed file. Navigation uses the previous line number and may open unrelated content."
         : string.Empty;
     public string HeaderAccessibleName => IsGenerationStale
         ? $"{FileName}, {HitCount} results, stale because the file changed"
@@ -109,6 +109,13 @@ public partial class FileSearchResultViewModel : ObservableObject
     {
         Error = string.IsNullOrWhiteSpace(error) ? null : error;
     }
+
+    // The copy worker only reads line text and coordinates. Tail merges can update match spans.
+    internal SearchHit[] CaptureHitsForCopy()
+        => _orderedHits.Select(entry => entry.Hit).ToArray();
+
+    internal SearchHit GetHitForCopy(SearchHitViewModel hit)
+        => _hitEntriesByKey[new SearchHitKey(hit.LineNumber, hit.LineText)].Hit;
 
     internal FileSearchResultState CaptureState()
     {
@@ -265,6 +272,9 @@ public partial class FileSearchResultViewModel : ObservableObject
         {
             LineNumber = hit.LineNumber,
             LineText = hit.LineText,
+            LineTextTruncated = hit.LineTextTruncated,
+            FullLineLength = hit.FullLineLength,
+            FullLineHashCode = hit.FullLineHashCode,
             MatchStart = hit.MatchStart,
             MatchLength = hit.MatchLength,
             OriginalMatchStart = hit.OriginalMatchStart,
