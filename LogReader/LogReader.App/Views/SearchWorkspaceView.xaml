@@ -504,7 +504,7 @@
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0"
-                                       Text="{Binding Hit.LineNumber, StringFormat='L{0}: '}"
+                                       Text="{Binding Hit.PositionLabel}"
                                        FontFamily="{DynamicResource LogFontFamilyResource}"
                                        FontSize="{DynamicResource LogViewportFontSizeResource}"
                                        Foreground="{DynamicResource AppInfoTextBrush}"/>

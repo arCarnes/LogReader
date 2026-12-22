@@ -62,6 +62,8 @@ read_log_lines requires fileId. anchor defaults to start, offset to 0, and omitt
 
 This returns the last 100 physical lines chronologically, including untimestamped stack traces. anchor=start, offset=0 begins at line 1. An end-relative offset skips newest lines before selecting the preceding count lines. Out-of-range reads return an empty successful range. actualStartLine and actualEndLine identify emitted bounds. Each call is an independent bounded snapshot, with no filter or polling state. It never follows updates.
 
+`totalLineCount` is exact. A cold read may scan the full captured file, including for `anchor=end`, and large or slow files may reach the existing timeout. Follow-up reads can reuse the verified count while the file session is retained. Compatible appends are counted incrementally.
+
 ## Observe only when requested
 
 start_log_monitor captures current ends without scanning history. Targets can cover one file, a dashboard, or a folder; at most 100 physical files are admitted. Poll using the returned continuation, then stop using stop_log_monitor and the current cursor. observeForMilliseconds can bound the observation period; polls return promptly rather than waiting for that period. This is caller polling, not a background push service.

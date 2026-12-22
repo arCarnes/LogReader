@@ -4,6 +4,7 @@ using System.Text;
 using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
+using LogReader.Core.Tests.UncPerformance;
 using LogReader.Infrastructure.Services;
 
 public sealed class InteractiveLogReaderTests : IDisposable
@@ -15,6 +16,18 @@ public sealed class InteractiveLogReaderTests : IDisposable
     {
         Directory.CreateDirectory(_root);
         _scope = AppPaths.BeginTestScope(rootPath: _root, localCacheDirectory: Path.Combine(_root, "Cache"));
+    }
+
+    [Fact]
+    public async Task LegacyBuildersAgreeWithGeneratedRowBoundariesAndText()
+    {
+        foreach (var fixture in ByteFramingFixtures.Create())
+        {
+            var path = Path.Combine(_root, fixture.Name + ".log");
+            await File.WriteAllBytesAsync(path, fixture.Bytes);
+            var differences = await ByteFramingBaseline.CompareAsync(path, fixture, default);
+            Assert.True(differences.Length == 0, fixture.Name + ": " + string.Join(", ", differences.Select(difference => difference.ToString())));
+        }
     }
 
     [Theory]

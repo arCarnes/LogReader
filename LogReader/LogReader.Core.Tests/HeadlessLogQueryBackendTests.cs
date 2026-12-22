@@ -2787,7 +2787,8 @@ public sealed partial class HeadlessLogQueryBackendTests : IAsyncLifetime
         Func<DateTimeOffset>? now = null,
         TimeZoneInfo? localTimeZone = null,
         IConfiguredLogCatalogReader? catalogReader = null,
-        Func<long>? scanTimestamp = null)
+        Func<long>? scanTimestamp = null,
+        bool useSparseExactReads = false)
     {
         var reader = new ChunkedLogReaderService();
         var encoding = encodingDetection ?? new FileEncodingDetectionService();
@@ -2806,7 +2807,8 @@ public sealed partial class HeadlessLogQueryBackendTests : IAsyncLifetime
             pathExists,
             now,
             localTimeZone,
-            scanTimestamp);
+            scanTimestamp,
+            useSparseExactReads);
     }
 
     private sealed class CountingEncodingDetectionService(FileEncoding detectedEncoding) : IEncodingDetectionService

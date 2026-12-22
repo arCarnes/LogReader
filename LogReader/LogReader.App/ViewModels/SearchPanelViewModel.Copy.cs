@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.Input;
 using LogReader.App.Services;
 using LogReader.Core;
 using LogReader.Core.Models;
+using LogReader.Infrastructure.Services;
 
 public partial class SearchPanelViewModel
 {
@@ -183,16 +184,71 @@ public partial class SearchPanelViewModel
 
             if (file.Session is { } session)
             {
-                if (session.HasNoLineIndex)
-                    await session.WaitForInteractiveLoadAsync(ct).ConfigureAwait(false);
-
-                await RestoreFullLinesAsync(file, session, lines, offset, ct).ConfigureAwait(false);
+                if (session.UsesByteNavigation)
+                    await RestoreFullByteLinesAsync(file, session, lines, offset, ct).ConfigureAwait(false);
+                else
+                {
+                    if (session.HasNoLineIndex)
+                        await session.WaitForInteractiveLoadAsync(ct).ConfigureAwait(false);
+                    await RestoreFullLinesAsync(file, session, lines, offset, ct).ConfigureAwait(false);
+                }
             }
             offset += file.Hits.Length;
         }
 
         ct.ThrowIfCancellationRequested();
         return string.Join(Environment.NewLine, lines);
+    }
+
+    private static async Task RestoreFullByteLinesAsync(CopySource file, FileSession session, string[] lines, int offset, CancellationToken ct)
+    {
+        for (var i = 0; i < file.Hits.Length;)
+        {
+            var hit = file.Hits[i];
+            if (!hit.LineTextTruncated)
+            {
+                i++;
+                continue;
+            }
+            if (!file.Generation.IsKnown || hit.SourceBounds is not { } bounds)
+                throw CopySourceUnavailable();
+
+            var count = 1;
+            var characters = GetCapturedLineLength(hit);
+            var end = bounds.NextStart;
+            while (count < CopyBatchMaxLines && i + count < file.Hits.Length &&
+                file.Hits[i + count] is { LineTextTruncated: true, SourceBounds: { IsTerminated: true } next } nextHit && next.Start == end)
+            {
+                var length = checked(GetCapturedLineLength(nextHit) + Environment.NewLine.Length);
+                if (length > CopyBatchMaxCharacters - characters)
+                    break;
+                characters += length;
+                end = next.NextStart;
+                count++;
+            }
+
+            var restored = await session.ReadByteSourceAsync(async (source, token) =>
+            {
+                if (source.Snapshot.Generation != file.Generation || source.Snapshot.Encoding != file.Encoding ||
+                    session.SearchContentVersion != file.SearchContentVersion)
+                    throw CopySourceUnavailable();
+                if (count == 1)
+                    return new[] { await ByteLogContentReader.ReadExactLineAsync(source, bounds, characters, token).ConfigureAwait(false) };
+
+                var text = await ByteLogContentReader.ReadSelectionAsync(source, [(bounds.Start, end)], characters, token)
+                    .ConfigureAwait(false);
+                return text.Split(Environment.NewLine, StringSplitOptions.None);
+            }, ct).ConfigureAwait(false);
+            if (restored.Length != count)
+                throw CopySourceUnavailable();
+            for (var j = 0; j < count; j++)
+            {
+                if (!LogViewportService.MatchesSearchHit(restored[j], file.Hits[i + j]))
+                    throw CopySourceUnavailable();
+                lines[offset + i + j] = restored[j];
+            }
+            i += count;
+        }
     }
 
     private static async Task RestoreFullLinesAsync(CopySource file, FileSession session,

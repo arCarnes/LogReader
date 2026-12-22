@@ -270,9 +270,9 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
     public int ScrollBarValue => ScrollPosition;
 
-    public int ScrollBarMaximum => MaxScrollPosition;
+    public int ScrollBarMaximum => UsesByteNavigation ? LogViewportService.ByteScrollMaximum : MaxScrollPosition;
 
-    public int ScrollBarViewportSize => ViewportLineCount;
+    public int ScrollBarViewportSize => UsesByteNavigation ? 0 : ViewportLineCount;
 
     internal int SearchContentVersion => _session.SearchContentVersion;
 
@@ -313,14 +313,15 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
         ResetHorizontalContentMinWidth();
         var session = _session;
-        var canReuseWarmSession = !HasLoadError && !IsLoading && !HasNoLineIndex;
+        var canReuseWarmSession = !HasLoadError && !IsLoading && session.HasReadableFile;
         if (canReuseWarmSession)
         {
             await session.ResumeTailingWithCatchUpAsync(WarmSessionResumePollingMs);
         }
         else
         {
-            await SetStatusTextAsync(Encoding == FileEncoding.Auto ? "Detecting encoding..." : "Building index...").ConfigureAwait(false);
+            await SetStatusTextAsync(UsesByteNavigation ? "Opening log…" :
+                Encoding == FileEncoding.Auto ? "Detecting encoding..." : "Building index...").ConfigureAwait(false);
             if (!IsAdHocScope || _interactiveContent)
                 await session.EnsureInteractiveLoadAsync();
             else
@@ -334,6 +335,22 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         {
             if (!string.IsNullOrWhiteSpace(_session.LastErrorMessage))
                 await SetStatusTextAsync($"Error: {_session.LastErrorMessage}").ConfigureAwait(false);
+            return;
+        }
+
+        if (session.UsesByteNavigation)
+        {
+            await InvokeOnUiAsync(async () =>
+            {
+                if (_openingByteViewport is { } opening)
+                {
+                    await opening;
+                    if (ReferenceEquals(_openingByteViewport, opening))
+                        _openingByteViewport = null;
+                }
+                if (!ShowViewportContent)
+                    await RefreshVisibleByteViewportAsync();
+            }).ConfigureAwait(false);
             return;
         }
 
@@ -374,6 +391,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 RequestedEncoding = saved.RequestedEncoding,
                 IsPinned = IsPinned,
                 ViewportStartLine = saved.ViewportStartLine,
+                ByteAnchor = saved.ByteAnchor,
                 NavigateToLineNumber = saved.NavigateToLineNumber,
                 FilterSnapshot = saved.FilterSnapshot
             };
@@ -384,6 +402,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             RequestedEncoding = Encoding,
             IsPinned = IsPinned,
             ViewportStartLine = ViewportStartLine,
+            ByteAnchor = UsesByteNavigation ? CaptureByteAnchor() : null,
             NavigateToLineNumber = NavigateToLineNumber,
             FilterSnapshot = _filterSession.CaptureSnapshot()
         };
@@ -395,6 +414,20 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     internal async Task RestoreRecentStateAsync(RecentTabState state, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(state);
+
+        if (UsesByteNavigation)
+        {
+            if (state.FilterSnapshot != null && !await RestoreFilterSnapshotAsync(state.FilterSnapshot, ct))
+                return;
+            await InvokeOnUiAsync(async () =>
+            {
+                ct.ThrowIfCancellationRequested();
+                _pendingByteAnchor = state.ByteAnchor;
+                SetNavigateTargetLine(state.NavigateToLineNumber);
+                await RefreshVisibleByteViewportAsync(ct);
+            });
+            return;
+        }
 
         if (state.FilterSnapshot != null)
             await TryCommitFilterSnapshotAsync(state.FilterSnapshot, ct);
@@ -456,13 +489,17 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         if (IsShutdownOrDisposed || AutoScrollEnabled)
             return Task.CompletedTask;
 
+        if (UsesByteNavigation)
+            return _viewportService.SeekByteFractionAsync(startLine);
+
         var clampedStartLine = Math.Max(0, Math.Min(MaxScrollPosition, startLine));
         ScrollPosition = clampedStartLine;
         return QueueScrollPositionRefresh(clampedStartLine);
     }
 
     internal Task RequestScrollBy(int lineDelta)
-        => RequestScrollTo(ScrollPosition + lineDelta);
+        => UsesByteNavigation ? AutoScrollEnabled ? Task.CompletedTask : _viewportService.StepByteRowsAsync(lineDelta)
+            : RequestScrollTo(ScrollPosition + lineDelta);
 
     private Task QueueScrollPositionRefresh(int startLine)
     {
@@ -591,6 +628,11 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     private async Task JumpToTop()
     {
         CancelQueuedScrollPositionRefresh();
+        if (UsesByteNavigation)
+        {
+            await _viewportService.JumpToByteBoundaryAsync(end: false);
+            return;
+        }
         if (await _viewportService.JumpToTopAsync())
             SetNavigateTargetLine(VisibleLines.FirstOrDefault()?.LineNumber ?? (IsFilterActive ? -1 : 1));
     }
@@ -599,6 +641,11 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     private async Task JumpToBottom()
     {
         CancelQueuedScrollPositionRefresh();
+        if (UsesByteNavigation)
+        {
+            await _viewportService.JumpToByteBoundaryAsync(end: true);
+            return;
+        }
         if (await _viewportService.JumpToBottomAsync())
             SetNavigateTargetLine(VisibleLines.LastOrDefault()?.LineNumber ?? (IsFilterActive ? -1 : TotalLines));
     }
@@ -612,7 +659,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         if (!CanNavigateIndexedContent)
             return Task.CompletedTask;
         CancelQueuedScrollPositionRefresh();
-        return _viewportService.NavigateToLineAsync(lineNumber);
+        return UsesByteNavigation ? _viewportService.NavigateToByteLineAsync(lineNumber) :
+            _viewportService.NavigateToLineAsync(lineNumber);
     }
 
     internal void CancelPendingLineNavigation() => _viewportService.CancelPendingNavigation();
@@ -644,7 +692,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 clearedFilter = true;
             }
 
-            shouldReload = !_session.HasNoLineIndex || _session.IsLoading || _encodingReloadPreviewLease != null ||
+            shouldReload = _session.HasReadableFile || _session.IsLoading || _encodingReloadPreviewLease != null ||
                 (IsAdHocScope && _interactiveContent && _session.HasLoadError);
             var skipInitialEncodingResolution = shouldReload && value == FileEncoding.Auto;
             EncodingHelper.EncodingDecision? pendingAutoEncodingDecision = skipInitialEncodingResolution
@@ -654,7 +702,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                     _lastResolvedAutoEncodingStatusText)
                 : null;
             RebindSession(value, skipInitialEncodingResolution, raiseSessionSnapshot: !shouldReload, pendingAutoEncodingDecision);
-            if (shouldReload && IsAdHocScope && _interactiveContent)
+            if (shouldReload && !UsesByteNavigation && IsAdHocScope && _interactiveContent)
             {
                 previewLease = _sessionLease;
                 BeginEncodingReloadPreview(previewLease);
@@ -680,7 +728,10 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         if (!shouldReload)
             return;
 
-        await ReloadSessionAfterEncodingChangeAsync(previewLease);
+        if (UsesByteNavigation)
+            await LoadAsync();
+        else
+            await ReloadSessionAfterEncodingChangeAsync(previewLease);
     }
 
     public void OnBecameVisible()
@@ -765,6 +816,12 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             if (IsShutdownOrDisposed || !IsVisible)
                 return;
 
+            if (UsesByteNavigation)
+            {
+                await RefreshVisibleByteViewportAsync();
+                return;
+            }
+
             _viewportRefreshPending = true;
             var visibilityRevision = _visibilityRevision;
             var refreshRevision = ++_deferredViewportRefreshRevision;
@@ -829,6 +886,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        if (UsesByteNavigation)
+            return await TryCommitByteFilterSnapshotAsync(snapshot, ct).ConfigureAwait(false);
 
         var committed = false;
         var mutated = false;
@@ -917,6 +976,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     internal bool IsFilterSnapshotCompatible(LogFilterSession.FilterSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        if (UsesByteNavigation)
+            return IsByteFilterSnapshotCompatible(snapshot);
 
         if (!IsGenerationCompatible(snapshot.GenerationEvidence) ||
             snapshot.EvaluatedEncoding != FileEncoding.Auto &&
@@ -931,7 +992,20 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
     internal async Task<bool> RestoreFilterSnapshotAsync(LogFilterSession.FilterSnapshot snapshot, CancellationToken ct = default)
     {
-        if (!await TryCommitFilterSnapshotAsync(snapshot, ct))
+        if (UsesByteNavigation)
+        {
+            var restoreVersion = Volatile.Read(ref _filterMutationVersion);
+            if (!IsByteFilterSnapshotCompatible(snapshot))
+            {
+                var rebuilt = await RebuildSavedByteFilterAsync(snapshot, ct);
+                if (rebuilt == null)
+                    return false;
+                snapshot = rebuilt;
+            }
+            if (!await TryCommitByteFilterSnapshotAsync(snapshot, ct, restoreVersion))
+                return false;
+        }
+        else if (!await TryCommitFilterSnapshotAsync(snapshot, ct))
             return false;
 
         await RefreshCommittedFilterAsync(ct);
@@ -942,6 +1016,12 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     {
         if (!IsFilterActive)
             return;
+
+        if (UsesByteNavigation)
+        {
+            await InvokeOnUiAsync(() => RefreshVisibleByteViewportAsync(ct));
+            return;
+        }
 
         ResetHorizontalContentMinWidth();
 
@@ -988,7 +1068,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         await _filterMutationGate.WaitAsync();
         try
         {
-            if (IsFilterActive)
+            if (IsFilterActive || !requireIncompatibleSnapshot && IsAwaitingByteFilter)
             {
                 if (requireIncompatibleSnapshot)
                 {
@@ -1020,6 +1100,20 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             RaiseFilterPropertiesChanged();
             if (requireIncompatibleSnapshot)
                 FilterSnapshotInvalidated?.Invoke(this, EventArgs.Empty);
+
+            if (UsesByteNavigation)
+            {
+                if (!requireIncompatibleSnapshot && IsAwaitingByteFilter)
+                {
+                    UnrestoredRecentState = null;
+                    SetDashboardContentRestoring(false);
+                    OnPropertyChanged(nameof(PreviewStatusText));
+                }
+                _pendingByteViewportOffset = _unfilteredByteOffset;
+                _unfilteredByteOffset = null;
+                await RefreshVisibleByteViewportAsync();
+                return;
+            }
 
             if (!IsVisible)
             {
@@ -1140,7 +1234,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     internal Task<bool> MoveViewportToBottomAsync()
     {
         CancelQueuedScrollPositionRefresh();
-        return _viewportService.JumpToBottomAsync();
+        return UsesByteNavigation ? _viewportService.JumpToByteBoundaryAsync(end: true) : _viewportService.JumpToBottomAsync();
     }
 
     internal async Task<bool> MoveViewportToBottomAsync(AutomaticViewportGuard automaticGuard)
@@ -1152,7 +1246,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 return;
 
             CancelQueuedScrollPositionRefresh();
-            request = _viewportService.MoveAutomaticallyToBottomAsync(automaticGuard);
+            request = UsesByteNavigation ? _viewportService.JumpToByteBoundaryAsync(end: true) :
+                _viewportService.MoveAutomaticallyToBottomAsync(automaticGuard);
         }).ConfigureAwait(false);
         return request != null && await request.ConfigureAwait(false);
     }
@@ -1207,7 +1302,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             {
                 var current = _visibleLines[previousStart + i];
                 var next = nextVisibleLines[nextStart + i];
-                if (current.LineNumber != next.LineNumber || current.Text != next.Text ||
+                if (current.LineNumber != next.LineNumber || current.Text != next.Text || current.SourceBounds != next.SourceBounds ||
+                    current.PhysicalLineNumber != next.PhysicalLineNumber ||
                     current.HighlightColor != next.HighlightColor || current.TextColor != next.TextColor)
                     return false;
             }
@@ -1423,6 +1519,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 break;
             case nameof(FileSession.TotalLines):
                 OnPropertyChanged(nameof(TotalLines));
+                OnPropertyChanged(nameof(GutterLineNumberHint));
                 OnPropertyChanged(nameof(DisplayLineCount));
                 RaiseScrollMetricsChanged();
                 break;
@@ -1440,6 +1537,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 if (!_restoringDashboardContent)
                     OnPropertyChanged(nameof(HasPreview));
                 OnPropertyChanged(nameof(ShowIndexedContent));
+                OnPropertyChanged(nameof(ShowViewportContent));
+                OnPropertyChanged(nameof(IsOpenReady));
                 OnPropertyChanged(nameof(IsWaitingForContent));
                 NotifyIndexNavigationChanged();
                 OnPropertyChanged(nameof(LoadingProgressText));
@@ -1450,11 +1549,15 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 InvalidatePreviewIfBuildChanged();
                 OnPropertyChanged(nameof(LoadingProgressText));
                 OnPropertyChanged(nameof(LoadingProgressValue));
+                if (e.PropertyName == nameof(FileSession.LoadPhase) && UsesByteNavigation && _session.LoadPhase != FileLoadPhase.Readable)
+                    NotifyByteViewportChanged();
                 break;
             case nameof(FileSession.HasLoadError):
                 if (_session.HasLoadError && !string.IsNullOrWhiteSpace(_session.LastErrorMessage))
                     SetStatusTextFromAnyThread($"Error: {_session.LastErrorMessage}");
                 OnPropertyChanged(nameof(HasLoadError));
+                OnPropertyChanged(nameof(IsOpenReady));
+                OnPropertyChanged(nameof(ShowViewportContent));
                 OnPropertyChanged(nameof(CanChangeEncoding));
                 OnPropertyChanged(nameof(HasPreview));
                 OnPropertyChanged(nameof(IsWaitingForContent));
@@ -1472,6 +1575,8 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 break;
             case nameof(FileSession.AutomaticReloadStatusText):
                 OnPropertyChanged(nameof(DisplayStatusText));
+                if (UsesByteNavigation && _session.AutomaticReloadStatusText == null)
+                    NotifyByteViewportChanged();
                 break;
             case nameof(FileSession.AutomaticReloadFailureDetail):
                 OnPropertyChanged(nameof(AutomaticReloadFailureDetail));
@@ -1489,6 +1594,14 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 OnPropertyChanged(nameof(CurrentGenerationToken));
                 ScheduleFilterCompatibilityCheck();
                 break;
+            case nameof(FileSession.ReadableSnapshot):
+                NotifyByteViewportChanged();
+                if (IsLoading && CanReadByteViewport && _openingByteViewport == null)
+                {
+                    _openingByteViewport = RefreshVisibleByteViewportAsync();
+                    ObserveBackgroundTask(_openingByteViewport);
+                }
+                break;
         }
     }
 
@@ -1500,6 +1613,9 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         OnPropertyChanged(nameof(FileSizeBytes));
         OnPropertyChanged(nameof(LastModifiedLocal));
         OnPropertyChanged(nameof(IsLoading));
+        OnPropertyChanged(nameof(IsOpenReady));
+        OnPropertyChanged(nameof(ShowViewportContent));
+        OnPropertyChanged(nameof(GutterLineNumberHint));
         OnPropertyChanged(nameof(HasLoadError));
         OnPropertyChanged(nameof(IsSuspended));
         OnPropertyChanged(nameof(IsAutomaticReloadPaused));

@@ -36,7 +36,11 @@ internal sealed class RecentTabState
 
     public int ViewportStartLine { get; init; }
 
+    public RecentByteAnchor? ByteAnchor { get; init; }
+
     public int NavigateToLineNumber { get; init; }
 
     public LogFilterSession.FilterSnapshot? FilterSnapshot { get; init; }
 }
+
+internal sealed record RecentByteAnchor(FileGenerationToken Generation, FileEncoding Encoding, ByteWindowRow Row);

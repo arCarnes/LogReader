@@ -24,6 +24,8 @@ internal sealed class AppCompositionBuilder : IAppCompositionBuilder
 
         try
         {
+            var workspace = new WorkspaceServicesFactory(fileRepo, groupRepo, logReader, tailService,
+                encodingDetectionService, WpfUiDispatcher.Instance, useByteNavigation: true);
             var mainViewModel = new MainViewModel(
                 fileRepo,
                 groupRepo,
@@ -33,6 +35,18 @@ internal sealed class AppCompositionBuilder : IAppCompositionBuilder
                 tailService,
                 encodingDetectionService,
                 enableLifecycleTimer,
+                fileDialogService: null,
+                messageBoxService: null,
+                settingsDialogService: null,
+                bulkOpenPathsDialogService: null,
+                settingsViewModelFactory: null,
+                persistedStateRecoveryCoordinator: null,
+                workspaceFactory: workspace,
+                logAppearanceService: null,
+                tabLifecycleScheduler: null,
+                fileCatalogService: null,
+                tabWorkspace: null,
+                dashboardWorkspace: null,
                 uiStateRepository: new JsonUiStateRepository());
 
             return new AppComposition(mainViewModel, tailService);

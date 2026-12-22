@@ -202,7 +202,7 @@ public partial class MainViewModel
             return;
 
         if (e.PropertyName is nameof(LogTabViewModel.IsIndexReady) or
-            nameof(LogTabViewModel.IsLoading) or nameof(LogTabViewModel.HasLoadError))
+            nameof(LogTabViewModel.IsOpenReady) or nameof(LogTabViewModel.IsLoading) or nameof(LogTabViewModel.HasLoadError))
         {
             SearchPanel.RefreshLoadFreezeState();
             FilterPanel.RefreshLoadFreezeState();
@@ -714,7 +714,7 @@ public partial class MainViewModel
                 return;
             }
 
-            if (guard == null || tab.IsShutdownOrDisposed || tab.IsLoading || tab.HasNoLineIndex)
+            if (guard == null || tab.IsShutdownOrDisposed || tab.IsLoading || !tab.HasReadableFile)
                 continue;
 
             await tab.MoveViewportToBottomAsync(guard.Value);

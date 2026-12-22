@@ -234,7 +234,7 @@ public partial class MainViewModel
 
             // Discard canceled placeholders that the rebind did not take ownership of.
             foreach (var tab in Tabs.Where(tab => tab.ScopeDashboardId == group.Id &&
-                (tab.IsShutdownOrDisposed || openDashboard && !tab.IsIndexReady && !tab.HasLoadError) &&
+                (tab.IsShutdownOrDisposed || openDashboard && !tab.IsOpenReady && !tab.HasLoadError) &&
                 !_dashboardActivation.IsOpeningDashboardMember(group.Id, tab.FilePath) &&
                 (!previousMembers.Contains(tab.FilePath) ||
                     group.MemberFiles.Any(member => SamePath(member.FilePath, tab.FilePath)))).ToArray())

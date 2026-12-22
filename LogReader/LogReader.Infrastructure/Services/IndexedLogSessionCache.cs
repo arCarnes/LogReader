@@ -7,7 +7,7 @@ using LogReader.Core.Models;
 /// Process-local, WPF-free cache for bounded line-index operations.
 /// General content search deliberately does not use this cache.
 /// </summary>
-public sealed class IndexedLogSessionCache : IIndexedLogSessionProvider
+public sealed partial class IndexedLogSessionCache : IIndexedLogSessionProvider
 {
     private static readonly TimeSpan MaximumTimerDueTime = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
 
@@ -309,8 +309,8 @@ public sealed class IndexedLogSessionCache : IIndexedLogSessionProvider
         {
             var otherOffsetCount = _entries.Values
                 .Where(entry => !ReferenceEquals(entry.Session, session))
-                .Sum(static entry => entry.Session.LineCount);
-            var available = _options.MaximumMappedLineOffsets - otherOffsetCount;
+                .Sum(static entry => entry.Session.ChargedOffsetUnits);
+            var available = _options.MaximumMappedLineOffsets - otherOffsetCount - session.SparseOffsetUnits;
             if (available < Math.Max(1, session.LineCount))
             {
                 throw new IndexedLogSessionCapacityExceededException(
@@ -463,13 +463,18 @@ public sealed class IndexedLogSessionCache : IIndexedLogSessionProvider
         public SemaphoreSlim OperationGate { get; } = new(1, 1);
 
         public LineIndex? Index { get; set; }
+        internal SparseSessionState? Sparse { get; set; }
 
         public int LineCount => Index?.LineCount ?? 0;
+        internal int SparseOffsetUnits => (Sparse?.Count.Checkpoints.RetainedBytes ?? 0) / sizeof(long);
+        internal int ChargedOffsetUnits => checked(LineCount + SparseOffsetUnits);
 
         public void Dispose()
         {
             Index?.Dispose();
             Index = null;
+            Sparse?.File.Dispose();
+            Sparse = null;
             OperationGate.Dispose();
         }
     }
@@ -535,6 +540,13 @@ public sealed class IndexedLogSessionLease : IIndexedLogSessionLease
         var cache = Volatile.Read(ref _cache) ??
             throw new ObjectDisposedException(nameof(IndexedLogSessionLease));
         return cache.RevalidateCurrentIndexAsync(_session, snapshot, ct);
+    }
+
+    internal Task<SparseExactLineResult> ReadSparseExactAsync(SparseExactLineRequest request, int maximumPerLine,
+        int maximumTotal, CancellationToken ct)
+    {
+        var cache = Volatile.Read(ref _cache) ?? throw new ObjectDisposedException(nameof(IndexedLogSessionLease));
+        return cache.ReadSparseExactAsync(_session, request, maximumPerLine, maximumTotal, ct);
     }
 
     public void Dispose()

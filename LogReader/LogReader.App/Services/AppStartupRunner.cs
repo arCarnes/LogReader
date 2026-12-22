@@ -1,6 +1,5 @@
 namespace LogReader.App.Services;
 
-using System.Diagnostics;
 using System.Windows;
 using LogReader.App.ViewModels;
 using LogReader.Core;
@@ -31,7 +30,6 @@ internal sealed class AppStartupRunner
     private readonly IStartupStorageCoordinator _storageCoordinator;
     private readonly IAppBootstrapper _bootstrapper;
     private readonly IMessageBoxService _messageBoxService;
-    private readonly Action _cleanupIndexCacheDirectory;
     private readonly Func<Exception, string> _buildStartupFailureMessage;
     private readonly IPersistedStateRecoveryCoordinator _persistedStateRecoveryCoordinator;
     private readonly IAppInstanceCoordinator _appInstanceCoordinator;
@@ -41,7 +39,6 @@ internal sealed class AppStartupRunner
         IStartupStorageCoordinator storageCoordinator,
         IAppBootstrapper bootstrapper,
         IMessageBoxService messageBoxService,
-        Action cleanupIndexCacheDirectory,
         Func<Exception, string> buildStartupFailureMessage,
         IAppInstanceCoordinator appInstanceCoordinator,
         IPersistedStateRecoveryCoordinator? persistedStateRecoveryCoordinator = null,
@@ -50,7 +47,6 @@ internal sealed class AppStartupRunner
         _storageCoordinator = storageCoordinator;
         _bootstrapper = bootstrapper;
         _messageBoxService = messageBoxService;
-        _cleanupIndexCacheDirectory = cleanupIndexCacheDirectory;
         _buildStartupFailureMessage = buildStartupFailureMessage;
         _persistedStateRecoveryCoordinator = persistedStateRecoveryCoordinator ?? new PersistedStateRecoveryCoordinator();
         _appInstanceCoordinator = appInstanceCoordinator;
@@ -112,12 +108,6 @@ internal sealed class AppStartupRunner
             return new AppStartupResult(AppStartupStatus.Failed);
         }
     }
-
-    internal Task CleanupIndexCacheAsync() => Task.Run(() =>
-    {
-        try { _cleanupIndexCacheDirectory(); }
-        catch (Exception ex) { Trace.TraceWarning("Index cache cleanup failed ({0}).", ex.GetType().Name); }
-    });
 
     internal static string BuildRecoveryMessage(
         IReadOnlyList<PersistedStateRecoveryResult> recoveries,

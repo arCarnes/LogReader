@@ -11,6 +11,8 @@ public class SearchHitViewModel
     public int? OriginalMatchStart { get; }
     public int? OriginalMatchLength { get; }
     public IReadOnlyList<SearchMatchSpan> Matches { get; }
+    public string PositionLabel => LineNumber > 0 || !SourceBounds.HasValue ? $"L{LineNumber}: " : $"Byte {SourceBounds.Value.Start:N0}: ";
+    internal ByteLineBounds? SourceBounds { get; }
 
     public SearchHitViewModel(SearchHit hit)
     {
@@ -20,6 +22,7 @@ public class SearchHitViewModel
         MatchLength = hit.MatchLength;
         OriginalMatchStart = hit.OriginalMatchStart;
         OriginalMatchLength = hit.OriginalMatchLength;
+        SourceBounds = hit.SourceBounds;
         Matches = CloneMatches(hit).AsReadOnly();
     }
 
@@ -33,6 +36,7 @@ public class SearchHitViewModel
             MatchLength = MatchLength,
             OriginalMatchStart = OriginalMatchStart,
             OriginalMatchLength = OriginalMatchLength,
+            SourceBounds = SourceBounds,
             Matches = Matches.Select(CloneMatch).ToList()
         };
     }

@@ -7,7 +7,7 @@ using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 
-public class SearchService : ISearchService, IIncrementalDiskSearchService
+public partial class SearchService : ISearchService, IIncrementalDiskSearchService
 {
     private const int BufferSize = 256 * 1024; // 256KB read buffer for search
     private const FileShare LogReadShare = FileShare.ReadWrite | FileShare.Delete;
@@ -85,7 +85,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
             }
 
             lineScope = GetLineScope(filePath, request);
-            if (lineScope is { IsEmptyIncludeScope: true })
+            if (!request.UseByteLocations && lineScope is { IsEmptyIncludeScope: true })
                 return result;
         }
         catch (OperationCanceledException) { }
@@ -142,11 +142,21 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         PreparedMatcher? matcher,
         CancellationToken ct)
     {
+        if (request.UseByteLocations)
+        {
+            await ScanByteFilterFileAsync(result, filePath, request, encoding, timestampRange, lineScope, matcher, ct)
+                .ConfigureAwait(false);
+            return false;
+        }
+
         // The indexed reader skips a UTF-8 preamble even when UTF-8 was selected manually.
+        var diagnostics = BaselineIoDiagnostics.Current;
+        using var work = diagnostics?.StartWork("filterScan");
+        diagnostics?.Record("filterScanAttempt", filePath);
         var enc = EncodingHelper.GetEncoding(encoding == FileEncoding.Utf8 ? FileEncoding.Utf8Bom : encoding);
         await using var stream = OpenSearchStream(filePath);
         var initialSnapshot = CaptureHandleSnapshot(stream, encoding);
-        using var snapshotStream = new SnapshotReadStream(stream, initialSnapshot.Length);
+        using var snapshotStream = new SnapshotReadStream(stream, initialSnapshot.Length, "filterScan");
         using var reader = new StreamReader(snapshotStream, enc, detectEncodingFromByteOrderMarks: false, bufferSize: BufferSize);
 
         if (matcher is { IsLiteral: true } && !timestampRange.HasBounds)
@@ -176,6 +186,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
                 ResolveStableSnapshot(initialSnapshot, finalSnapshot)),
             initialSnapshot,
             finalSnapshot);
+        diagnostics?.Record("filterScanCompleted", filePath);
         return false;
     }
 
@@ -430,10 +441,20 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         PreparedMatcher? matcher,
         CancellationToken ct)
     {
+        if (request.UseByteLocations)
+        {
+            await ScanByteSearchFileAsync(result, filePath, request, encoding, timestampRange, lineScope, matcher, ct)
+                .ConfigureAwait(false);
+            return false;
+        }
+
+        var diagnostics = BaselineIoDiagnostics.Current;
+        using var work = diagnostics?.StartWork("searchScan");
+        diagnostics?.Record("searchScanAttempt", filePath);
         var enc = EncodingHelper.GetEncoding(encoding == FileEncoding.Utf8 ? FileEncoding.Utf8Bom : encoding);
         await using var stream = OpenSearchStream(filePath);
         var initialSnapshot = CaptureHandleSnapshot(stream, encoding);
-        using var snapshotStream = new SnapshotReadStream(stream, initialSnapshot.Length);
+        using var snapshotStream = new SnapshotReadStream(stream, initialSnapshot.Length, "searchScan");
         using var reader = new StreamReader(snapshotStream, enc, detectEncodingFromByteOrderMarks: false, bufferSize: BufferSize);
 
         var progress = request.ResultCheckpoint is { } checkpoint ? new ScanProgress(checkpoint, result) : null;
@@ -478,6 +499,9 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
             generationEvidence,
             initialSnapshot,
             finalSnapshot);
+        if (result.IsEvaluationComplete && !result.FileChangedDuringOrAfterScan &&
+            generationEvidence.Correlation != FileGenerationCorrelation.Stale)
+            diagnostics?.Record("searchScanCompleted", filePath);
         return false;
     }
 
@@ -659,11 +683,13 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         var nextIndex = -1;
         var workerCount = Math.Min(plan.GlobalLimit, plan.TargetCount);
         using var gates = AdaptiveParallelismGateSet.Create(plan);
-        var workers = Enumerable.Range(0, workerCount)
-            // Opening an SMB file is synchronous. An interactive worker must not stop
-            // the caller or the other workers from starting while that open is blocked.
-            .Select(_ => fileCompleted == null ? RunWorkerAsync() : Task.Run(RunWorkerAsync, ct))
-            .ToArray();
+        var workers = request.UseByteLocations && request.WaitForByteSearchAdmission is { } waitForAdmission
+            // Opening placeholders wait outside the scan gates. A stalled share leaves slots for ready targets.
+            ? workOrder.Select(index => Task.Run(() => RunReadyTargetAsync(index, waitForAdmission), ct)).ToArray()
+            : Enumerable.Range(0, workerCount)
+                // A synchronous SMB open must leave other interactive workers free to start.
+                .Select(_ => fileCompleted == null ? RunWorkerAsync() : Task.Run(RunWorkerAsync, ct))
+                .ToArray();
 
         await Task.WhenAll(workers).ConfigureAwait(false);
         return results
@@ -678,22 +704,39 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
                 if (workOrderIndex >= workOrder.Count)
                     return;
 
-                var targetIndex = workOrder[workOrderIndex];
-                SearchResult result;
-                using (await gates.AcquireAsync(plan.Targets[targetIndex], ct).ConfigureAwait(false))
-                {
-                    result = await SearchTargetAsync(targetIndex).ConfigureAwait(false);
-                    results[targetIndex] = result;
-                }
-                if (!result.WasCancelled && !ct.IsCancellationRequested)
-                    fileCompleted?.Invoke(result);
+                await SearchAndPublishAsync(workOrder[workOrderIndex]).ConfigureAwait(false);
             }
         }
 
-        async Task<SearchResult> SearchTargetAsync(int targetIndex)
+        async Task RunReadyTargetAsync(int targetIndex, Func<string, CancellationToken, Task<ByteSearchAdmission>> wait)
+        {
+            var path = request.FilePaths[targetIndex];
+            var admission = await wait(path, ct).ConfigureAwait(false);
+            if (admission.Error is { } error)
+                Publish(targetIndex, new SearchResult { FilePath = path, Error = error });
+            else
+                await SearchAndPublishAsync(targetIndex, admission.Encoding).ConfigureAwait(false);
+        }
+
+        async Task SearchAndPublishAsync(int targetIndex, FileEncoding? readyEncoding = null)
+        {
+            SearchResult result;
+            using (await gates.AcquireAsync(plan.Targets[targetIndex], ct).ConfigureAwait(false))
+                result = await SearchTargetAsync(targetIndex, readyEncoding).ConfigureAwait(false);
+            Publish(targetIndex, result);
+        }
+
+        void Publish(int targetIndex, SearchResult result)
+        {
+            results[targetIndex] = result;
+            if (!result.WasCancelled && !ct.IsCancellationRequested)
+                fileCompleted?.Invoke(result);
+        }
+
+        async Task<SearchResult> SearchTargetAsync(int targetIndex, FileEncoding? readyEncoding)
         {
             var filePath = request.FilePaths[targetIndex];
-            var encoding = fileEncodings.TryGetValue(filePath, out var enc) ? enc : FileEncoding.Utf8;
+            var encoding = readyEncoding ?? (fileEncodings.TryGetValue(filePath, out var enc) ? enc : FileEncoding.Utf8);
             if (_searchFileAsync != null)
                 return await _searchFileAsync(filePath, request, encoding, ct).ConfigureAwait(false);
 
@@ -957,6 +1000,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
         public int FindLiteral(ReadOnlySpan<char> line) => line.IndexOf(query, _comparison);
 
         public bool IsMatch(string line) => regex?.IsMatch(line) ?? FindLiteral(line) >= 0;
+        public bool IsMatch(ReadOnlySpan<char> line) => regex != null ? regex.IsMatch(line) : FindLiteral(line) >= 0;
 
         public LineMatchState GetRegexMatches(string line) => new(line, query, caseSensitive, regex);
     }
@@ -1017,6 +1061,7 @@ public class SearchService : ISearchService, IIncrementalDiskSearchService
 
     private FileHandleSnapshot CaptureHandleSnapshot(FileStream stream, FileEncoding? scanEncoding = null)
     {
+        BaselineIoDiagnostics.Current?.Record("searchMetadataProbe", stream.Name);
         if (_generationTokenProvider == null && FileGenerationTokenProvider.TryCaptureSnapshot(stream) is { } snapshot)
         {
             return scanEncoding.HasValue

@@ -22,7 +22,7 @@ internal interface ISearchTailMonitoringSink
 }
 
 /// <summary>Owns subscriptions, coalesced workers, initial execution and retirement for a search.</summary>
-internal sealed class SearchTailMonitoringSession
+internal sealed partial class SearchTailMonitoringSession
 {
     private static readonly TimeSpan TailRetryDelay = TimeSpan.FromMilliseconds(300);
     private const int TailSearchRangeChunkLineCount = 2_000;
@@ -94,6 +94,7 @@ internal sealed class SearchTailMonitoringSession
                     RequestedEncoding = target.RequestedEncoding,
                     SnapshotLine = target.SnapshotLine,
                     LastProcessedLine = target.SnapshotLine,
+                    ByteCursor = target.ByteCursor ?? (target.Tab.ActiveSession.ReadableSnapshot is { } bytes ? ByteSearchCursor.AtEnd(bytes) : null),
                     RetainedHitCount = target.RetainedHitCount,
                     SearchContentVersion = target.SearchContentVersion,
                     ExpectedGenerationToken = target.ExpectedGenerationToken,
@@ -117,7 +118,8 @@ internal sealed class SearchTailMonitoringSession
     {
         if (args.PropertyName is nameof(LogTabViewModel.TotalLines) or nameof(LogTabViewModel.SearchContentVersion) or
             nameof(LogTabViewModel.Encoding) or nameof(LogTabViewModel.EffectiveEncoding) or
-            nameof(LogTabViewModel.CurrentGenerationToken) or nameof(LogTabViewModel.IsFilterActive))
+            nameof(LogTabViewModel.CurrentGenerationToken) or nameof(LogTabViewModel.IsFilterActive) ||
+            tracker.Tab.UsesByteNavigation && args.PropertyName is (nameof(LogTabViewModel.FileSizeBytes) or nameof(LogTabViewModel.IsOpenReady)))
             Signal(tracker);
     }
 
@@ -238,11 +240,11 @@ internal sealed class SearchTailMonitoringSession
         });
     }
 
-    private Task ApplyResultAsync(SearchResult result, TailSearchTracker tracker)
+    private Task ApplyResultAsync(SearchResult result, TailSearchTracker tracker, ByteSearchCursor? byteCursor = null)
         => PublishAsync(() => _sink!.ApplyResult(result, new SearchTailResultTarget(
-            tracker.FilePath, tracker.Tab, tracker.Encoding, tracker.LastProcessedLine, tracker.SearchContentVersion,
+            tracker.FilePath, tracker.Tab, tracker.Encoding, byteCursor?.LastOrdinal ?? tracker.LastProcessedLine, tracker.SearchContentVersion,
             new FileScanGenerationEvidence(tracker.ExpectedGenerationToken,
-                tracker.ExpectedGenerationToken.IsKnown ? FileGenerationCorrelation.Current : FileGenerationCorrelation.Unknown))));
+                tracker.ExpectedGenerationToken.IsKnown ? FileGenerationCorrelation.Current : FileGenerationCorrelation.Unknown), byteCursor)));
 
     private async Task WaitForPendingDecisionAsync()
     {
@@ -284,6 +286,8 @@ internal sealed class SearchTailMonitoringSession
         var ct = Token;
         if (!IsActive || ct.IsCancellationRequested)
             return TailTrackerProcessOutcome.NoWork;
+        if (tracker.Tab.UsesByteNavigation)
+            return await ProcessByteTrackerAsync(tracker);
 
         if (HasTailTrackerContinuityChanged(tracker))
         {
@@ -509,6 +513,7 @@ internal sealed class SearchTailMonitoringSession
         public LogTabViewModel Tab { get; init; } = null!;
         public long SnapshotLine { get; set; }
         public long LastProcessedLine { get; set; }
+        public ByteSearchCursor? ByteCursor { get; set; }
         public int RetainedHitCount { get; set; }
         public int SearchContentVersion { get; set; }
         public bool IsMonitoringTracker { get; init; }
@@ -527,6 +532,7 @@ internal sealed record SearchTailMonitoringTarget
     public FileEncoding RequestedEncoding { get; init; }
     public FileGenerationToken ExpectedGenerationToken { get; init; }
     public long SnapshotLine { get; init; }
+    public ByteSearchCursor? ByteCursor { get; init; }
     public int RetainedHitCount { get; init; }
     public int SearchContentVersion { get; init; }
     public bool IsMonitoringTracker { get; init; }
@@ -538,4 +544,5 @@ internal sealed record SearchTailResultTarget(
     FileEncoding Encoding,
     long SearchBoundaryLine,
     int SearchContentVersion,
-    FileScanGenerationEvidence GenerationEvidence);
+    FileScanGenerationEvidence GenerationEvidence,
+    ByteSearchCursor? ByteCursor = null);

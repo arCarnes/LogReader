@@ -22,6 +22,36 @@ try
     }
     if (Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyConfigurationAttribute>()?.Configuration != "Release")
         throw new InvalidOperationException("Measurements require a Release build.");
+    if (args.Length == 4 && args[0] == "byte-baseline")
+    {
+        await ByteBaselineMeasurements.RunAsync(args[1], args[2], args[3], ct);
+        return 0;
+    }
+    if (args.Length == 2 && args[0] == "byte-framing-baseline")
+    {
+        await ByteFramingBaseline.RunAsync(args[1], ct);
+        return 0;
+    }
+    if (args.Length == 4 && args[0] == "byte-window-parity")
+    {
+        await ByteWindowParity.RunAsync(args[1], args[2], args[3], ct);
+        return 0;
+    }
+    if (args.Length == 4 && args[0] == "mcp-sparse-read-candidate")
+    {
+        await SparseReadMeasurements.RunAsync(args[1], args[2], args[3], ct);
+        return 0;
+    }
+    if (args.Length == 3 && args[0] == "mcp-contract-baseline")
+    {
+        await McpContractBaseline.RunAsync(args[1], args[2], ct);
+        return 0;
+    }
+    if (args.Length == 6 && args[0] == "mcp-exact-read-timing")
+    {
+        await McpExactReadTiming.RunAsync(args[1], args[2], args[3], args[4], args[5], ct);
+        return 0;
+    }
     if (args.Length == 2 && args[0] == "index-batches")
     {
         await IndexBatchMeasurements.RunAsync(args[1], ct);
@@ -32,10 +62,10 @@ try
         await McpWorkflowMeasurements.RunAsync(args[1], args[2], args[3], ct, args.Length == 5 ? args[4] : null);
         return 0;
     }
-    if (args.Length is 2 or 3 && args[0] is "prepare-large" or "prepare-large-utf16")
+    if (args.Length is 2 or 3 && args[0] is "prepare-large" or "prepare-large-utf16" or "prepare-byte-matrix")
     {
         await LargeLogFixtures.PrepareAsync(args[1], args.Length == 3 ? args[2] : null, ct,
-            utf16Only: args[0] == "prepare-large-utf16");
+            utf16Only: args[0] == "prepare-large-utf16", navigationMatrix: args[0] == "prepare-byte-matrix");
         return 0;
     }
     if (args.Length == 2 && args[0] == "verify-large")
@@ -63,7 +93,7 @@ try
         return 0;
     }
     if (args.Length != 3 || args[0] != "sample")
-        throw new ArgumentException("Usage: prepare <new-local-fixture-directory> <local|unc|unc-small> OR sample <private-manifest> <new-local-report> OR index-batches <new-local-report> OR search-matching <new-local-report>");
+        throw new ArgumentException("Usage: prepare <new-local-fixture-directory> <local|unc|unc-small> OR sample <private-manifest> <new-local-report> OR byte-baseline <private-manifest> <fixture-label> <new-local-report> OR index-batches <new-local-report> OR search-matching <new-local-report>");
 
     var manifestPath = Path.GetFullPath(args[1]);
     var output = Path.GetFullPath(args[2]);
@@ -245,8 +275,14 @@ try
 catch (Exception ex)
 {
     // Exception messages may carry physical paths or log content; keep diagnostics normalized.
-    Console.Error.WriteLine("UNC measurement failed: " + ex.GetType().Name +
-        (args.FirstOrDefault() == "mcp-sample" ? " at " + McpWorkflowMeasurements.Stage : string.Empty));
+    var stage = args.FirstOrDefault() switch
+    {
+        "mcp-sample" => " at " + McpWorkflowMeasurements.Stage,
+        "mcp-contract-baseline" => " at " + McpContractBaseline.Stage,
+        "mcp-exact-read-timing" => " at " + McpExactReadTiming.Stage,
+        _ => string.Empty
+    };
+    Console.Error.WriteLine("UNC measurement failed: " + ex.GetType().Name + stage);
     return 1;
 }
 

@@ -128,11 +128,8 @@ public partial class App : Application
         }
 
         setComposition(result.MainViewModel, result.TailService);
-        var uiResult = startupUiCoordinator.ShowMainWindow(result.MainViewModel, result.TailService, closingHandler, () =>
-        {
-            result.MainViewModel.StartStartupMemberStatusChecks();
-            _ = startupRunner.CleanupIndexCacheAsync();
-        });
+        var uiResult = startupUiCoordinator.ShowMainWindow(result.MainViewModel, result.TailService, closingHandler,
+            result.MainViewModel.StartStartupMemberStatusChecks);
         if (!uiResult.Started)
         {
             setComposition(null, null);
@@ -187,7 +184,6 @@ public partial class App : Application
             new StartupStorageCoordinator(),
             new AppBootstrapper(),
             new MessageBoxService(),
-            CleanupIndexCacheDirectory,
             BuildStartupFailureMessage,
             instanceCoordinator);
     }
@@ -292,11 +288,6 @@ public partial class App : Application
         mainVm?.BeginShutdown();
         mainVm?.Dispose();
         tailService?.Dispose();
-    }
-
-    internal static void CleanupIndexCacheDirectory()
-    {
-        LineIndexCacheMaintenance.CleanupOrphanedOwners();
     }
 }
 

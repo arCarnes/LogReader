@@ -30,6 +30,8 @@ public sealed class SearchLineScope
     internal bool HasSortedLineNumbers { get; init; }
 }
 
+internal readonly record struct ByteSearchAdmission(FileEncoding Encoding, string? Error = null);
+
 public class SearchRequest
 {
     public string? ExcludeQuery { get; set; }
@@ -46,6 +48,10 @@ public class SearchRequest
     public SearchRequestSourceMode SourceMode { get; set; } = SearchRequestSourceMode.DiskSnapshot;
     public SearchRequestUsage Usage { get; set; } = SearchRequestUsage.DiskSearch;
     internal SearchResultCheckpoint? ResultCheckpoint { get; set; }
+    internal bool UseByteLocations { get; set; }
+    internal Func<string, CancellationToken, Task<ByteSearchAdmission>>? WaitForByteSearchAdmission { get; set; }
+    internal bool ByteFilterExcludeMatches { get; set; }
+    internal Dictionary<string, ByteFilterMap> ByteFilterMaps { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int? MaxHitsPerFile { get; set; }
     public int? MaxRetainedLineTextLength { get; set; }
     public bool ContinueEvaluatingAfterHitLimit { get; set; }
@@ -74,6 +80,10 @@ public class SearchRequest
             SourceMode = SourceMode,
             Usage = Usage,
             ResultCheckpoint = ResultCheckpoint,
+            UseByteLocations = UseByteLocations,
+            WaitForByteSearchAdmission = WaitForByteSearchAdmission,
+            ByteFilterExcludeMatches = ByteFilterExcludeMatches,
+            ByteFilterMaps = new(ByteFilterMaps, StringComparer.OrdinalIgnoreCase),
             MaxHitsPerFile = MaxHitsPerFile,
             MaxRetainedLineTextLength = MaxRetainedLineTextLength,
             ContinueEvaluatingAfterHitLimit = ContinueEvaluatingAfterHitLimit,

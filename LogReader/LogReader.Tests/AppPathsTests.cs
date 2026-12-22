@@ -1,7 +1,6 @@
 namespace LogReader.Tests;
 
 using System.IO.MemoryMappedFiles;
-using LogReader.App;
 using LogReader.Core;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Repositories;
@@ -134,7 +133,7 @@ public sealed class AppPathsTests : IDisposable
     }
 
     [Fact]
-    public void CleanupIndexCacheDirectory_DeletesStaleOwnerAndLegacyFlatFiles()
+    public void CleanupOrphanedOwners_DeletesStaleOwnerAndLegacyFlatFiles()
     {
         var indexDirectory = AppPaths.EnsureDirectory(AppPaths.IndexDirectory);
         var legacyPath = Path.Combine(indexDirectory, "idx_legacy.bin");
@@ -144,8 +143,8 @@ public sealed class AppPathsTests : IDisposable
         owner.Dispose();
         Directory.SetLastWriteTimeUtc(ownerDirectory, DateTime.UtcNow - TimeSpan.FromDays(2));
 
-        App.CleanupIndexCacheDirectory();
-        App.CleanupIndexCacheDirectory();
+        LineIndexCacheMaintenance.CleanupOrphanedOwners();
+        LineIndexCacheMaintenance.CleanupOrphanedOwners();
 
         Assert.False(File.Exists(legacyPath));
         Assert.False(Directory.Exists(ownerDirectory));

@@ -31,8 +31,8 @@ public partial class LogTabViewModel
     public bool HasPreview => _preview != null && _preview.IsAvailable && !_waitForRestoredFilter && !HasLoadError && !IsIndexReady;
     public bool IsIndexReady => !HasNoLineIndex && !IsLoading && !_restoringDashboardContent && _encodingReloadPreviewLease == null && !HasLoadError;
     public bool ShowIndexedContent => !_interactiveContent || IsIndexReady;
-    private bool CanNavigateIndexedContent => ShowIndexedContent;
-    public bool CanChangeEncoding => ShowIndexedContent || (IsAdHocScope && HasLoadError && !IsLoading);
+    private bool CanNavigateIndexedContent => ShowViewportContent;
+    public bool CanChangeEncoding => (UsesByteNavigation ? IsOpenReady : ShowIndexedContent) || (IsAdHocScope && HasLoadError && !IsLoading);
 
     private void NotifyIndexNavigationChanged()
     {
@@ -40,19 +40,23 @@ public partial class LogTabViewModel
         JumpToTopCommand.NotifyCanExecuteChanged();
         JumpToBottomCommand.NotifyCanExecuteChanged();
     }
-    public bool IsWaitingForContent => _interactiveContent && !IsIndexReady && !HasPreview && !HasLoadError;
-    public string PreviewStatusText => _waitForRestoredFilter ? "Waiting for indexed filtered content…"
+    public bool IsWaitingForContent => UsesByteNavigation ? !ShowViewportContent && !HasLoadError :
+        _interactiveContent && !IsIndexReady && !HasPreview && !HasLoadError;
+    public string PreviewStatusText => UsesByteNavigation ? (_waitForRestoredFilter ? "Waiting for filtered content…" : string.Empty) :
+        _waitForRestoredFilter ? "Waiting for indexed filtered content…"
         : _previewMessage ?? (HasPreview ? "Recent lines preview — indexing…" : "Preparing recent lines preview…");
     internal long? PreviewAnchor => _previewAnchor;
     internal IReadOnlySet<long> PreviewSelectedOffsets => _previewSelection;
     internal RecentTabState? UnrestoredRecentState { private get; set; }
-    public string LoadingProgressText => HasLoadError ? DisplayStatusText : _restoringDashboardContent && !HasNoLineIndex && !IsLoading
+    public string LoadingProgressText => HasLoadError ? DisplayStatusText : UsesByteNavigation ? "Opening log…" :
+        _restoringDashboardContent && !HasNoLineIndex && !IsLoading
         ? "Restoring content…" : _session.IndexProgress is { TotalBytes: > 0 } progress && IsLoading
             ? $"Indexing {progress.ProcessedBytes / 1048576d:N1} MB of {progress.TotalBytes / 1048576d:N1} MB"
             : _session.LoadPhase == FileLoadPhase.Resolving ? "Resolving file encoding…"
             : _session.LoadPhase == FileLoadPhase.Indexing ? "Building index…" : "Waiting to index…";
     public double LoadingProgressValue => _session.IndexProgress.TotalBytes is > 0
         ? Math.Min(100, _session.IndexProgress.ProcessedBytes * 100d / _session.IndexProgress.TotalBytes) : 0;
+    public bool ShowIndexLoadingProgress => !UsesByteNavigation;
 
     internal void SetDashboardContentRestoring(bool restoring, bool waitForFilter = false)
     {
@@ -60,6 +64,8 @@ public partial class LogTabViewModel
         if (restoring) _interactiveContent = true;
         _waitForRestoredFilter = waitForFilter;
         OnPropertyChanged(nameof(IsIndexReady));
+        OnPropertyChanged(nameof(IsOpenReady));
+        OnPropertyChanged(nameof(ShowViewportContent));
         OnPropertyChanged(nameof(ShowIndexedContent));
         OnPropertyChanged(nameof(IsWaitingForContent));
         OnPropertyChanged(nameof(LoadingProgressText));
@@ -69,6 +75,12 @@ public partial class LogTabViewModel
 
     internal void SetPreviewSelected(bool selected)
     {
+        if (UsesByteNavigation)
+        {
+            SetByteViewportSelected(selected);
+            return;
+        }
+
         _previewSelected = selected;
         _previewCts?.Cancel();
         _previewCts = null;

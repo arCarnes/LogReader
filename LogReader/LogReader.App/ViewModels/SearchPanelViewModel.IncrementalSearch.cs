@@ -1,5 +1,6 @@
 namespace LogReader.App.ViewModels;
 
+using System.ComponentModel;
 using System.Threading.Channels;
 using LogReader.App.Services;
 using LogReader.Core.Interfaces;
@@ -8,6 +9,42 @@ using LogReader.Core.Models;
 public partial class SearchPanelViewModel
 {
     private const int SnapshotPublicationBatchSize = 8;
+
+    private static Task<ByteSearchAdmission> WaitForByteSearchAdmissionAsync(SearchTarget target, CancellationToken ct)
+    {
+        var tab = target.Tab!;
+        return tab.InvokeOnUiAsync<Task<ByteSearchAdmission>>(WaitOnUiAsync).Unwrap();
+
+        async Task<ByteSearchAdmission> WaitOnUiAsync()
+        {
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool Settled() => tab.IsOpenReady || tab.HasLoadError || tab.IsShutdownOrDisposed;
+            void OnStateChanged(object? sender, PropertyChangedEventArgs args)
+            {
+                if (Settled())
+                    ready.TrySetResult();
+            }
+
+            tab.PropertyChanged += OnStateChanged;
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!Settled())
+                    await ready.Task.WaitAsync(ct);
+                ct.ThrowIfCancellationRequested();
+                if (!tab.IsOpenReady || tab.IsShutdownOrDisposed)
+                    return new(tab.EffectiveEncoding, tab.ActiveSession.LastErrorMessage ?? "This log could not be opened for search.");
+
+                target.Encoding = tab.EffectiveEncoding;
+                target.SearchContentVersion = tab.SearchContentVersion;
+                return new(target.Encoding);
+            }
+            finally
+            {
+                tab.PropertyChanged -= OnStateChanged;
+            }
+        }
+    }
 
     private async Task<IReadOnlyList<SearchResult>> RunIncrementalSnapshotSearchAsync(
         IIncrementalDiskSearchService searchService,

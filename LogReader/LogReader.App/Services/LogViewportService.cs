@@ -6,7 +6,7 @@ using LogReader.App.ViewModels;
 using LogReader.Core;
 using LogReader.Core.Models;
 
-internal sealed class LogViewportService
+internal sealed partial class LogViewportService
 {
     internal enum TailAppendOutcome
     {
@@ -86,6 +86,11 @@ internal sealed class LogViewportService
         if (navigationCompletion != null)
             return SynchronizeViewportCapacityAfterNavigationAsync(navigationCompletion);
 
+        if (_owner.UsesByteNavigation)
+            return _byteWindow == null || Volatile.Read(ref _appliedViewportLineCount) != ViewportLineCount
+                ? RefreshByteViewportAsync()
+                : Task.FromResult(false);
+
         var viewportLineCount = ViewportLineCount;
         var requestedViewportLineCount = Volatile.Read(ref _requestedViewportLineCount);
         if (Volatile.Read(ref _appliedViewportLineCount) == viewportLineCount)
@@ -126,7 +131,7 @@ internal sealed class LogViewportService
     public Task<bool> RefreshViewportAsync()
         => _owner.IsShutdownOrDisposed
             ? Task.FromResult(false)
-            : LoadViewportAsync(_viewportStartLine, ViewportLineCount);
+            : _owner.UsesByteNavigation ? RefreshByteViewportAsync() : LoadViewportAsync(_viewportStartLine, ViewportLineCount);
 
     public void Dispose()
     {

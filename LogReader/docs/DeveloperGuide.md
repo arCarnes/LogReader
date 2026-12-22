@@ -143,17 +143,23 @@ Parallel test execution note:
 
 ## Dashboard loading
 
-Dashboard loads publish stable tab placeholders while shared file sessions build their indexes. The selected unfinished tab can show a static recent-lines preview, bounded to a 1 MiB tail window plus at most 200 bytes of BOM and sample reads, 200 lines, 4,096 characters per line and 200,000 retained characters. Preview rows have byte anchors rather than physical line numbers; selection and Copy use displayed buffered text, including disclosed truncation marks. Full navigation and exact line numbers become available after indexing. Restored filters withhold raw previews until correct indexed content is ready; explicit unload still clears filters and recent state.
+Dashboard loads publish stable tab placeholders while shared file sessions open and verify a captured extent. The selected tab reads a viewport of at most 1 MiB plus encoding and continuity probes. Each session retains at most 1 MiB of raw pages, with an 8 MiB cache ceiling across the registry. Selected tabs can navigate as soon as the source is readable. The scrollbar maps to byte positions and wheel input steps across row boundaries. The gutter uses known physical ordinals. An explicit physical-line lookup may count forward on demand.
 
-One scheduler in the shared session registry admits preview, foreground indexing, then FIFO background indexing. Dashboard admission allows at most 24 operations globally, four per UNC host and share, two per local root and one for unknown paths; background work still has at most one admitted item. Each multi-file search/filter batch uses the same four/two/one topology bounds with a global cap of 32. These are aggregate bounds, not multipliers, and mapped drives are not discovered as UNC. An index turn can scan up to 16 MiB and read blocks up to 1 MiB when it is the only admitted operation on its UNC host or fixed local drive and the scheduler has no queued work. Under contention, index turns are capped at 4 MiB and use 64 KiB read blocks while contention persists. The reader checks before each block. If a long turn has already scanned 4 MiB when contention is detected, it ends at the next block boundary. Work also yields at a block boundary when it is holding a permit needed by higher-priority work. The reader retains private mapped offsets and revalidates file identity, metadata and bounded prefix and scan-boundary samples on resume, including when it advances using the original handle. Failed advancement keeps scheduler admission until build cleanup finishes. Index cleanup runs even if stream closure fails. Compatible append keeps scanned offsets; incompatible evidence restarts within the existing retry limit. Waiting work holds no admission permits or log input handle. Encoding probes also use shared admission. An OS read already in progress must finish or be canceled before yielding; an unverified file identity withholds previews and uses ordinary admitted indexing rather than an unsafe checkpoint.
+The shared session scheduler prioritizes visible window requests and foreground opens. Dashboard admission allows at most 24 operations globally, four per UNC host and share, two per local root and one for unknown paths. Background work can admit one item at a time. Each multi-file search/filter batch uses the same topology bounds with a global cap of 32. Mapped drives use their reported path topology. Work holds admission until the underlying file operation completes, including when its caller cancels a blocked OS operation.
+
+Disk search and filter evaluate their captured extent in one pass. Search results carry both the verified source byte range and the physical ordinal when known. A filter builds an immutable membership map during its scan and uses display ranks to resolve visible rows. Maps have an 8 MiB per-map ceiling and a 128 MiB aggregate ceiling across active and retained scopes. A compatible append re-evaluates the last mutable membership block and any new blocks. Stored filters keep raw rows hidden during restore, and dashboard unload clears filter and recent-tab state.
 
 MCP disk admission is independent of the UI: eight operations globally per process, four per UNC host/share, two per local root and one for unknown paths. Two heavy requests and two-file search/count lookahead remain separate bounds; a single search can overlap two UNC files. Multiple shares on the same host share its four slots, and a blocked group does not reserve global capacity. Detached OS probes keep their slot until actual completion. These limits are process-local and do not coordinate separate MCP clients or the UI. Validation, UNC timings and the measured local-count tradeoff are recorded in [MCP admission measurements](McpAdmissionMeasurements.md).
 
-Progress uses the captured file extent and is published at most every 150 ms, with immediate initial and terminal updates. A loading dashboard has a spinner beside its name. Background completion fades its row once when all files settle and at least one is usable, including partial success; failed files retain ordinary error reporting. Completion never changes scope, selection, or row order, and animation preferences are respected. Shutdown cancels scope subscribers and drains owned session/index work.
+Dashboard progress reports ready, settled and failed file counts with immediate initial and terminal updates. A loading dashboard has a spinner beside its name. Background completion fades its row once when at least one file is usable and all files have settled. Scope, selection, and row order survive completion. Windows animation preferences govern the cue. Shutdown cancels scope subscribers, drains owned work, and releases file handles and page caches.
+
+### Reviewing captured byte extents
+
+Byte snapshots bind file identity, encoding and a captured extent. Validation checks bounded prefix and suffix evidence. A compatible append advances from the last stable boundary, including split delimiters and partial characters. Replacement and truncation discard old byte positions. A same-size in-place rewrite outside the bounded samples is unsupported. Timestamps alone never schedule a historical scan.
 
 ### Reviewing append-only indexing
 
-**Intentional limitation.** Interactive desktop indexing assumes append-only writes on both local and UNC paths. A same-size rewrite that preserves file identity and both byte samples can leave stale line offsets if it moves a newline. Treat this case as unsupported in code reviews. Search and MCP have separate validation rules.
+The supported legacy indexed APIs assume append-only writes on both local and UNC paths. A same-size rewrite that preserves file identity and both byte samples can leave stale line offsets if it moves a newline.
 
 UNC metadata can report a different last-write time even when the bytes are unchanged. The previous implementation hashed every block and reread the entire scanned prefix on a same-size timestamp change. Repeated changes could restart verification before the index advanced. Do not reintroduce per-block hashing to detect unsampled edits. A timestamp change alone must never trigger a rescan of previously indexed data or restart the build.
 
@@ -167,7 +173,7 @@ The recent-line preview validates the current path once after decoding. It check
 
 ## MCP consistency validation
 
-`read_log_lines` with `anchor: "end"` reads a bounded range of recent physical lines in one call. For observation over time, `start_log_monitor` captures the current ends of up to 100 deduplicated physical files without building full-file indexes. Use the latest returned cursor to poll with `poll_log_monitor` or release the observation with `stop_log_monitor`. `start_log_monitor_from_snapshot` can begin an explicitly requested observation from a verified handoff cursor. See the [MCP server guide](McpLogServerGuide.md) for predicates, replay and selected-date binding.
+`read_log_lines` with `anchor: "end"` returns recent physical lines and an exact total. A cold request counts the captured file in one forward pass and keeps bounded sparse checkpoints for warm reads. For observation over time, `start_log_monitor` captures the current ends of up to 100 deduplicated physical files. Use the latest returned cursor to poll with `poll_log_monitor` or release the observation with `stop_log_monitor`. `start_log_monitor_from_snapshot` can begin an explicitly requested observation from a verified handoff cursor. See the [MCP server guide](McpLogServerGuide.md) for predicates, replay and selected-date binding.
 
 Run the harness under PowerShell 7 against a fresh local publish. For the larger fixtures, repeat with `-FileCount 10` and `-FileCount 100`.
 
@@ -181,7 +187,7 @@ Build before tests with `-p:UseSharedCompilation=false` when compiler-server sta
 
 ## Dashboard tailing
 
-- Loaded dashboards outside the current scope poll every 30 seconds, including when the window is unfocused or minimized. Their indexes and active tail filters continue updating; hidden viewports refresh on activation.
+- Loaded dashboards outside the current scope poll every 30 seconds, including when the window is unfocused or minimized. Their committed byte snapshots and active tail filters continue updating. The selected viewport refreshes on activation.
 - Current-scope selected tabs poll every 250 ms when restored and every 5 seconds when minimized. Other visible tabs poll every 2 seconds in the foreground and every 15 seconds when unfocused or minimized.
 - Shared files use the fastest interval requested by their remaining clients. Hidden Ad Hoc tabs and excluded tabs in the current scope remain suspended. Closing or unloading a dashboard releases its tail requests.
 
@@ -397,7 +403,13 @@ Settings notes:
 
 ## Infrastructure Services
 
-### ChunkedLogReaderService
+### ByteLogFile and byte readers
+
+- `ByteLogFile` owns the captured read handle, encoding and continuity evidence.
+- `ByteWindowReader` frames bounded windows and validates their source before publication.
+- `ByteSequentialScan` counts rows and retains bounded ordinal checkpoints. `ByteSequentialTextScan` frames decoded rows for explicit search and filter passes.
+
+### Legacy ChunkedLogReaderService
 
 - Uses 64 KB buffered scanning
 - Detects BOM markers for UTF-8 and UTF-16 variants
@@ -408,9 +420,9 @@ Settings notes:
 
 ### SearchService
 
-- Streams file content line by line with a 256 KB `StreamReader` buffer
+- Streams rows from the captured extent and evaluates predicates in one pass
 - Supports plain text and regex matching
-- Returns one search result hit per matching line, with match spans attached for highlighting
+- Returns one hit per matching line with match spans for highlighting and verified byte bounds for navigation and copy
 - Supports timestamp-bounded searches and filters through `SearchRequest.FromTimestamp` and `SearchRequest.ToTimestamp`
 - Applies include-only or exclude line scopes so search can run against the current filtered view
 - Can cap retained line text and per-file hit counts for UI-facing result sets
@@ -419,7 +431,7 @@ Settings notes:
 
 ### FileTailService
 
-- Polls each tailed file every 250 ms
+- Polls each tailed file at its current requested interval
 - Raises append events when file size grows
 - Raises rotation events when identity changes, the file shrinks, or it disappears and reappears
 - Tracks active tails in a `ConcurrentDictionary<string, TailState>`
@@ -428,7 +440,7 @@ Settings notes:
 
 - `TabWorkspaceService` owns the workspace-wide `FileSessionRegistry`.
 - `FileSessionRegistry` keys sessions by normalized file path plus requested encoding and hands tabs `FileSessionLease` instances.
-- `FileSession` owns shared file-backed state: encoding resolution, line index lifetime, load/error state, search content version, and tail coordination.
+- `FileSession` owns the shared readable snapshot, encoding, byte pages, load state, generation changes and tail coordination.
 - `LogTabViewModel` keeps tab-local state: viewport, filter session, navigation, pinning, visibility timestamps, and local status text.
 - Released `FileSession` instances now stay warm briefly for same-key reopen and are swept during lifecycle maintenance.
 - `TabWorkspaceService` also keeps a short-lived in-memory reopen cache per `scope + filePath` so recent same-scope closes can restore requested encoding, pin state, viewport, and filter state without touching durable storage.
@@ -486,22 +498,22 @@ Storage behavior:
 ### Append or Rotation
 
 1. `FileTailService` raises an event
-2. `FileSession` updates or rebuilds the line index and coordinates tail callbacks for the active tab client
-3. The visible viewport refreshes when needed
+2. `FileSession` advances the captured byte boundary or replaces the snapshot after a generation change
+3. The selected live viewport refreshes when needed, and a stable manual window keeps its position
 
 ### Search
 
 1. `SearchPanelViewModel.ExecuteSearch`
 2. Resolve scope to the selected tab when `Current tab` is selected, or to the currently visible `FilteredTabs` set when `All open tabs` is selected
 3. Choose `DiskSnapshot` or `Tail`; disk results can then opt into `Monitor New Matches`
-4. Navigate from a result through `MainViewModel.NavigateToLineAsync`
+4. Navigate from a result using its verified byte range and current source generation
 
 ### Filter
 
 1. `FilterPanelViewModel.ApplyFilter`
-2. `SearchService.SearchFileAsync` computes initial matching lines
-3. `LogTabViewModel.ApplyFilterAsync` activates the filtered line map
-4. Tail updates merge new matching lines into the filtered view
+2. `SearchService.FilterFileAsync` builds the membership map during the scan
+3. `LogTabViewModel` validates and publishes the map together with its evaluated extent
+4. Tail updates re-evaluate the final mutable block and extend the map with new rows
 
 ## UI Notes
 
@@ -527,6 +539,6 @@ Current converters in `LogReader.App/Converters`:
 Threading and safety notes:
 
 - JSON repositories serialize mutations with `SemaphoreSlim(1,1)`
-- `FileSession` guards line-index swaps and disposal with `_lineIndexLock`
+- `FileSession` guards byte-source swaps, legacy index swaps, and disposal with `_lineIndexGate`
 - `LogTabViewModel` projects session-backed state and ignores stale property notifications from detached sessions
 - `MainViewModel` uses cycle-safe traversal for dashboard tree building and file ID resolution

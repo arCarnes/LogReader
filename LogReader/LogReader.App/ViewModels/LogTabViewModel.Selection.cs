@@ -82,7 +82,11 @@ public partial class LogTabViewModel
         PublishSelectionChanged();
     }
 
-    internal void EndSelectionExtension() => _extensionBase = null;
+    internal void EndSelectionExtension()
+    {
+        _extensionBase = null;
+        _byteExtensionBase = null;
+    }
 
     internal Task RequestSelectionViewportAsync(int lineNumber)
     {
@@ -101,6 +105,8 @@ public partial class LogTabViewModel
     private void ResetSelection()
     {
         Interlocked.Increment(ref _selectionLifecycleRevision);
+        CancelFragmentSelection();
+        ClearByteSelection();
         SelectSingleLine(-1);
     }
 
@@ -133,6 +139,12 @@ public partial class LogTabViewModel
     // and truncation when opening each batch; physical contents are not a snapshot.
     internal async Task CopySelectedLinesAsync(Action<string> publishText, CancellationToken ct = default)
     {
+        if (UsesByteNavigation)
+        {
+            await CopySelectedByteRowsAsync(publishText, ct).ConfigureAwait(false);
+            return;
+        }
+
         var snapshot = await InvokeOnUiAsync(() => (Lines: _selectedLineNumbers.ToArray(),
             Lifecycle: SelectionLifecycleRevision, Session: _session, Generation: CurrentGenerationToken,
             ContentVersion: SearchContentVersion, Encoding: Encoding)).ConfigureAwait(false);

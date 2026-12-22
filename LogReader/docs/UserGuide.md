@@ -124,13 +124,15 @@ Folder and dashboard expansion is remembered across normal restarts, including e
 
 ### Read While a Dashboard Loads
 
-The selected unfinished file shows a static recent-lines preview while its full index is built. The preview contains at most 200 recent lines from a 1 MiB tail window. Long lines show a truncation mark. You can scroll, select, and copy the displayed text, including that mark; exact line numbers, whole-file navigation, and filtering become available after indexing. Byte progress uses the file size captured when the scan began.
+The selected file shows a window of log rows as soon as it can be read. The scrollbar can jump across the file immediately. The status bar shows the current byte position and the captured file size. Auto-scroll opens at the newest rows. A manual view can start at the beginning or restore its saved position.
 
-WeezTail assumes that log writers append new data. If a writer moves or changes line breaks in place without changing the file size, the index can miss the edit and show incorrect line numbers.
+The gutter shows physical line numbers when they are known, such as at the beginning of the file or when opening a search result. It can be blank after a scrollbar jump. Search and filter scan the requested content when you run them. Opening, scrolling, and following the end use bounded reads.
+
+WeezTail expects log writers to append data, truncate the file, or replace it during rotation. A same-size edit inside existing content can escape the reader's change checks.
 
 You can switch dashboards during loading. The visible dashboard takes priority, and earlier work continues in a bounded background queue. A small spinner beside a dashboard name shows pending work. A background dashboard receives one gentle highlight fade when all its files finish and at least one is readable, even if other files failed. Completion keeps your current selection and row order. Windows animation preferences also apply to these cues.
 
-If an existing tab filter is being restored, the reader waits for the correct indexed, filtered content instead of showing raw preview lines. Unloading a dashboard still clears its search, filter, and recent-tab state. Preview text stays static until the normal indexed reader takes over; valid manual positions are retained, and auto-scroll moves to the end.
+While a saved filter is being restored, the tab waits for the matching rows. Valid manual positions are retained, and auto-scroll follows the end. Unloading a dashboard clears its search, filter, and recent-tab state.
 
 ### Search the Tree
 
@@ -200,7 +202,7 @@ You can also:
 - Choose `Copy All` in the results header to copy matching lines from every file, including collapsed groups, in result order
 - Use the results context menu to collapse the current result set or all result sets
 
-Copy includes the full text of each matching line in the results, up to the configured result limit. If a long line was shortened for display, WeezTail looks up the full line in the indexed file. If it cannot recover the original line, it leaves the clipboard unchanged. Rerun the search to refresh the results.
+Copy includes the full text of each matching line in the results, up to the configured result limit. If a long line was shortened for display, WeezTail verifies and reads its original byte range. If the original row is unavailable, the clipboard retains its prior contents. Rerun the search to refresh the results.
 
 For copies of **25 MB or more**, WeezTail shows the number of lines and estimated clipboard size before retrieving full lines. The estimate includes the complete text and line breaks in UTF-16. At **100 MB or more**, the same dialog warns about memory use. Choose `Copy anyway` to proceed or `Cancel` to keep the clipboard unchanged. The results header shows “Copying results…” while WeezTail prepares the text. Even small copies can take time if they need many reads from a network share.
 
@@ -244,7 +246,7 @@ Open tabs are monitored for file growth and rotation:
 
 - New data updates line counts and the viewport when auto-scroll is enabled
 - Rotation or truncation reloads the tab
-- Previously opened dashboards keep their line indexes and active tail filters updated every 30 seconds. Returning to a dashboard catches up immediately and refreshes its viewports. Files shared with the current dashboard use the faster polling rate.
+- Previously opened dashboards check for changes and update their active tail filters every 30 seconds. Returning to a dashboard catches up and refreshes its selected viewport. Files shared with the current dashboard use the faster polling rate.
 - `Tail` searches continue monitoring until you cancel the search
 - `Monitor New Matches` keeps watching the files from a completed disk search until you turn it off, clear results, or the file context changes
 

@@ -3,6 +3,7 @@ namespace LogReader.Core.Tests;
 using System.Text;
 using LogReader.Core;
 using LogReader.Core.Models;
+using LogReader.Core.Tests.UncPerformance;
 using LogReader.Infrastructure.Services;
 
 /// <summary>
@@ -31,6 +32,32 @@ public class LineIndexEncodingTests : IAsyncLifetime
     }
 
     private string FilePath(string name) => Path.Combine(_testDir, name);
+
+    [Fact]
+    public void ByteFramer_MatchesGeneratedBoundsAcrossChunkSplitsAndLargeOffsets()
+    {
+        const long position = 5L * 1024 * 1024 * 1024;
+        foreach (var fixture in ByteFramingFixtures.Create())
+        {
+            if (fixture.Rows.Length == 0)
+                continue;
+
+            var first = checked((int)fixture.Rows[0].Start);
+            var expected = fixture.Rows.Select(row => new ByteLineBounds(position + row.Start,
+                position + row.ContentEnd, position + row.NextStart)).ToArray();
+            int[] chunkSizes = fixture.Bytes.Length < 256 ? [1, 2, 3, 7] : [16_383, 65_535, 65_536];
+            foreach (var size in chunkSizes)
+            {
+                var framer = new ByteLineFramer(fixture.Encoding, position + first);
+                var actual = new List<ByteLineBounds>();
+                for (var i = first; i < fixture.Bytes.Length; i += size)
+                    framer.Scan(fixture.Bytes.AsSpan(i, Math.Min(size, fixture.Bytes.Length - i)), actual.Add);
+                framer.Finish(actual.Add);
+                Assert.Equal(expected, actual);
+                Assert.Equal(position + fixture.Bytes.LongLength, framer.NextReadPosition);
+            }
+        }
+    }
 
     private async Task<string> WriteUtf8Bom(string name, string content)
     {
@@ -476,7 +503,7 @@ public class LineIndexEncodingTests : IAsyncLifetime
     {
         const long start = (long)int.MaxValue + 4097;
         using var offsets = new MappedLineOffsets();
-        var state = new ChunkedLogReaderService.NewlineScanState();
+        var state = new ByteNewlineScanner.State();
 
         var block = new byte[64 * 1024];
         Array.Fill(block, (byte)'x');
@@ -509,7 +536,7 @@ public class LineIndexEncodingTests : IAsyncLifetime
         const long start = (long)int.MaxValue + 4097;
         var encoder = new UnicodeEncoding(bigEndian: encoding == FileEncoding.Utf16Be, byteOrderMark: false);
         using var offsets = new MappedLineOffsets();
-        var state = new ChunkedLogReaderService.NewlineScanState();
+        var state = new ByteNewlineScanner.State();
 
         var prefix = new string('x', 32_764) + "\u0A41\u410D\u0D0A";
         var dump = new string('p', 10_000);
@@ -545,7 +572,7 @@ public class LineIndexEncodingTests : IAsyncLifetime
     public void ScanNewlines_Utf16_CarriesSplitNewlineCodeUnit()
     {
         using var offsets = new MappedLineOffsets();
-        var state = new ChunkedLogReaderService.NewlineScanState();
+        var state = new ByteNewlineScanner.State();
 
         ChunkedLogReaderService.ScanNewlines(
             [0x41, 0x00, 0x0A],
@@ -569,7 +596,7 @@ public class LineIndexEncodingTests : IAsyncLifetime
     public void ScanNewlines_Utf16Be_CarriesSplitNewlineCodeUnit()
     {
         using var offsets = new MappedLineOffsets();
-        var state = new ChunkedLogReaderService.NewlineScanState();
+        var state = new ByteNewlineScanner.State();
 
         ChunkedLogReaderService.ScanNewlines(
             [0x00, 0x41, 0x00],

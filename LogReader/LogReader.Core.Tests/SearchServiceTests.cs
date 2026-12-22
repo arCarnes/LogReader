@@ -49,6 +49,113 @@ public class SearchServiceTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(FileEncoding.Utf8, false)]
+    [InlineData(FileEncoding.Utf16, true)]
+    [InlineData(FileEncoding.Utf16Be, false)]
+    public async Task ByteSearchMatchesLegacyAndRetainsExactRangesAcrossBlocks(FileEncoding encoding, bool regex)
+    {
+        var path = Path.Combine(_testDir, "byte-search.log");
+        var codec = EncodingHelper.GetEncoding(encoding == FileEncoding.Utf8 ? FileEncoding.Utf8Bom : encoding);
+        var rows = new[] { "no match", new string('x', 140_000) + "😀 WARN WARN", "", "WARN 😀", "last WARN" };
+        var terminators = new[] { "\r\n", "\r\n", "\r", "\n", "" };
+        var allText = string.Concat(rows.Select((row, i) => row + terminators[i]));
+        await File.WriteAllBytesAsync(path, [.. codec.GetPreamble(), .. codec.GetBytes(allText)]);
+        var request = new SearchRequest { Query = regex ? "W[AB]RN" : "WARN", IsRegex = regex, MaxRetainedLineTextLength = 16 };
+        var legacy = await _searchService.SearchFileAsync(path, request, encoding);
+        request.UseByteLocations = true;
+        var candidate = await _searchService.SearchFileAsync(path, request, encoding);
+
+        Assert.Null(candidate.Error);
+        Assert.Equal(legacy.Hits.Select(hit => (hit.LineNumber, hit.LineText, hit.OriginalMatchStart, hit.OriginalMatchLength)),
+            candidate.Hits.Select(hit => (hit.LineNumber, hit.LineText, hit.OriginalMatchStart, hit.OriginalMatchLength)));
+        Assert.Equal(4, candidate.MatchOccurrenceCount);
+        Assert.Equal(candidate.ByteSnapshot?.DecodableEnd, candidate.EvaluatedThroughByte);
+        foreach (var hit in candidate.Hits)
+        {
+            var index = checked((int)hit.LineNumber - 1);
+            var start = codec.GetPreamble().LongLength + rows.Take(index).Select((row, i) => (long)codec.GetByteCount(row + terminators[i])).Sum();
+            var end = start + codec.GetByteCount(rows[index]);
+            Assert.Equal(new ByteLineBounds(start, end, end + codec.GetByteCount(terminators[index])), hit.SourceBounds);
+        }
+    }
+
+    [Fact]
+    public async Task ByteSearchReportsCapturedEndSeparatelyFromCappedEvaluation()
+    {
+        var path = await CreateTestFile("byte-cap.log", "first WARN\nsecond WARN\n" + new string('a', 140_000));
+        var result = await _searchService.SearchFileAsync(path,
+            new SearchRequest { Query = "WARN", MaxHitsPerFile = 1, UseByteLocations = true }, FileEncoding.Utf8);
+
+        Assert.Null(result.Error);
+        Assert.True(result.HitLimitExceeded);
+        Assert.False(result.IsEvaluationComplete);
+        Assert.Equal(2, result.EvaluatedThroughLine);
+        Assert.Equal("first WARN\nsecond WARN\n".Length, result.EvaluatedThroughByte);
+        Assert.True(result.ByteSnapshot?.RawLength > result.EvaluatedThroughByte);
+    }
+
+    [Theory]
+    [InlineData("include", false)]
+    [InlineData("include", true)]
+    [InlineData("absent", false)]
+    [InlineData("absent", true)]
+    public async Task ByteFilterMapResolvesRanksAcrossUniformAndMixedBlocks(string query, bool invert)
+    {
+        const int length = 8_202;
+        var rows = Enumerable.Range(1, length).Select(i => i > 8_192 || i > 4_096 && i % 2 == 0 ? "include" : "skip").ToArray();
+        var path = await CreateTestFile("byte-filter.log", string.Join("\r\n", rows));
+        var request = new SearchRequest
+        {
+            Query = query,
+            Usage = SearchRequestUsage.FilterApply,
+            UseByteLocations = true,
+            ByteFilterExcludeMatches = invert
+        };
+        var result = await _searchService.FilterFileAsync(path, request, FileEncoding.Utf8);
+        Assert.Null(result.Error);
+        Assert.Empty(result.MatchingLineNumbers);
+        var map = Assert.IsType<ByteFilterMap>(result.ByteMap);
+        Assert.Equal(length, map.PhysicalRows);
+        var expected = rows.Select((row, index) => (Row: row, Ordinal: index + 1L))
+            .Where(item => (item.Row == query) != invert).Select(item => item.Ordinal).ToArray();
+        Assert.Equal(expected.Length, map.VisibleRows);
+        Assert.Equal(expected, Enumerable.Range(1, length).Select(i => (long)i).Where(map.Includes));
+        Assert.Equal(-1, map.LocateDisplayRank(expected.Length));
+        for (var rank = 0; rank < expected.Length; rank++)
+        {
+            var block = map.Blocks[map.LocateDisplayRank(rank)];
+            Assert.InRange(expected[rank], block.FirstOrdinal, block.FirstOrdinal + block.PhysicalRows - 1);
+            Assert.InRange(rank, block.VisibleBefore, block.VisibleBefore + block.VisibleRows - 1);
+        }
+        Assert.InRange(map.RetainedBytes, 1, 1024);
+
+        await using var source = await ByteLogFile.OpenAsync(path, FileEncoding.Utf8, 1, default);
+        var start = expected.Length / 2;
+        var window = await ByteFilteredWindowReader.ReadAsync(source, map, start, 7, default);
+        Assert.Equal(expected.Skip(start).Take(7).Select(ordinal => (rows[checked((int)ordinal - 1)], (long?)ordinal)),
+            window.Rows.Select(row => (row.Text, row.PhysicalLineNumber)));
+        Assert.InRange(window.ManagedBytesRead, 0, ByteWindowReader.MaximumWindowBytes);
+    }
+
+    [Fact]
+    public async Task ByteFilterUsesDirectBoundsForRareMatches()
+    {
+        var log = string.Concat(Enumerable.Repeat("skip historical line\n", 6000)) + "rare match\r\nlast\n";
+        var path = await CreateTestFile("rare-filter.log", log);
+        var result = await _searchService.FilterFileAsync(path,
+            new SearchRequest { Query = "rare match", Usage = SearchRequestUsage.FilterApply, UseByteLocations = true }, FileEncoding.Utf8);
+        var map = Assert.IsType<ByteFilterMap>(result.ByteMap);
+        var block = map.Blocks[map.LocateDisplayRank(0)];
+        Assert.Single(block.SparseRows!);
+        await using var source = await ByteLogFile.OpenAsync(path, FileEncoding.Utf8, 1, default);
+        var window = await ByteFilteredWindowReader.ReadAsync(source, map, 0, 30, default);
+        var row = Assert.Single(window.Rows);
+        Assert.Equal(6001, row.PhysicalLineNumber);
+        Assert.Equal("rare match", row.Text);
+        Assert.Equal(12, window.ManagedBytesRead);
+    }
+
+    [Theory]
     [InlineData(false, 3)]
     [InlineData(true, 2)]
     public async Task LiteralSearch_AdjacentUnicodeAndOverlappingCandidates(bool caseSensitive, int expectedCount)
@@ -521,9 +628,11 @@ public class SearchServiceTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ResultCheckpoint_ContinuesWithinFileWithoutRepeatingLines(bool regex)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ResultCheckpoint_ContinuesWithinFileWithoutRepeatingLines(bool regex, bool byteLocations)
     {
         var path = await CreateTestFile("many.log", string.Join("\r\n", Enumerable.Repeat("hit hit", 2_103)));
         var entered = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -534,7 +643,8 @@ public class SearchServiceTests : IAsyncLifetime
             return resume.Task;
         });
         await checkpoint.ReportAsync("previous.log", 100_000);
-        var request = new SearchRequest { Query = "hit", IsRegex = regex, ResultCheckpoint = checkpoint };
+        var request = new SearchRequest { Query = "hit", IsRegex = regex, ResultCheckpoint = checkpoint,
+            UseByteLocations = byteLocations };
         var scan = _searchService.SearchFileAsync(path, request.Clone(), FileEncoding.Utf8);
         try
         {

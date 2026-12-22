@@ -103,7 +103,8 @@ internal sealed class TabWorkspaceService
         IEncodingDetectionService encodingDetectionService,
         LogFileCatalogService? fileCatalogService = null,
         IUiDispatcher? uiDispatcher = null,
-        Func<string, DateTime?>? lastModifiedLocalProvider = null)
+        Func<string, DateTime?>? lastModifiedLocalProvider = null,
+        bool useByteNavigation = false)
     {
         _host = host;
         _fileCatalogService = fileCatalogService ?? new LogFileCatalogService(fileRepo);
@@ -112,7 +113,7 @@ internal sealed class TabWorkspaceService
         _encodingDetectionService = encodingDetectionService;
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
         _fileSessionRegistry = new FileSessionRegistry(logReader, tailService, encodingDetectionService,
-            _uiDispatcher, lastModifiedLocalProvider: lastModifiedLocalProvider);
+            _uiDispatcher, lastModifiedLocalProvider: lastModifiedLocalProvider, useByteNavigation: useByteNavigation);
         SetForegroundDashboard(host.CurrentScopeDashboardId);
     }
 
@@ -592,6 +593,7 @@ internal sealed class TabWorkspaceService
                 RequestedEncoding = state.RequestedEncoding,
                 IsPinned = state.IsPinned,
                 ViewportStartLine = state.ViewportStartLine,
+                ByteAnchor = state.ByteAnchor,
                 NavigateToLineNumber = state.NavigateToLineNumber,
                 FilterSnapshot = snapshot == null ? null : LogFilterSession.CloneSnapshot(snapshot)
             },
@@ -855,9 +857,12 @@ internal sealed class TabWorkspaceService
         if (prepared.Tab.IsShutdownOrDisposed)
             return;
         await _host.MaterializeStoredFilterStateAsync(prepared.Tab, ct).WaitAsync(ct);
-        if (prepared.Tab.IsShutdownOrDisposed)
+        if (prepared.Tab.IsShutdownOrDisposed || prepared.Tab.IsAwaitingByteFilter)
             return;
-        await prepared.Tab.CompletePreviewTransitionAsync();
+        if (prepared.Tab.UsesByteNavigation)
+            prepared.Tab.SetDashboardContentRestoring(false);
+        else
+            await prepared.Tab.CompletePreviewTransitionAsync();
         if (prepared.ShouldClearRecentState && !prepared.Tab.IsShutdownOrDisposed)
         {
             prepared.Tab.UnrestoredRecentState = null;
@@ -921,6 +926,7 @@ internal sealed class TabWorkspaceService
             RequestedEncoding = state.RequestedEncoding,
             IsPinned = state.IsPinned,
             ViewportStartLine = state.ViewportStartLine,
+            ByteAnchor = state.ByteAnchor,
             NavigateToLineNumber = state.NavigateToLineNumber,
             FilterSnapshot = preserveFilterSnapshots && state.FilterSnapshot != null
                 ? LogFilterSession.CloneSnapshot(state.FilterSnapshot)

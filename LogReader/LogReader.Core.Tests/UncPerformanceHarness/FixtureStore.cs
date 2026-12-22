@@ -122,7 +122,7 @@ internal static class FixtureStore
             RejectReparsePoint(uncDirectory);
             RejectReparsePoint(path);
         }
-        return CaptureFileAsync(label, path, encoding, hashContent, 3584L * 1024 * 1024, ct);
+        return CaptureFileAsync(label, path, encoding, hashContent, 5_000_000_000, ct);
     }
 
     private static async Task<FixtureFile> CaptureFileAsync(string label, string path, FileEncoding encoding,

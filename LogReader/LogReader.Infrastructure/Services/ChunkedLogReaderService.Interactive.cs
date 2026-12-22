@@ -32,6 +32,8 @@ public partial class ChunkedLogReaderService
         private readonly string _path;
         private readonly FileEncoding _encoding;
         private readonly InteractiveIndexDiagnostics? _diagnostics = InteractiveIndexDiagnostics.Current;
+        private readonly BaselineIoDiagnostics? _baseline = BaselineIoDiagnostics.Current;
+        private readonly IDisposable? _buildWork;
         private readonly byte[] _buffer = new byte[BufferSize];
         private readonly byte[] _prefix = new byte[64];
         private readonly byte[] _boundary = new byte[64];
@@ -42,7 +44,7 @@ public partial class ChunkedLogReaderService
         private DateTime _observedWriteTime;
         private FileStream? _stream;
         private LineIndex? _index;
-        private NewlineScanState _newlineState;
+        private ByteNewlineScanner.State _newlineState;
         private long _extent;
         private long _position;
         private DateTime _initialWriteTime;
@@ -51,7 +53,10 @@ public partial class ChunkedLogReaderService
         private bool _disposed;
 
         public InteractiveIndexBuild(ChunkedLogReaderService owner, string path, FileEncoding encoding)
-            => (_owner, _path, _encoding) = (owner, path, encoding);
+        {
+            (_owner, _path, _encoding) = (owner, path, encoding);
+            _buildWork = _baseline?.StartWork("interactiveIndexBuild");
+        }
 
         public InteractiveIndexProgress Progress => new(_position, _extent, _attempt, _complete);
         public bool CanResume => _index?.GenerationToken.IsKnown == true;
@@ -61,6 +66,7 @@ public partial class ChunkedLogReaderService
             ct.ThrowIfCancellationRequested();
             if (++_attempt > GenerationStabilityAttemptCount)
                 throw new IOException("The file changed repeatedly while its line index was being built.");
+            _baseline?.Record("interactiveIndexAttempt", _path);
             await SuspendAsync().ConfigureAwait(false);
             _index?.Dispose();
             _index = null;
@@ -79,7 +85,7 @@ public partial class ChunkedLogReaderService
                 _extent = 0;
             _position = preamble.ContentOffset;
             _stream.Position = _position;
-            _newlineState = new NewlineScanState();
+            _newlineState = new ByteNewlineScanner.State();
             _index = new LineIndex
             {
                 FilePath = _path,
@@ -132,10 +138,13 @@ public partial class ChunkedLogReaderService
         internal static async Task<bool> ReadEvidenceAsync(FileStream stream, Memory<byte> evidence, long offset, CancellationToken ct,
             Action<int>? observeRead = null)
         {
+            var diagnostics = BaselineIoDiagnostics.Current;
             var copied = 0;
             while (copied < evidence.Length)
             {
                 var read = await RandomAccess.ReadAsync(stream.SafeFileHandle, evidence[copied..], offset + copied, ct).ConfigureAwait(false);
+                diagnostics?.Read(observeRead == null ? "indexContinuity" : "previewContinuity",
+                    stream.Name, offset + copied, read);
                 observeRead?.Invoke(read);
                 if (read == 0) return false;
                 copied += read;
@@ -194,7 +203,7 @@ public partial class ChunkedLogReaderService
                     var readLimit = useLargeBlock ? LargeReadBufferSize : BufferSize;
                     var readStarted = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
                     var read = await ReadWithinSnapshotAsync(_stream!, buffer.AsMemory(0,
-                        Math.Min(readLimit, turnLimit - scanned)), _extent, ct).ConfigureAwait(false);
+                        Math.Min(readLimit, turnLimit - scanned)), _extent, ct, "interactiveIndexScan").ConfigureAwait(false);
                     _diagnostics?.Record(InteractiveIndexOperation.Read, readStarted, read);
                     if (read == 0)
                     {
@@ -224,7 +233,7 @@ public partial class ChunkedLogReaderService
                 await StartAsync(ct).ConfigureAwait(false);
                 return false;
             }
-            FlushPendingNewline(_index.LineOffsets, ref _newlineState);
+            FlushPendingNewline(_index.LineOffsets, _encoding, ref _newlineState);
             TrimTrailingEmptyLine(_index.LineOffsets, _position);
             TrimEmptyFileLine(_index.LineOffsets, _position);
             _index.FileSize = _position;
@@ -232,6 +241,7 @@ public partial class ChunkedLogReaderService
                 _owner.GetLastWriteTimeUtcOrDefault(_stream));
             _index.LineOffsets.CompleteBuild();
             _complete = true;
+            _baseline?.Record("interactiveIndexCompleted", _path);
             await SuspendAsync().ConfigureAwait(false);
             return true;
         }
@@ -256,6 +266,7 @@ public partial class ChunkedLogReaderService
         {
             var started = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
             var stream = OpenReadStream(_path, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            _baseline?.Record("interactiveIndexOpen", _path);
             _diagnostics?.Record(InteractiveIndexOperation.Open, started);
             return stream;
         }
@@ -274,6 +285,7 @@ public partial class ChunkedLogReaderService
             if (_disposed)
                 return;
             _disposed = true;
+            using var work = _buildWork;
             try { await SuspendAsync().ConfigureAwait(false); }
             finally
             {
@@ -286,6 +298,7 @@ public partial class ChunkedLogReaderService
     async Task<RecentLogPreview> IInteractiveLogReaderService.ReadRecentPreviewAsync(
         string filePath, FileEncoding encoding, CancellationToken ct)
     {
+        using var work = BaselineIoDiagnostics.Current?.StartWork("preview");
         await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, LogReadShare, bufferSize: 1,
             options: FileOptions.Asynchronous | FileOptions.RandomAccess);
         var snapshot = TryCaptureSnapshot(stream);
@@ -318,7 +331,7 @@ public partial class ChunkedLogReaderService
                    await InteractiveIndexBuild.MatchesEvidenceAsync(current, boundary, boundaryOffset, ct, ObserveRead).ConfigureAwait(false);
         }
 
-        var preamble = await ProbePreambleAsync(stream, extent, encoding, ct, ObserveRead).ConfigureAwait(false);
+        var preamble = await ProbePreambleAsync(stream, extent, encoding, ct, ObserveRead, "previewPreamble").ConfigureAwait(false);
         if (preamble.IsPartial || extent <= preamble.ContentOffset)
         {
             if (!await MatchesCurrentPreviewAsync().ConfigureAwait(false))
@@ -337,7 +350,7 @@ public partial class ChunkedLogReaderService
         var copied = 0;
         while (copied < buffer.Length)
         {
-            var read = await stream.ReadAsync(buffer[copied..], ct).ConfigureAwait(false);
+            var read = await ReadSourceAsync(stream, buffer[copied..], ct, "previewWindow").ConfigureAwait(false);
             if (read == 0) throw new EndOfStreamException("The file ended during preview capture.");
             ObserveRead(read);
             copied += read;
