@@ -1,3 +1,4 @@
+using LogReader.App.Controls;
 using LogReader.App.Views;
 using LogReader.App.ViewModels;
 using LogReader.Core;
@@ -179,18 +180,21 @@ public class LogViewportViewTests
                 finally { window.Close(); }
             });
 
-    [Fact]
-    public async Task LineNumberGutter_TracksTotalLinesAndFontSize()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ViewportHidesLineNumbersRegardlessOfLegacySetting(bool showLineNumbers)
     {
         await WpfTestHost.RunAsync(async () =>
         {
             var service = new LogReader.App.Services.WpfLogAppearanceService();
-            service.Apply(new AppSettings());
+            var settings = new AppSettings { ShowLineNumbers = showLineNumbers };
+            service.Apply(settings);
             using var viewModel = TestMainViewModelFactory.Create(
                 new StubLogFileRepository(), new StubLogGroupRepository(), new StubSettingsRepository(),
                 new StubLogReaderService(), new StubSearchService(), new StubFileTailService(),
                 new StubEncodingDetectionService(), enableLifecycleTimer: false);
-            var tab = CreateTab("line-number-width");
+            var tab = CreateTab("line-number-visibility", settings);
             await tab.LoadAsync();
             viewModel.Tabs.Add(tab);
             viewModel.SelectedTab = tab;
@@ -200,24 +204,14 @@ public class LogViewportViewTests
             {
                 WpfTestHost.ShowHidden(window);
                 await WpfTestHost.FlushAsync();
-                var number = Assert.IsType<TextBlock>(FindDescendant<TextBlock>(viewport, "LineNumberText"));
-                tab.TotalLines = 999;
-                await WpfTestHost.FlushAsync();
-                var smallWidth = number.Width;
-                tab.TotalLines = 999999999;
-                await WpfTestHost.FlushAsync();
-                var largeWidth = number.Width;
-                Assert.True(largeWidth > smallWidth);
-                var text = new FormattedText("999999999", System.Globalization.CultureInfo.InvariantCulture,
-                    FlowDirection.LeftToRight, new Typeface(number.FontFamily, number.FontStyle, number.FontWeight, number.FontStretch),
-                    number.FontSize, Brushes.Black, 1.0);
-                Assert.True(largeWidth >= text.WidthIncludingTrailingWhitespace);
-                service.Apply(new AppSettings { LogFontSize = 20 });
-                await WpfTestHost.FlushAsync();
-                Assert.True(number.Width > largeWidth);
-                tab.TotalLines = 10;
-                await WpfTestHost.FlushAsync();
-                Assert.True(number.Width < largeWidth);
+                var listBox = Assert.IsType<ListBox>(FindDescendant<ListBox>(viewport, "LogListBox"));
+                var row = Assert.IsType<LogLineViewModel>(listBox.Items[0]);
+                Assert.NotNull(row.DisplayLineNumber);
+                var container = Assert.IsType<ListBoxItem>(listBox.ItemContainerGenerator.ContainerFromItem(row));
+                var panel = Assert.IsType<LogLinePanel>(FindDescendant<LogLinePanel>(container));
+                var text = Assert.IsType<TextBlock>(Assert.Single(panel.Children));
+                Assert.Equal(row.Text, text.Text);
+                Assert.Equal(0, text.TranslatePoint(new Point(), panel).X);
             }
             finally
             {
@@ -901,17 +895,6 @@ public class LogViewportViewTests
                 var firstContainer = Assert.IsType<ListBoxItem>(listBox.ItemContainerGenerator.ContainerFromItem(firstLine));
                 var lineText = Assert.IsType<TextBlock>(FindDescendant<TextBlock>(firstContainer, "HighlightedLineText"));
                 Assert.Equal(Color.FromRgb(0xB9, 0x1C, 0x1C), Assert.IsType<SolidColorBrush>(lineText.Foreground).Color);
-
-                var lineNumberText = Assert.IsType<TextBlock>(FindDescendant<TextBlock>(firstContainer, "LineNumberText"));
-                Assert.Equal(Visibility.Visible, lineNumberText.Visibility);
-                var shownTextX = lineText.TranslatePoint(new Point(), firstContainer).X;
-                new LogReader.App.Services.WpfLogAppearanceService().Apply(new AppSettings { ShowLineNumbers = false });
-                await WpfTestHost.FlushAsync();
-                Assert.Equal(Visibility.Collapsed, lineNumberText.Visibility);
-                Assert.InRange(shownTextX - lineText.TranslatePoint(new Point(), firstContainer).X, 50, 52);
-                new LogReader.App.Services.WpfLogAppearanceService().Apply(new AppSettings());
-                await WpfTestHost.FlushAsync();
-                Assert.Equal(Visibility.Visible, lineNumberText.Visibility);
 
                 listBox.SelectedItem = firstLine;
                 await WpfTestHost.FlushAsync();

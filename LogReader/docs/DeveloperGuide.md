@@ -143,7 +143,7 @@ Parallel test execution note:
 
 ## Dashboard loading
 
-Dashboard loads publish stable tab placeholders while shared file sessions open and verify a captured extent. The selected tab reads a viewport of at most 1 MiB plus encoding and continuity probes. Each session retains at most 1 MiB of raw pages, with an 8 MiB cache ceiling across the registry. Selected tabs can navigate as soon as the source is readable. The scrollbar maps to byte positions and wheel input steps across row boundaries. The gutter uses known physical ordinals. An explicit physical-line lookup may count forward on demand.
+Dashboard loads publish stable tab placeholders while shared file sessions open and verify a captured extent. The selected tab reads a viewport of at most 1 MiB plus encoding and continuity probes. Each session retains at most 1 MiB of raw pages, with an 8 MiB cache ceiling across the registry. Selected tabs can navigate as soon as the source is readable. The scrollbar maps to byte positions and wheel input steps across row boundaries. An explicit physical-line lookup may count forward on demand.
 
 The shared session scheduler prioritizes visible window requests and foreground opens. Dashboard admission allows at most 24 operations globally, four per UNC host and share, two per local root and one for unknown paths. Background work can admit one item at a time. Each multi-file search/filter batch uses the same topology bounds with a global cap of 32. Mapped drives use their reported path topology. Work holds admission until the underlying file operation completes, including when its caller cancels a blocked OS operation.
 

@@ -23,7 +23,7 @@ public sealed class LogLinePanel : StackPanel
     protected override void OnVisualChildrenChanged(DependencyObject visualAdded, DependencyObject visualRemoved)
     {
         base.OnVisualChildrenChanged(visualAdded, visualRemoved);
-        if (visualAdded is TextBlock && Children.Count == 2)
+        if (visualAdded is TextBlock && Children.Count == 1)
             UpdateTextPresenter();
     }
 
@@ -36,7 +36,7 @@ public sealed class LogLinePanel : StackPanel
 
     private void UpdateTextPresenter()
     {
-        if (Children.Count < 2 || Children[1] is not TextBlock standard)
+        if (Children.Count == 0 || Children[0] is not TextBlock standard)
             return;
 
         if (LineText is not { } text || FlowDirection != FlowDirection.LeftToRight ||

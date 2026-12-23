@@ -28,8 +28,6 @@ public partial class LogTabViewModel
             ReferenceEquals(_viewportService.AppliedByteMap, ActiveByteFilterMap)
         : ShowIndexedContent;
 
-    public int GutterLineNumberHint => UsesByteNavigation ? 1_000_000_000 : TotalLines;
-
     internal void NotifyByteViewportChanged()
     {
         if (_selectingFragmentRow is { } fragment && (!CanReadByteViewport || !_visibleLines.Contains(fragment)))

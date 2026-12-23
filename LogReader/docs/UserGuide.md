@@ -63,7 +63,7 @@ Tab shortcuts:
 
 ## Read and Navigate Logs
 
-Each tab shows line numbers and log text in the configured monospace font.
+Each tab shows log text in the configured monospace font.
 
 Viewer behavior:
 
@@ -126,7 +126,7 @@ Folder and dashboard expansion is remembered across normal restarts, including e
 
 The selected file shows a window of log rows as soon as it can be read. The scrollbar can jump across the file immediately. The status bar shows the current byte position and the captured file size. Auto-scroll opens at the newest rows. A manual view can start at the beginning or restore its saved position.
 
-The gutter shows physical line numbers when they are known, such as at the beginning of the file or when opening a search result. It can be blank after a scrollbar jump. Search and filter scan the requested content when you run them. Opening, scrolling, and following the end use bounded reads.
+Search and filter scan the requested content when you run them. Opening, scrolling, and following the end use bounded reads.
 
 WeezTail expects log writers to append data, truncate the file, or replace it during rotation. A same-size edit inside existing content can escape the reader's change checks.
 
