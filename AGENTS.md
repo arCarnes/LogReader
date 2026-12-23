@@ -10,6 +10,12 @@
 - Do not introduce new build or test failures.
 - During multi-step work, keep the project buildable between major edits when practical.
 
+## Performance benchmarks
+- Prioritize UNC performance because most production logs are on UNC paths. Include a representative UNC share in performance benchmarks and report UNC results separately from local disk results.
+- Keep sub-1 MB logs in the benchmark mix to catch small-file regressions. Also test common 50–100 MB logs and files over 1 GB, including a case near the 5 GB upper end. Report the file size and bytes actually scanned so a prefix scan is easy to distinguish from a full-file scan.
+- Report both elapsed time and percentage change. Weigh regressions and improvements by their absolute impact on representative workloads. A 20% change on a tiny search can matter less than a 10% change on a full scan of a large file.
+- Use fixtures with a realistic mix of short, medium, long, and extra-long lines. Include lines around 10,000 characters in that mix.
+
 ## Test reliability
 - Run async WPF/view-model tests that observe UI state inside `WpfTestHost`, including setup, assertions, and cleanup. Immediate dispatchers do not serialize background work.
 - Make test doubles safe for worker-thread calls; synchronize shared counters and collections.
