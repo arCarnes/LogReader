@@ -3,10 +3,10 @@
     <RestoreUseStaticGraphEvaluation>true</RestoreUseStaticGraphEvaluation>
     <RestoreBuildInParallel>false</RestoreBuildInParallel>
     <BuildInParallel>false</BuildInParallel>
-    <Version>2.1.14</Version>
-    <AssemblyVersion>2.1.14.0</AssemblyVersion>
-    <FileVersion>2.1.14.0</FileVersion>
-    <InformationalVersion>2.1.14</InformationalVersion>
+    <Version>2.1.15</Version>
+    <AssemblyVersion>2.1.15.0</AssemblyVersion>
+    <FileVersion>2.1.15.0</FileVersion>
+    <InformationalVersion>2.1.15</InformationalVersion>
     <Product>WeezTail</Product>
   </PropertyGroup>
 </Project>

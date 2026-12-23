@@ -17,23 +17,22 @@ public class LongLogLineTextTests
         {
             var panel = new LogLinePanel();
             TextElement.SetFontFamily(panel, new FontFamily("Consolas"));
-            panel.Children.Add(new TextBlock());
             var nativeText = new TextBlock();
             panel.Children.Add(nativeText);
 
             panel.LineText = new string('p', 3_000);
             Assert.Equal(Visibility.Collapsed, nativeText.Visibility);
-            Assert.IsType<LongLogLineText>(panel.Children[2]);
+            Assert.IsType<LongLogLineText>(panel.Children[1]);
 
             TextElement.SetFontFamily(panel, new FontFamily("Arial"));
-            Assert.Equal(2, panel.Children.Count);
+            Assert.Single(panel.Children);
             Assert.Equal(Visibility.Visible, nativeText.Visibility);
             TextElement.SetFontFamily(panel, new FontFamily("Consolas"));
-            Assert.IsType<LongLogLineText>(panel.Children[2]);
+            Assert.IsType<LongLogLineText>(panel.Children[1]);
 
             panel.LineText = "short";
-            Assert.Equal(2, panel.Children.Count);
-            Assert.Same(nativeText, panel.Children[1]);
+            Assert.Single(panel.Children);
+            Assert.Same(nativeText, panel.Children[0]);
             Assert.Equal(Visibility.Visible, nativeText.Visibility);
             return Task.CompletedTask;
         });
