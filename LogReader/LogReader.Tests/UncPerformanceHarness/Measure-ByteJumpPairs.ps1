@@ -1,5 +1,7 @@
+[CmdletBinding(DefaultParameterSetName = 'Indexed')]
 param(
-    [Parameter(Mandatory)][string]$FrozenRuntime,
+    [Parameter(Mandatory, ParameterSetName = 'Indexed')][string]$FrozenRuntime,
+    [Parameter(Mandatory, ParameterSetName = 'Byte')][string]$ByteBaselineHarness,
     [Parameter(Mandatory)][string]$TimingHarness,
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string]$OutputDirectory,
@@ -11,7 +13,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$runtimePath = (Resolve-Path -LiteralPath $FrozenRuntime).Path
+$bytePair = $PSCmdlet.ParameterSetName -eq 'Byte'
+$baselinePath = (Resolve-Path -LiteralPath $(if ($bytePair) { $ByteBaselineHarness } else { $FrozenRuntime })).Path
 $timingPath = (Resolve-Path -LiteralPath $TimingHarness).Path
 $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $resultsPath = [IO.Path]::GetFullPath($OutputDirectory)
@@ -47,7 +50,8 @@ if ($peerManifestPath) {
     }
     $dashboardInputs = @($peerPaths | ForEach-Object { @{ path = $_; sha256 = $small[0].$variant.sha256 } })
 }
-$scenario = if ($Appends) { 'ui-byte-append-timing' } elseif ($Workflows) { 'ui-byte-workflow-timing' }
+$scenario = if ($Appends) { 'ui-byte-append-timing' } elseif ($Workflows -and $bytePair) { 'ui-byte-workflow-diagnostic' }
+    elseif ($Workflows) { 'ui-byte-workflow-timing' }
     elseif ($Contention) { 'ui-byte-contention' } elseif ($peerManifestPath) { 'ui-byte-dashboard-scale' } else { 'ui-byte-jump-timing' }
 
 New-Item -ItemType Directory -Path $resultsPath | Out-Null
@@ -55,10 +59,13 @@ $baseline = Join-Path $resultsPath 'baseline'
 $candidate = Join-Path $resultsPath 'candidate'
 foreach ($path in @($baseline, $candidate)) {
     New-Item -ItemType Directory -Path $path | Out-Null
-    Copy-Item -Path (Join-Path $timingPath '*') -Destination $path -Recurse
+    $harness = if ($bytePair -and $path -eq $baseline) { $baselinePath } else { $timingPath }
+    Copy-Item -Path (Join-Path $harness '*') -Destination $path -Recurse
 }
-foreach ($assembly in @('WeezTail.dll', 'LogReader.Infrastructure.dll', 'LogReader.Core.dll', 'CommunityToolkit.Mvvm.dll')) {
-    Copy-Item -LiteralPath (Join-Path $runtimePath $assembly) -Destination $baseline -Force
+if (-not $bytePair) {
+    foreach ($assembly in @('WeezTail.dll', 'LogReader.Infrastructure.dll', 'LogReader.Core.dll', 'CommunityToolkit.Mvvm.dll')) {
+        Copy-Item -LiteralPath (Join-Path $baselinePath $assembly) -Destination $baseline -Force
+    }
 }
 $baselineHash = (Get-FileHash -LiteralPath (Join-Path $baseline 'WeezTail.dll')).Hash
 $candidateHash = (Get-FileHash -LiteralPath (Join-Path $candidate 'WeezTail.dll')).Hash
@@ -100,14 +107,15 @@ for ($round = 1; $round -le 2; $round++) {
         foreach ($mode in $runs) {
             $runtime = if ($mode -eq 'baseline') { $baseline } else { $candidate }
             $samplePath = Join-Path $resultsPath ('session-{0}-pair-{1}-{2}.json' -f $round, $number, $mode)
-            $sampleArguments = @($scenario, $mode, $manifestPath, $Fixture)
+            $navigation = if ($bytePair) { 'candidate' } else { $mode }
+            $sampleArguments = @($scenario, $navigation, $manifestPath, $Fixture)
             if ($peerManifestPath) { $sampleArguments += $peerManifestPath }
             & dotnet (Join-Path $runtime 'LogReader.Tests.dll') @sampleArguments $samplePath
             if ($LASTEXITCODE -ne 0) {
                 throw "The $mode timing process failed in session $round, pair $number."
             }
             $sample = Get-Content -LiteralPath $samplePath -Raw | ConvertFrom-Json
-            if ($sample.fixtureSha256 -ne $source.sha256 -or $sample.milestones.renderedJump -le 0) {
+            if ($sample.fixtureSha256 -ne $source.sha256 -or $sample.fixtureBytes -ne $source.bytes -or $sample.milestones.renderedJump -le 0) {
                 throw 'A measurement did not verify the selected fixture and rendered destination.'
             }
             $samples[$mode] = $sample.milestones
@@ -143,6 +151,7 @@ for ($round = 1; $round -le 2; $round++) {
     fixtureBytes = $source.bytes
     fixtureSha256 = $source.sha256
     scenario = $scenario
+    baselineNavigation = if ($bytePair) { 'byte' } else { 'indexed' }
     baselineApplicationSha256 = $baselineHash
     candidateApplicationSha256 = $candidateHash
     cacheCondition = 'Uncontrolled OS and SMB caches. Each session starts after fixture verification. No application warmup.'

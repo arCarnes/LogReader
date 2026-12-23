@@ -3,9 +3,12 @@ namespace LogReader.App.ViewModels;
 using System.Collections.ObjectModel;
 using System.Windows.Threading;
 using LogReader.App.Services;
+using LogReader.Core.Interfaces;
 
 public partial class MainViewModel
 {
+    ISearchService ITabWorkspaceHost.SearchService => _searchService;
+
     bool ITabWorkspaceHost.HasStoredFilterState(LogTabViewModel tab) => this.FilterPanel.HasStoredFilterState(tab);
 
     GroupFileMemberViewModel? ITabWorkspaceHost.FindFollowedDashboardMember(string dashboardId, string path)

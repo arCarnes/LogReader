@@ -80,9 +80,6 @@ internal sealed class TabWorkspaceService
 
     private readonly ITabWorkspaceHost _host;
     private readonly LogFileCatalogService _fileCatalogService;
-    private readonly ILogReaderService _logReader;
-    private readonly IFileTailService _tailService;
-    private readonly IEncodingDetectionService _encodingDetectionService;
     private readonly IUiDispatcher _uiDispatcher;
     private readonly FileSessionRegistry _fileSessionRegistry;
     private readonly LogViewportCapacity _viewportCapacity = new();
@@ -103,17 +100,19 @@ internal sealed class TabWorkspaceService
         IEncodingDetectionService encodingDetectionService,
         LogFileCatalogService? fileCatalogService = null,
         IUiDispatcher? uiDispatcher = null,
-        Func<string, DateTime?>? lastModifiedLocalProvider = null,
-        bool useByteNavigation = false)
+        Func<string, DateTime?>? lastModifiedLocalProvider = null)
+        : this(host, fileRepo, new FileSessionRegistry(logReader, tailService, encodingDetectionService, uiDispatcher,
+            lastModifiedLocalProvider: lastModifiedLocalProvider), fileCatalogService, uiDispatcher)
+    {
+    }
+
+    internal TabWorkspaceService(ITabWorkspaceHost host, ILogFileRepository fileRepo, FileSessionRegistry sessions,
+        LogFileCatalogService? fileCatalogService, IUiDispatcher? uiDispatcher)
     {
         _host = host;
         _fileCatalogService = fileCatalogService ?? new LogFileCatalogService(fileRepo);
-        _logReader = logReader;
-        _tailService = tailService;
-        _encodingDetectionService = encodingDetectionService;
         _uiDispatcher = uiDispatcher ?? WpfUiDispatcher.Instance;
-        _fileSessionRegistry = new FileSessionRegistry(logReader, tailService, encodingDetectionService,
-            _uiDispatcher, lastModifiedLocalProvider: lastModifiedLocalProvider, useByteNavigation: useByteNavigation);
+        _fileSessionRegistry = sessions;
         SetForegroundDashboard(host.CurrentScopeDashboardId);
     }
 
@@ -138,7 +137,7 @@ internal sealed class TabWorkspaceService
 
     public LogTabViewModel? FindOpenTab(string filePath, string? scopeDashboardId)
     {
-        if (scopeDashboardId == null && _logReader is IInteractiveLogReaderService)
+        if (scopeDashboardId == null && _fileSessionRegistry.SupportsInteractiveOpen)
             filePath = Path.GetFullPath(filePath);
         return _host.Tabs.FirstOrDefault(tab =>
             string.Equals(tab.FilePath, filePath, StringComparison.OrdinalIgnoreCase) &&
@@ -202,7 +201,7 @@ internal sealed class TabWorkspaceService
 
         ct.ThrowIfCancellationRequested();
         var existing = FindOpenTab(filePath, scopeDashboardId);
-        if (scopeDashboardId == null && _logReader is IInteractiveLogReaderService)
+        if (scopeDashboardId == null && _fileSessionRegistry.SupportsInteractiveOpen)
         {
             var path = Path.GetFullPath(filePath);
             if (existing == null || _adHocOpens.ContainsKey(path))
@@ -618,8 +617,8 @@ internal sealed class TabWorkspaceService
         Func<bool>? supersededByRollover = null,
         Action<LogTabViewModel>? onAdHocPlaceholder = null)
     {
-        var showAdHocPreview = scopeDashboardId == null && _logReader is IInteractiveLogReaderService;
-        if (scopeDashboardId != null || showAdHocPreview)
+        var deferAdHocLoad = scopeDashboardId == null && _fileSessionRegistry.SupportsInteractiveOpen;
+        if (scopeDashboardId != null || deferAdHocLoad)
         {
             using var placeholder = await CreateFilePlaceholderAsync(filePath, scopeDashboardId, settings, ct,
                 encoding: encoding, isPinned: isPinned);
@@ -628,7 +627,7 @@ internal sealed class TabWorkspaceService
             var tab = placeholder.Tab;
             try
             {
-                if (showAdHocPreview)
+                if (deferAdHocLoad)
                     onAdHocPlaceholder?.Invoke(tab);
                 await tab.AwaitDashboardLoadAsync(placeholder.LoadAsync(), ct, supersededByRollover);
                 ct.ThrowIfCancellationRequested();
@@ -741,16 +740,14 @@ internal sealed class TabWorkspaceService
         var tab = new LogTabViewModel(
             followed?.FileId ?? entry!.Id,
             filePath,
-            _logReader,
-            _tailService,
-            _encodingDetectionService,
             settings,
             skipInitialEncodingResolution: true,
             _fileSessionRegistry,
             initialEncoding,
             scopeDashboardId,
             _uiDispatcher,
-            _viewportCapacity)
+            _viewportCapacity,
+            _host.SearchService)
         {
             CustomDisplayName = followed?.CustomDisplayName ?? entry?.DisplayName,
             AutoScrollEnabled = _host.GlobalAutoScrollEnabled,

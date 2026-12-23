@@ -7,7 +7,7 @@ using LogReader.Core;
 using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 
-public partial class SearchService : ISearchService, IIncrementalDiskSearchService
+public partial class SearchService : ISearchService, IIncrementalDiskSearchService, IByteSearchService
 {
     private const int BufferSize = 256 * 1024; // 256KB read buffer for search
     private const FileShare LogReadShare = FileShare.ReadWrite | FileShare.Delete;

@@ -3,35 +3,36 @@ namespace LogReader.App.ViewModels;
 using System.IO;
 using System.Text.RegularExpressions;
 using LogReader.App.Services;
+using LogReader.Core.Interfaces;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
 
 public partial class LogTabViewModel
 {
-    private long? _unfilteredByteOffset;
-    private long? _pendingByteFilterRank;
-    private SearchService? _byteFilterEvaluator;
+    private (ByteLogSnapshot Snapshot, long Offset)? _unfilteredBytePosition;
+    private readonly ISearchService? _searchService;
 
     internal ByteFilterMap? ActiveByteFilterMap => _filterSession.ByteMap;
+    internal SemaphoreSlim DebugFilterMutationGate => _filterMutationGate;
 
     private bool IsByteFilterSnapshotCompatible(LogFilterSession.FilterSnapshot snapshot)
         => snapshot.ByteMap is { } map && _session.ReadableSnapshot is { } current &&
-            map.Snapshot.Generation.IsKnown && map.Snapshot.Generation == current.Generation &&
-            map.Snapshot.Encoding == current.Encoding && map.Snapshot.PreambleLength == current.PreambleLength &&
+            map.Snapshot.Generation.IsKnown && current.HasSameSourceAs(map.Snapshot) &&
             map.Snapshot.RawLength <= current.RawLength && map.EvaluatedEnd <= current.DecodableEnd &&
             snapshot.GenerationEvidence.Correlation == FileGenerationCorrelation.Current &&
             string.Equals(snapshot.CorrelatedTabInstanceId, TabInstanceId, StringComparison.Ordinal) &&
             snapshot.CorrelatedSearchContentVersion == SearchContentVersion;
 
     private async Task<bool> TryCommitByteFilterSnapshotAsync(LogFilterSession.FilterSnapshot snapshot, CancellationToken ct,
-        long? restoreVersion = null)
+        long? restoreVersion = null, RecentByteAnchor? restoreAnchor = null)
     {
         if (snapshot is { ByteMap: { } map, FilterRequest: { } predicate, IsTailEvaluationPaused: false } &&
             _session.ReadableSnapshot is { } current && map.EvaluatedEnd < current.DecodableEnd && IsByteFilterSnapshotCompatible(snapshot))
         {
+            if (_searchService is not IByteSearchService evaluator)
+                return false;
             try
             {
-                var evaluator = _byteFilterEvaluator ??= new SearchService();
                 var advanced = await _session.ReadByteSourceAsync((source, token) =>
                     evaluator.AdvanceByteFilterAsync(source, FilePath, predicate, map, token), ct).ConfigureAwait(false);
                 if (advanced.ByteMap is not { } next || advanced.Error != null)
@@ -47,28 +48,31 @@ public partial class LogTabViewModel
         await _filterMutationGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            return await InvokeOnUiAsync(() =>
+            var committed = await InvokeOnUiAsync(() =>
             {
-                ct.ThrowIfCancellationRequested();
-                if (!IsByteFilterSnapshotCompatible(snapshot) || IsShutdownOrDisposed ||
+                if (ct.IsCancellationRequested || !IsByteFilterSnapshotCompatible(snapshot) || IsShutdownOrDisposed ||
                     !snapshot.IsTailEvaluationPaused && snapshot.ByteMap!.EvaluatedEnd != _session.ReadableSnapshot?.DecodableEnd ||
                     restoreVersion is { } version && Volatile.Read(ref _filterMutationVersion) != version)
                     return false;
 
-                if (!IsFilterActive && _viewportService.ByteWindow != null)
-                    _unfilteredByteOffset = _viewportService.ByteViewportOffset;
+                if (!IsFilterActive && _viewportService.ByteWindow is { } viewport && viewport.Snapshot == _session.ReadableSnapshot)
+                    _unfilteredBytePosition = (viewport.Snapshot, _viewportService.ByteViewportOffset);
                 _viewportService.DeferViewportUpdates();
                 _filterSession.RestoreSnapshot(snapshot, TotalLines);
                 Interlocked.Increment(ref _filterMutationVersion);
-                _waitForRestoredFilter = false;
-                _pendingByteFilterRank = null;
+                _pendingBytePosition = restoreAnchor is { } anchor ? new(Anchor: anchor) : null;
                 ResetHorizontalContentMinWidth();
                 ResetSelection();
                 RaiseFilterPropertiesChanged();
+                SetFilterRestoreWait(false);
                 NotifyByteViewportChanged();
+                OnPropertyChanged(nameof(LoadingProgressText));
                 OnPropertyChanged(nameof(PreviewStatusText));
                 return true;
             }).ConfigureAwait(false);
+            if (!committed)
+                ct.ThrowIfCancellationRequested();
+            return committed;
         }
         finally
         {
@@ -79,12 +83,11 @@ public partial class LogTabViewModel
     private async Task<bool> AdvanceActiveByteFilterAsync(ByteSnapshotAdvance update, CancellationToken ct)
     {
         if (_filterSession.CaptureSnapshot() is not { ByteMap: { } previous, FilterRequest: { } predicate, IsTailEvaluationPaused: false } ||
-            previous.EvaluatedEnd >= update.Current.DecodableEnd || !_session.HasReadableFile)
+            previous.EvaluatedEnd >= update.Current.DecodableEnd || !_session.HasReadableFile ||
+            _searchService is not IByteSearchService evaluator)
             return false;
 
         var session = _session;
-        var evaluator = _byteFilterEvaluator ??= new SearchService();
-        var priorRank = _viewportService.ByteDisplayRank;
         try
         {
             var result = await session.ReadByteSourceAsync((source, token) =>
@@ -95,7 +98,8 @@ public partial class LogTabViewModel
                 !_filterSession.ReplaceByteMap(previous, next, result.HasParseableTimestamps))
                 return false;
 
-            _pendingByteFilterRank = priorRank;
+            if (ReferenceEquals(_viewportService.AppliedByteMap, previous))
+                _pendingBytePosition ??= new(DisplayRank: _viewportService.ByteDisplayRank);
             Interlocked.Increment(ref _filterMutationVersion);
             ResetSelection();
             RaiseFilterPropertiesChanged();
@@ -118,19 +122,18 @@ public partial class LogTabViewModel
 
     private async Task<LogFilterSession.FilterSnapshot?> RebuildSavedByteFilterAsync(LogFilterSession.FilterSnapshot saved, CancellationToken ct)
     {
-        if (saved.FilterRequest is not { } predicate || !IsOpenReady || IsShutdownOrDisposed)
+        if (saved.FilterRequest is not { } predicate || !IsOpenReady || IsShutdownOrDisposed || _searchService is not { } searchService)
             return null;
         var generation = SearchContentVersion;
         var request = predicate.Clone();
         request.UseByteLocations = true;
         request.ByteFilterExcludeMatches = saved.LineSetMode == FilterLineSetMode.ExcludeMatching;
-        var result = await new SearchService().FilterFileAsync(FilePath, request, EffectiveEncoding, ct).ConfigureAwait(false);
+        var result = await searchService.FilterFileAsync(FilePath, request, EffectiveEncoding, ct).ConfigureAwait(false);
         if (result.ByteMap is not { } map || result.Error != null || SearchContentVersion != generation)
             return null;
         return new LogFilterSession.FilterSnapshot
         {
             ByteMap = map,
-            MatchingLineNumbers = [],
             LineSetMode = saved.LineSetMode,
             FilterRequest = request,
             StatusText = $"Filter active: {map.VisibleRows:N0} matching lines.",

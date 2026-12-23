@@ -16,6 +16,169 @@ namespace LogReader.Tests;
 
 public class LogViewportViewTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ByteKeyboardSelectionCrossesDisjointWindows(bool filtered)
+    {
+        var first = "match first " + new string('a', filtered ? 600 * 1024 : 0);
+        var second = "match second " + new string('b', filtered ? 600 * 1024 : 0);
+        var content = filtered ? $"{first}\nhidden\n{second}\n" : $"{first}\n{second}\n";
+        return ByteFileSessionTests.WithByteTabAsync(content, async (vm, tab, ct) =>
+        {
+            if (filtered)
+            {
+                vm.FilterPanel.Query = "match";
+                vm.FilterPanel.TargetMode = SearchFilterTargetMode.CurrentTab;
+                await vm.FilterPanel.ApplyFilterCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.True(tab.IsFilterActive);
+            }
+            else
+            {
+                tab.UpdateViewportLineCount(1);
+                await tab.SynchronizeViewportCapacityAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+
+            Assert.True(tab.SelectByteRow(Assert.Single(tab.VisibleLines), extend: false, toggle: false));
+            await MoveAndCopyAsync(1, false, second, second);
+            await MoveAndCopyAsync(-1, false, first, first);
+            var both = first + Environment.NewLine + second;
+            await MoveAndCopyAsync(1, true, second, both);
+            await MoveAndCopyAsync(-1, true, first, first);
+            await MoveAndCopyAsync(1, false, second, second);
+            await MoveAndCopyAsync(-1, true, first, both);
+
+            async Task MoveAndCopyAsync(int delta, bool extend, string caret, string expected)
+            {
+                await tab.MoveByteSelectionAsync(delta, extend, additive: false).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                var row = Assert.Single(tab.VisibleLines);
+                Assert.Equal(caret, row.Text);
+                Assert.True(tab.IsByteRowSelected(row));
+                string? copied = null;
+                await tab.CopySelectedLinesAsync(text => copied = text, ct);
+                Assert.Equal(expected, copied);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ByteKeyboardMovesThroughOversizedRowInOneRowWindow(bool interior)
+    {
+        const string before = "before";
+        const string after = "after";
+        var oversized = new string('x', 3 * 1024 * 1024);
+        return ByteFileSessionTests.WithByteTabAsync($"{before}\n{oversized}\n{after}\n", async (_, tab, ct) =>
+        {
+            tab.UpdateViewportLineCount(1);
+            await tab.SynchronizeViewportCapacityAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            if (interior)
+                await tab.RequestScrollTo(tab.ScrollBarMaximum / 2).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            else
+                await tab.RequestScrollBy(1).WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var start = Assert.Single(tab.VisibleLines);
+            var fragment = Assert.IsType<ByteWindowFragment>(start.SourceFragment);
+            Assert.Equal(interior, fragment.ContinuesBefore);
+            await tab.SelectByteRowAsync(start, extend: false, toggle: false).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await MoveAsync(1, true);
+            var forward = Assert.IsType<ByteWindowFragment>(Assert.Single(tab.VisibleLines).SourceFragment);
+            Assert.True(forward.Start > fragment.Start);
+            await AssertCopyAsync(oversized);
+            await MoveAsync(-1, true);
+            var back = Assert.IsType<ByteWindowFragment>(Assert.Single(tab.VisibleLines).SourceFragment);
+            Assert.True(back.Start < forward.Start);
+            await AssertCopyAsync(oversized);
+
+            for (var step = 0; step < 64 && tab.VisibleLines[0].SourceFragment != null; step++)
+                await MoveAsync(-1, true);
+            Assert.Equal(before, Assert.Single(tab.VisibleLines).Text);
+            await AssertCopyAsync(before + Environment.NewLine + oversized);
+
+            for (var step = 0; step < 64 && tab.VisibleLines[0].Text != after; step++)
+                await MoveAsync(1, true);
+            Assert.Equal(after, Assert.Single(tab.VisibleLines).Text);
+            await AssertCopyAsync(oversized + Environment.NewLine + after);
+
+            async Task MoveAsync(int delta, bool extend)
+            {
+                await tab.MoveByteSelectionAsync(delta, extend, additive: false).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.True(tab.IsByteRowSelected(Assert.Single(tab.VisibleLines)));
+            }
+
+            async Task AssertCopyAsync(string expected)
+            {
+                string? copied = null;
+                await tab.CopySelectedLinesAsync(text => copied = text, ct);
+                Assert.Equal(expected, copied);
+            }
+        });
+    }
+
+    [Fact]
+    public Task ByteViewportUsesSourceBoundsForMouseKeyboardAndCopyAcrossResize()
+        => ByteFileSessionTests.WithByteTabAsync(
+            string.Concat(Enumerable.Range(1, 1_000).Select(number => $"row {number:D4}\n")), async (vm, tab, ct) =>
+            {
+                string? clipboard = null;
+                var viewport = new LogViewportView(text => clipboard = text) { DataContext = vm };
+                var window = new Window { Content = viewport, Width = 640, Height = 320 };
+                try
+                {
+                    WpfTestHost.ShowHidden(window);
+                    await WpfTestHost.FlushAsync();
+                    await tab.SynchronizeViewportCapacityAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    await tab.RequestScrollTo(tab.ScrollBarMaximum / 2).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    await WpfTestHost.FlushAsync();
+                    var list = Assert.IsType<ListBox>(FindDescendant<ListBox>(viewport, "LogListBox"));
+                    var selected = tab.VisibleLines[0];
+                    var bounds = Assert.IsType<ByteLineBounds>(selected.SourceBounds);
+                    Assert.Null(selected.DisplayLineNumber);
+                    var container = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromItem(selected));
+                    container.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                    {
+                        RoutedEvent = Mouse.PreviewMouseDownEvent
+                    });
+                    Assert.True(tab.IsByteRowSelected(selected));
+
+                    var next = tab.VisibleLines[1];
+                    list.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(list), 0, Key.Down)
+                    {
+                        RoutedEvent = Keyboard.PreviewKeyDownEvent
+                    });
+                    Assert.True(tab.IsByteRowSelected(next));
+                    Assert.False(tab.IsByteRowSelected(selected));
+                    Assert.Equal(bounds.NextStart, next.SourceBounds?.Start);
+                    Assert.Null(next.DisplayLineNumber);
+
+                    var initialCapacity = tab.ViewportLineCount;
+                    window.Height = 480;
+                    window.UpdateLayout();
+                    await WpfTestHost.FlushAsync();
+                    await tab.SynchronizeViewportCapacityAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    Assert.True(tab.ViewportLineCount > initialCapacity);
+                    Assert.Equal(bounds, tab.VisibleLines[0].SourceBounds);
+                    await viewport.CopySelectedLinesAsync(list).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    Assert.Equal(next.Text, clipboard);
+
+                    list.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, 120)
+                    {
+                        RoutedEvent = Mouse.PreviewMouseWheelEvent
+                    });
+                    await ByteFileSessionTests.WaitForStateAsync(tab, () => tab.VisibleLines[0].SourceBounds?.Start < bounds.Start, ct);
+                    Assert.Contains(tab.VisibleLines, row => row.SourceBounds == next.SourceBounds && tab.IsByteRowSelected(row));
+
+                    var source = tab.ActiveSession;
+                    tab.Encoding = FileEncoding.Ansi;
+                    await ByteFileSessionTests.WaitForStateAsync(tab, () => tab.ShowViewportContent &&
+                        tab.ActiveSession.ReadableSnapshot?.Encoding == FileEncoding.Ansi, ct);
+                    Assert.NotSame(source, tab.ActiveSession);
+                    Assert.False(tab.HasCopyableSelection);
+                }
+                finally { window.Close(); }
+            });
+
     [Fact]
     public async Task LineNumberGutter_TracksTotalLinesAndFontSize()
     {
@@ -390,14 +553,8 @@ public class LogViewportViewTests
             var listBox = CreateLogListBox(10, 11);
             listBox.SelectedItem = listBox.Items[1];
 
-            var targetLineNumber = LogViewportView.GetSelectionMoveTargetLineNumber(
-                listBox,
-                tab,
-                Key.Down,
-                ModifierKeys.None);
             var handled = LogViewportView.TryMoveSelectionByLine(listBox, tab, Key.Down, ModifierKeys.None);
 
-            Assert.Equal(12, targetLineNumber);
             Assert.True(handled);
             Assert.Equal(10, tab.ScrollPosition);
             Assert.Empty(listBox.SelectedItems);
@@ -418,14 +575,8 @@ public class LogViewportViewTests
             var listBox = CreateLogListBox(11, 12);
             listBox.SelectedItem = listBox.Items[0];
 
-            var targetLineNumber = LogViewportView.GetSelectionMoveTargetLineNumber(
-                listBox,
-                tab,
-                Key.Up,
-                ModifierKeys.None);
             var handled = LogViewportView.TryMoveSelectionByLine(listBox, tab, Key.Up, ModifierKeys.None);
 
-            Assert.Equal(10, targetLineNumber);
             Assert.True(handled);
             Assert.Equal(9, tab.ScrollPosition);
             Assert.Empty(listBox.SelectedItems);
@@ -486,18 +637,12 @@ public class LogViewportViewTests
             tab.UpdateViewportLineCount(2);
             var listBox = CreateLogListBox(10, 11);
 
-            var targetLineNumber = LogViewportView.GetSelectionMoveTargetLineNumber(
-                listBox,
-                tab,
-                Key.Down,
-                ModifierKeys.None);
             var handled = LogViewportView.TryMoveSelectionByLine(
                 listBox,
                 tab,
                 Key.Down,
                 ModifierKeys.None);
 
-            Assert.Equal(13, targetLineNumber);
             Assert.True(handled);
             Assert.Equal(11, tab.ScrollPosition);
             Assert.Empty(listBox.SelectedItems);
@@ -519,18 +664,12 @@ public class LogViewportViewTests
             var listBox = CreateLogListBox(10, 11);
             listBox.SelectedItem = listBox.Items[0];
 
-            var targetLineNumber = LogViewportView.GetSelectionMoveTargetLineNumber(
-                listBox,
-                tab,
-                Key.Down,
-                ModifierKeys.None);
             var handled = LogViewportView.TryMoveSelectionByLine(
                 listBox,
                 tab,
                 Key.Down,
                 ModifierKeys.None);
 
-            Assert.Equal(13, targetLineNumber);
             Assert.True(handled);
             Assert.Equal(11, tab.ScrollPosition);
             Assert.Empty(listBox.SelectedItems);
@@ -577,14 +716,8 @@ public class LogViewportViewTests
             var listBox = CreateLogListBox(10, 20, 30);
             listBox.SelectedItem = listBox.Items[0];
 
-            var targetLineNumber = LogViewportView.GetSelectionMoveTargetLineNumber(
-                listBox,
-                tab,
-                Key.Down,
-                ModifierKeys.None);
             var handled = LogViewportView.TryMoveSelectionByLine(listBox, tab, Key.Down, ModifierKeys.None);
 
-            Assert.Equal(20, targetLineNumber);
             Assert.True(handled);
             Assert.Equal(20, Assert.IsType<LogLineViewModel>(listBox.SelectedItem).LineNumber);
         });

@@ -676,8 +676,7 @@ public partial class SearchPanelViewModel : ObservableObject, IDisposable
             if (target.Tab.UsesByteNavigation)
             {
                 if (target.ByteCursor is not { } cursor || !hasProvenGenerationContinuity ||
-                    target.Tab.ActiveSession.ReadableSnapshot is not { } current || current.RawLength < cursor.Snapshot.RawLength ||
-                    current.PreambleLength != cursor.Snapshot.PreambleLength || current.DecodableEnd < cursor.CommittedEnd)
+                    target.Tab.ActiveSession.ReadableSnapshot is not { } current || !cursor.CanResumeIn(current))
                     return true;
             }
             else if (target.Tab.TotalLines < target.SearchBoundaryLine)

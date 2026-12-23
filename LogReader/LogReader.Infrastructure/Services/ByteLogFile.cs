@@ -200,8 +200,18 @@ internal sealed class ByteLogFile : IByteLogSource, IDisposable, IAsyncDisposabl
 
         async ValueTask<int> RecordAsync(ValueTask<int> pending, BaselineIoDiagnostics measurement)
         {
-            var count = await pending.ConfigureAwait(false);
-            measurement.Read(operation, path, offset, count);
+            int count;
+            try
+            {
+                if (operation == "bytePayload" && measurement.OnBytePayloadReadIssued is { } observe)
+                    await observe().ConfigureAwait(false);
+            }
+            finally
+            {
+                // Keep the caller's buffer alive until the issued OS read has settled.
+                count = await pending.ConfigureAwait(false);
+                measurement.Read(operation, path, offset, count);
+            }
             return count;
         }
     }

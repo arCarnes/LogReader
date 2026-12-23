@@ -19,13 +19,34 @@ try
         return 0;
     }
     if (args.Length == 5 && args[0] is "ui-byte-jump-timing" or "ui-byte-workflow-timing" or "ui-byte-workflow-diagnostic"
-        or "ui-byte-append-timing" or "ui-byte-contention" &&
+        or "ui-byte-append-timing" or "ui-byte-contention" or "ui-byte-contention-local-probe" &&
         args[1] is "baseline" or "candidate")
     {
         await UiWorkflowMeasurements.RunByteJumpTimingAsync(args[1] == "candidate", args[2], args[3], args[4], cancellation.Token,
             measureWorkflows: args[0] is "ui-byte-workflow-timing" or "ui-byte-workflow-diagnostic",
-            measureDiagnostics: args[0] is "ui-byte-workflow-diagnostic" or "ui-byte-contention",
-            measureAppends: args[0] == "ui-byte-append-timing", measureContention: args[0] == "ui-byte-contention");
+            measureDiagnostics: args[0] is "ui-byte-workflow-diagnostic" or "ui-byte-contention" or "ui-byte-contention-local-probe"
+                or "ui-byte-append-timing",
+            measureAppends: args[0] == "ui-byte-append-timing",
+            measureContention: args[0] is "ui-byte-contention" or "ui-byte-contention-local-probe",
+            measureLocalUnderNetworkContention: args[0] == "ui-byte-contention-local-probe");
+        return 0;
+    }
+    if (args.Length == 5 && args[0] is "ui-byte-sustained-scroll" or "ui-byte-sustained-append" && args[1] == "candidate")
+    {
+        await UiWorkflowMeasurements.RunByteJumpTimingAsync(true, args[2], args[3], args[4], cancellation.Token,
+            measureWorkflows: true, measureDiagnostics: true, measureSustained: true,
+            appendWhileScrolling: args[0] == "ui-byte-sustained-append");
+        return 0;
+    }
+    if (args.Length == 6 && args[0] == "ui-byte-unc-append-timing" && args[1] == "candidate")
+    {
+        await UiWorkflowMeasurements.RunByteJumpTimingAsync(true, args[2], args[3], args[4], cancellation.Token,
+            measureDiagnostics: true, measureAppends: true, networkAppendDirectory: args[5]);
+        return 0;
+    }
+    if (args.Length == 4 && args[0] == "ui-byte-scheduler-diagnostic")
+    {
+        await ByteSchedulerDiagnostic.RunAsync(args[1], args[2], args[3], cancellation.Token);
         return 0;
     }
     if (args.Length == 6 && args[0] == "ui-byte-dashboard-scale" && args[1] is "baseline" or "candidate")

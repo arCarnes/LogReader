@@ -119,7 +119,8 @@ internal sealed partial class SearchTailMonitoringSession
         if (args.PropertyName is nameof(LogTabViewModel.TotalLines) or nameof(LogTabViewModel.SearchContentVersion) or
             nameof(LogTabViewModel.Encoding) or nameof(LogTabViewModel.EffectiveEncoding) or
             nameof(LogTabViewModel.CurrentGenerationToken) or nameof(LogTabViewModel.IsFilterActive) ||
-            tracker.Tab.UsesByteNavigation && args.PropertyName is (nameof(LogTabViewModel.FileSizeBytes) or nameof(LogTabViewModel.IsOpenReady)))
+            tracker.Tab.UsesByteNavigation && args.PropertyName is (nameof(LogTabViewModel.FileSizeBytes) or
+                nameof(LogTabViewModel.IsOpenReady) or nameof(LogTabViewModel.IsLoading)))
             Signal(tracker);
     }
 

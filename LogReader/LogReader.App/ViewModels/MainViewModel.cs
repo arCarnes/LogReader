@@ -20,6 +20,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
     private const double MinRememberedSearchPanelHeight = 36;
     private static readonly TimeSpan DefaultLifecycleSweepInterval = TimeSpan.FromSeconds(30);
     private readonly ILogGroupRepository _groupRepo;
+    private readonly ISearchService _searchService;
     private readonly ISettingsRepository _settingsRepo;
     private readonly IFileTailService _tailService;
     private readonly IEncodingDetectionService _encodingDetectionService;
@@ -289,6 +290,7 @@ public partial class MainViewModel : ObservableObject, ILogWorkspaceContext, ITa
     {
         _groupRepo = groupRepo;
         _settingsRepo = settingsRepo;
+        _searchService = searchService;
         _tailService = tailService;
         _encodingDetectionService = encodingDetectionService;
         _fileDialogService = composition.FileDialogService;

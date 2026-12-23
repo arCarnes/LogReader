@@ -22,7 +22,8 @@ internal static partial class UiWorkflowMeasurements
 {
     internal static async Task RunByteJumpTimingAsync(bool candidate, string manifestPath, string label, string output, CancellationToken ct,
         bool measureWorkflows = false, bool measureDiagnostics = false, bool measureAppends = false, bool measureContention = false,
-        string? dashboardPeerManifest = null)
+        string? dashboardPeerManifest = null, bool measureLocalUnderNetworkContention = false, string? networkAppendDirectory = null,
+        bool measureSustained = false, bool appendWhileScrolling = false)
     {
         InteractiveDesktop.RequireAvailable();
         Stage = "byte-jump-timing/input";
@@ -40,20 +41,38 @@ internal static partial class UiWorkflowMeasurements
         if (File.Exists(report))
             throw new IOException("Reports cannot overwrite evidence.");
         var root = ByteBaselineMeasurements.NewStateDirectory(report);
-        if (measureAppends && qualifier[0] != "local")
-            throw new ByteBaselineValidationException("Use a local control for the private append timing copy.");
-        using var copy = measureAppends ? new AppendFixtureCopy(source.Path, root) : null;
+        if (networkAppendDirectory != null && (qualifier[0] != "unc" ||
+            !source.Path.StartsWith(@"\\", StringComparison.Ordinal) ||
+            !string.Equals(Path.GetPathRoot(networkAppendDirectory), Path.GetPathRoot(source.Path), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Path.GetFullPath(networkAppendDirectory).TrimEnd(Path.DirectorySeparatorChar),
+                Path.GetDirectoryName(source.Path), StringComparison.OrdinalIgnoreCase) || !Directory.Exists(networkAppendDirectory)))
+            throw new ByteBaselineValidationException("Use an existing disposable append directory on the fixture's UNC share.");
+        if ((measureAppends || appendWhileScrolling) && qualifier[0] != "local" && networkAppendDirectory == null)
+            throw new ByteBaselineValidationException("Network append timing requires a private UNC copy directory.");
+        using var copy = measureAppends || appendWhileScrolling ? new AppendFixtureCopy(source.Path, networkAppendDirectory ?? root) : null;
+        if (copy != null)
+        {
+            await using var stream = File.OpenRead(copy.Path);
+            if (Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)) != source.Sha256)
+                throw new IOException("The disposable append copy differs from the verified input.");
+        }
         var (target, anchor) = GetJumpTarget(pair, source);
         var expected = LargeLogFixtures.GetDump(target);
         var preamble = source.Encoding is FileEncoding.Utf16 or FileEncoding.Utf16Be ? 2 : 0;
         var bytePosition = (int)Math.Round((decimal)(anchor - preamble) / (source.Bytes - preamble) * 1_000_000);
 
-        var peers = measureContention ? GetContendingFixtures(manifest, source) : [];
+        if (measureLocalUnderNetworkContention && qualifier[0] != "local")
+            throw new ByteBaselineValidationException("Use a local probe with the UNC or mapped contention fixtures.");
+        var competitorSource = measureLocalUnderNetworkContention ? pair.Unc ?? throw new IOException("Missing network control.") : source;
+        var peers = measureContention ? GetContendingFixtures(manifest, competitorSource,
+            qualifier[0] == "unc" || measureLocalUnderNetworkContention) : [];
         var dashboardPeers = dashboardPeerManifest == null ? [] : await ReadDashboardPeersAsync(dashboardPeerManifest, source, ct);
-        using var diagnostics = measureDiagnostics ? new BaselineIoDiagnostics([source.Path, .. peers.Select(peer => peer.Path), .. dashboardPeers]) : null;
+        using var diagnostics = measureDiagnostics ? new BaselineIoDiagnostics([copy?.Path ?? source.Path,
+            .. peers.Select(peer => peer.Path), .. dashboardPeers]) : null;
         var intervals = new List<BaselineIoDiagnostics.Interval>();
         ByteWorkflowTiming? workflows = null;
         PolledAppendTiming[]? appends = null;
+        Dictionary<string, SustainedScrollTiming>? sustained = null;
         using var process = Process.GetCurrentProcess();
         var initialHandles = process.HandleCount;
         var firstContent = 0d;
@@ -92,6 +111,7 @@ internal static partial class UiWorkflowMeasurements
             Task? navigation = null;
             Task<ByteWorkflowTiming>? workflow = null;
             Task<PolledAppendTiming[]>? appendWorkflow = null;
+            Task<Dictionary<string, SustainedScrollTiming>>? sustainedWorkflow = null;
             using var contentionLifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task<SearchResult>[] competing = [];
             var clock = new Stopwatch();
@@ -136,13 +156,19 @@ internal static partial class UiWorkflowMeasurements
                     throw new IOException("A nonselected member read payload or the dashboard started a dense index build.");
                 if (measureWorkflows)
                 {
-                    workflow = MeasureOpenedWorkflowsAsync(window, vm, tab, expected, pair.Lines, Capture, token);
+                    workflow = MeasureOpenedWorkflowsAsync(window, vm, tab, expected, pair.Lines, candidate, Capture, token);
                     workflows = await workflow;
                 }
-                if (copy != null)
+                if (measureSustained)
+                {
+                    sustainedWorkflow = MeasureSustainedScrollAsync(window, vm, tab, pair, target + 1, appendWhileScrolling, Capture, token);
+                    sustained = await sustainedWorkflow;
+                }
+                if (measureAppends)
                 {
                     appendWorkflow = MeasurePolledAppendsAsync(window, vm, tab, source.Bytes, token);
                     appends = await appendWorkflow;
+                    Capture("polled-appends", appends.Sum(sample => sample.Milliseconds));
                 }
                 process.Refresh();
                 duringHandles = process.HandleCount;
@@ -156,7 +182,7 @@ internal static partial class UiWorkflowMeasurements
                 vm.Dispose();
                 await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(vm.ShutdownTask, load ?? Task.CompletedTask,
                     navigation ?? Task.CompletedTask, workflow ?? Task.CompletedTask, appendWorkflow ?? Task.CompletedTask,
-                    DrainCompetingAsync(competing, contentionLifetime.Token)));
+                    sustainedWorkflow ?? Task.CompletedTask, DrainCompetingAsync(competing, contentionLifetime.Token)));
                 window?.Close();
                 tail.Dispose();
                 if (Capture("shutdown", 0) is { } shutdown)
@@ -209,7 +235,7 @@ internal static partial class UiWorkflowMeasurements
         await ByteBaselineMeasurements.WriteReportAsync(report, source, candidate ? "byte-jump-timing-candidate" : "byte-jump-timing-baseline",
             manifestPath, typeof(UiWorkflowMeasurements).Assembly, new { firstContent, navigationReady, renderedJump, renderedRowsSha256, dashboardReady,
                 TargetOrdinal = target + 1, InitialHandles = initialHandles, DuringHandles = duringHandles, ClosedHandles = process.HandleCount,
-                PeakWorkingSetBytes = peakWorkingSet, PrivateBytes = privateBytes, workflows, appends, searchesAtFirstContent,
+                PeakWorkingSetBytes = peakWorkingSet, PrivateBytes = privateBytes, workflows, sustained, appends, searchesAtFirstContent,
                 competingFixtureBytes = peers.Select(peer => peer.Bytes).ToArray(), dashboardFiles = dashboardPeers.Length + 1 },
             intervals, ct, typeof(MainViewModel).Assembly);
 
@@ -241,10 +267,9 @@ internal static partial class UiWorkflowMeasurements
             : (pair.WitnessLines[0], 64L * 1024);
     }
 
-    private static FixtureFile[] GetContendingFixtures(LargeLogManifest manifest, FixtureFile source)
+    private static FixtureFile[] GetContendingFixtures(LargeLogManifest manifest, FixtureFile source, bool unc)
     {
         var root = Path.GetPathRoot(source.Path);
-        var unc = source.Path.StartsWith(@"\\", StringComparison.Ordinal);
         var peers = manifest.Files.Select(pair => unc ? pair.Unc : pair.Local).OfType<FixtureFile>()
             .Where(peer => peer.Label != source.Label && string.Equals(Path.GetPathRoot(peer.Path), root, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(peer => peer.Bytes).Take(4).ToArray();

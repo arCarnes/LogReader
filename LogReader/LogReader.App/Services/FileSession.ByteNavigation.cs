@@ -22,8 +22,10 @@ internal sealed partial class FileSession
     internal Task<ByteLogWindow> ReadByteWindowAsync(ByteWindowRequest request, CancellationToken ct)
         => ReadByteSourceAsync((source, token) => ByteWindowReader.ReadAsync(source, request, token, _byteWindowCache), ct);
 
-    internal Task<ByteLogWindow> ReadFilteredByteWindowAsync(ByteFilterMap map, long rank, int count, CancellationToken ct)
-        => ReadByteSourceAsync((source, token) => ByteFilteredWindowReader.ReadAsync(source, map, rank, count, token), ct);
+    internal Task<ByteLogWindow> ReadFilteredByteWindowAsync(ByteFilterMap map, long rank, int count, CancellationToken ct,
+        ByteLogWindow? previous = null, long previousRank = 0, bool reusePages = false)
+        => ReadByteSourceAsync((source, token) => ByteFilteredWindowReader.ReadAsync(source, map, rank, count, token,
+            reusePages ? _byteWindowCache : null, previous, previousRank), ct);
 
     internal Task<ByteLogWindow> ContinueByteWindowAsync(ByteWindowFragment fragment, int count, CancellationToken ct)
         => ReadByteSourceAsync((source, token) => ByteWindowReader.ContinueForwardAsync(source, fragment, count, token,
@@ -48,7 +50,7 @@ internal sealed partial class FileSession
 
     internal async Task<T> ReadByteSourceAsync<T>(Func<IByteLogSource, CancellationToken, Task<T>> read, CancellationToken ct)
     {
-        using var gate = await _lineIndexGate.EnterReadAsync(ct).ConfigureAwait(false);
+        using var gate = await _sourceGate.EnterReadAsync(ct).ConfigureAwait(false);
         var source = _byteSource;
         if (IsShutdownOrDisposed || source == null)
             throw new IOException("The log has no readable byte snapshot.");
@@ -68,7 +70,7 @@ internal sealed partial class FileSession
             ByteLogFile previous;
             bool reset;
             DateTime? lastModified;
-            using (await _lineIndexGate.EnterReadAsync(ct).ConfigureAwait(false))
+            using (await _sourceGate.EnterReadAsync(ct).ConfigureAwait(false))
             {
                 if (IsShutdownOrDisposed || _byteSource == null)
                     return null;
@@ -83,7 +85,7 @@ internal sealed partial class FileSession
             }
 
             var current = pending;
-            using (await _lineIndexGate.EnterWriteAsync(ct).ConfigureAwait(false))
+            using (await _sourceGate.EnterWriteAsync(ct).ConfigureAwait(false))
             {
                 ct.ThrowIfCancellationRequested();
                 if (IsShutdownOrDisposed || !ReferenceEquals(_byteSource, previous))
@@ -129,7 +131,7 @@ internal sealed partial class FileSession
 
             var completed = pending;
             ByteLogFile? retired;
-            using (await _lineIndexGate.EnterWriteAsync(ct).ConfigureAwait(false))
+            using (await _sourceGate.EnterWriteAsync(ct).ConfigureAwait(false))
             {
                 ct.ThrowIfCancellationRequested();
                 if (IsShutdownOrDisposed)

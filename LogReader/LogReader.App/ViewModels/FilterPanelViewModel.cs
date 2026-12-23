@@ -1344,7 +1344,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     {
         return new LogFilterSession.FilterSnapshot
         {
-            MatchingLineNumbers = matchingLineNumbers.ToList(),
+            MatchingLineNumbers = byteMap == null ? matchingLineNumbers.ToList() : Array.Empty<int>(),
             ByteMap = byteMap,
             StatusText = statusText,
             FilterRequest = CloneSearchRequest(request),

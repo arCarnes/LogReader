@@ -108,6 +108,28 @@ public sealed class ByteWindowReaderTests
     }
 
     [Fact]
+    public async Task SearchFragmentOffsetsFollowOriginalUtf8ReplacementBytes()
+    {
+        var bytes = new byte[3 * ByteWindowReader.PageBytes];
+        bytes.AsSpan().Fill((byte)'a');
+        bytes[0] = 0xFF;
+        bytes[ByteWindowReader.PageBytes - 1] = 0xE2;
+        bytes[ByteWindowReader.PageBytes] = 0x82;
+        var matchOffset = 2 * ByteWindowReader.PageBytes - 2;
+        "🙂match"u8.CopyTo(bytes.AsSpan(matchOffset));
+        var bounds = new ByteLineBounds(0, bytes.Length, bytes.Length);
+        var source = new MemorySource(bytes, 0, new(default, 1, FileEncoding.Utf8, 0, bytes.Length, bytes.Length));
+
+        var text = await ByteLogContentReader.ReadExactLineAsync(source, bounds, bytes.Length, default);
+        var match = text.IndexOf("🙂match", StringComparison.Ordinal);
+        var fragment = await ByteLogContentReader.CreateSearchFragmentAsync(source, bounds, text, match, "🙂match".Length, default);
+        Assert.Equal(matchOffset - 256, fragment.Start);
+        Assert.Contains("🙂match", fragment.Text);
+        Assert.True(await ByteLogContentReader.MatchesFragmentAsync(source, fragment, default));
+        Assert.InRange(fragment.End - fragment.Start, 1, ByteWindowReader.MaximumWindowBytes);
+    }
+
+    [Fact]
     public async Task AWindowIsRejectedWhenTheSourceChangesAfterTheRead()
     {
         var cache = new ByteWindowPageCache();

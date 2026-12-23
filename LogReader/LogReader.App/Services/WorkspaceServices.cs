@@ -31,8 +31,10 @@ internal sealed class WorkspaceServicesFactory(
         DashboardWorkspaceService? resolvedDashboards = dashboardWorkspace;
         try
         {
-            resolvedTabs ??= new TabWorkspaceService(tabHost, fileRepository, logReader, tailService, encodingDetection,
-                resolvedCatalog, dispatcher, lastModifiedLocalProvider, useByteNavigation);
+            resolvedTabs ??= new TabWorkspaceService(tabHost, fileRepository,
+                new FileSessionRegistry(logReader, tailService, encodingDetection, dispatcher,
+                    lastModifiedLocalProvider: lastModifiedLocalProvider, useByteNavigation: useByteNavigation),
+                resolvedCatalog, dispatcher);
             resolvedActivation ??= activationFactory?.Invoke(dashboardHost)
                 ?? new DashboardActivationService(dashboardHost, fileRepository, groupRepository);
             resolvedDashboards ??= new DashboardWorkspaceService(dashboardHost, fileRepository, groupRepository, resolvedCatalog, null, resolvedActivation);

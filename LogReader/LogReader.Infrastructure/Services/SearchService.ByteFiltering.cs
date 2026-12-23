@@ -18,7 +18,7 @@ public partial class SearchService
         diagnostics?.Record("byteFilterScanCompleted", filePath);
     }
 
-    internal async Task<FilterResult> AdvanceByteFilterAsync(IByteLogSource file, string filePath, SearchRequest request,
+    async Task<FilterResult> IByteSearchService.AdvanceByteFilterAsync(IByteLogSource file, string filePath, SearchRequest request,
         ByteFilterMap previous, CancellationToken ct)
     {
         var result = new FilterResult { FilePath = filePath };

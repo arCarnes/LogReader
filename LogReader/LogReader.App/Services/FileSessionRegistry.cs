@@ -40,6 +40,8 @@ internal sealed class FileSessionRegistry
 
     internal TimeSpan WarmRetentionDuration { get; set; } = DefaultWarmRetentionDuration;
 
+    internal bool SupportsInteractiveOpen => _byteWindowCache != null || _logReader is IInteractiveLogReaderService;
+
     internal int ActiveSessionCount
     {
         get

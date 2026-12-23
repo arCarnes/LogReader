@@ -156,6 +156,38 @@ public class SearchServiceTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(300 * 1024)]
+    [InlineData(ByteWindowReader.MaximumWindowBytes)]
+    public async Task ByteFilterReadsLargeMatchesInSeparateBoundedWindows(int firstCharacters)
+    {
+        var first = "match first " + new string('é', firstCharacters);
+        var second = "match second " + new string('漢', 200 * 1024);
+        var path = await CreateTestFile("large-filter-rows.log", $"{first}\nhidden\n{second}\n");
+        var result = await _searchService.FilterFileAsync(path,
+            new SearchRequest { Query = "match", Usage = SearchRequestUsage.FilterApply, UseByteLocations = true }, FileEncoding.Utf8);
+        var map = Assert.IsType<ByteFilterMap>(result.ByteMap);
+        Assert.Equal(2, map.VisibleRows);
+        await using var source = await ByteLogFile.OpenAsync(path, FileEncoding.Utf8, 1, default);
+
+        var leading = await ByteFilteredWindowReader.ReadAsync(source, map, 0, 50, default);
+        Assert.InRange(leading.ManagedBytesRead, 1, ByteWindowReader.MaximumWindowBytes);
+        if (firstCharacters < ByteWindowReader.MaximumWindowBytes)
+            Assert.Equal(first, Assert.Single(leading.Rows).Text);
+        else
+        {
+            Assert.Empty(leading.Rows);
+            Assert.True(leading.Fragment?.ContinuesAfter);
+        }
+
+        var trailing = await ByteFilteredWindowReader.ReadAsync(source, map, 1, 50, default);
+        Assert.InRange(trailing.ManagedBytesRead, 1, ByteWindowReader.MaximumWindowBytes);
+        var row = Assert.Single(trailing.Rows);
+        Assert.Equal(second, row.Text);
+        Assert.Equal(3, row.PhysicalLineNumber);
+        Assert.Equal(Encoding.UTF8.GetByteCount(first + "\nhidden\n"), row.Bounds.Start);
+    }
+
+    [Theory]
     [InlineData(false, 3)]
     [InlineData(true, 2)]
     public async Task LiteralSearch_AdjacentUnicodeAndOverlappingCandidates(bool caseSensitive, int expectedCount)

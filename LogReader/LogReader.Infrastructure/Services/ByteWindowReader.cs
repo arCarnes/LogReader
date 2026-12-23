@@ -1,7 +1,6 @@
 namespace LogReader.Infrastructure.Services;
 
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Text;
 using LogReader.Core;
 using LogReader.Core.Models;
@@ -128,7 +127,8 @@ internal static class ByteWindowReader
             var units = new byte[2 * width];
             await ByteLogFile.ReadFullyAsync(file.ReadAsync, units, checked(offset - width), ct).ConfigureAwait(false);
             probeBytes = units.Length;
-            if (ReadUnit(units, snapshot.Encoding) == '\r' && ReadUnit(units.AsSpan(width), snapshot.Encoding) == '\n')
+            if (ByteNewlineScanner.ReadCodeUnit(units, snapshot.Encoding) == '\r' &&
+                ByteNewlineScanner.ReadCodeUnit(units.AsSpan(width), snapshot.Encoding) == '\n')
                 offset = checked(offset + width);
         }
 
@@ -367,13 +367,6 @@ internal static class ByteWindowReader
         internal ReadOnlySpan<byte> Before(long offset) => storage.AsSpan(0, checked((int)(offset - start)));
         internal ReadOnlySpan<byte> After(long offset) => storage.AsSpan(checked((int)(offset - start)), checked((int)(End - offset)));
 
-        internal char ReadUnit(long offset, FileEncoding encoding) => ByteWindowReader.ReadUnit(After(offset), encoding);
+        internal char ReadUnit(long offset, FileEncoding encoding) => ByteNewlineScanner.ReadCodeUnit(After(offset), encoding);
     }
-
-    private static char ReadUnit(ReadOnlySpan<byte> unit, FileEncoding encoding) => encoding switch
-    {
-        FileEncoding.Utf16 => (char)BinaryPrimitives.ReadUInt16LittleEndian(unit),
-        FileEncoding.Utf16Be => (char)BinaryPrimitives.ReadUInt16BigEndian(unit),
-        _ => (char)unit[0]
-    };
 }

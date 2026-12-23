@@ -26,6 +26,7 @@ internal sealed class BaselineIoDiagnostics : IDisposable
     }
 
     internal static BaselineIoDiagnostics? Current => Active.Value;
+    internal Func<ValueTask>? OnBytePayloadReadIssued { get; init; }
 
     internal void Read(string operation, string path, long offset, int length)
     {

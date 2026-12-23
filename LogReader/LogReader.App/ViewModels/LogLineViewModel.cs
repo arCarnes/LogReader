@@ -10,6 +10,7 @@ public class LogLineViewModel
     public string? HighlightColor { get; init; }
     public string? TextColor { get; init; }
     internal long? PhysicalLineNumber { get; init; }
+    internal long? FilteredRank { get; init; }
     internal ByteLineBounds? SourceBounds { get; init; }
     internal ByteWindowFragment? SourceFragment { get; init; }
 }
