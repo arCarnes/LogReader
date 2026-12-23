@@ -2,9 +2,12 @@ namespace LogReader.App.Services;
 
 using System.Collections.ObjectModel;
 using LogReader.App.ViewModels;
+using LogReader.Core.Interfaces;
 
 internal interface ITabWorkspaceHost
 {
+    ISearchService? SearchService => null;
+
     bool IsShuttingDown { get; }
 
     bool GlobalAutoScrollEnabled { get; }

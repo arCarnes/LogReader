@@ -181,7 +181,7 @@ public sealed class ByteTailTests
     {
         var tab = new LogTabViewModel("byte-tail", path, reader, tail, detector, new AppSettings(),
             skipInitialEncodingResolution: true, registry, FileEncoding.Utf8, scopeDashboardId: null, WpfUiDispatcher.Instance);
-        tab.SetPreviewSelected(true);
+        tab.SetViewportSelected(true);
         return tab;
     }
 

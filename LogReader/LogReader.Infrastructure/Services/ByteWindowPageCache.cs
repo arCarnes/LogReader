@@ -8,15 +8,15 @@ internal sealed class ByteWindowPageCache
 
     private readonly object _gate = new();
     private readonly LinkedList<CachedPage> _recent = new();
-    private readonly Dictionary<(IByteLogSource Source, long Offset), LinkedListNode<CachedPage>> _pages = new();
+    private readonly Dictionary<(IByteLogSource Source, long Offset, object? Scope), LinkedListNode<CachedPage>> _pages = new();
     private readonly Dictionary<IByteLogSource, int> _sourceBytes = new();
     private int _totalBytes;
 
-    internal byte[]? Get(IByteLogSource source, long offset)
+    internal byte[]? Get(IByteLogSource source, long offset, object? scope = null)
     {
         lock (_gate)
         {
-            if (!_pages.TryGetValue((source, offset), out var node))
+            if (!_pages.TryGetValue((source, offset, scope), out var node))
                 return null;
 
             _recent.Remove(node);
@@ -25,15 +25,15 @@ internal sealed class ByteWindowPageCache
         }
     }
 
-    internal void Add(IByteLogSource source, long offset, byte[] data)
+    internal void Add(IByteLogSource source, long offset, byte[] data, object? scope = null)
     {
         lock (_gate)
         {
-            if (_pages.ContainsKey((source, offset)))
+            if (_pages.ContainsKey((source, offset, scope)))
                 return;
 
-            var node = _recent.AddFirst(new CachedPage(source, offset, data));
-            _pages.Add((source, offset), node);
+            var node = _recent.AddFirst(new CachedPage(source, offset, scope, data));
+            _pages.Add((source, offset, scope), node);
             // Charge partial pages at full size to also bound metadata for small files.
             _sourceBytes[source] = _sourceBytes.GetValueOrDefault(source) + ByteWindowReader.PageBytes;
             _totalBytes += ByteWindowReader.PageBytes;
@@ -75,7 +75,7 @@ internal sealed class ByteWindowPageCache
         {
             if (!_sourceBytes.ContainsKey(previous))
                 return;
-            var retained = _recent.Reverse().Where(page => ReferenceEquals(page.Source, previous) &&
+            var retained = _recent.Reverse().Where(page => ReferenceEquals(page.Source, previous) && page.Scope == null &&
                 page.Offset % ByteWindowReader.PageBytes + page.Data.Length == ByteWindowReader.PageBytes).ToArray();
             Remove(previous);
             foreach (var page in retained)
@@ -87,7 +87,7 @@ internal sealed class ByteWindowPageCache
     {
         var page = node.Value;
         _recent.Remove(node);
-        _pages.Remove((page.Source, page.Offset));
+        _pages.Remove((page.Source, page.Offset, page.Scope));
         _totalBytes -= ByteWindowReader.PageBytes;
         var remaining = _sourceBytes[page.Source] - ByteWindowReader.PageBytes;
         if (remaining == 0)
@@ -96,5 +96,5 @@ internal sealed class ByteWindowPageCache
             _sourceBytes[page.Source] = remaining;
     }
 
-    private sealed record CachedPage(IByteLogSource Source, long Offset, byte[] Data);
+    private sealed record CachedPage(IByteLogSource Source, long Offset, object? Scope, byte[] Data);
 }

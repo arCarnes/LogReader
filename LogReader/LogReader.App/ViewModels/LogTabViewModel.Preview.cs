@@ -31,10 +31,10 @@ public partial class LogTabViewModel
     public bool HasPreview => _preview != null && _preview.IsAvailable && !_waitForRestoredFilter && !HasLoadError && !IsIndexReady;
     public bool IsIndexReady => !HasNoLineIndex && !IsLoading && !_restoringDashboardContent && _encodingReloadPreviewLease == null && !HasLoadError;
     public bool ShowIndexedContent => !_interactiveContent || IsIndexReady;
-    private bool CanNavigateIndexedContent => ShowViewportContent;
+    private bool CanNavigateViewport => ShowViewportContent;
     public bool CanChangeEncoding => (UsesByteNavigation ? IsOpenReady : ShowIndexedContent) || (IsAdHocScope && HasLoadError && !IsLoading);
 
-    private void NotifyIndexNavigationChanged()
+    private void NotifyNavigationCommandsChanged()
     {
         OnPropertyChanged(nameof(CanChangeEncoding));
         JumpToTopCommand.NotifyCanExecuteChanged();
@@ -48,7 +48,8 @@ public partial class LogTabViewModel
     internal long? PreviewAnchor => _previewAnchor;
     internal IReadOnlySet<long> PreviewSelectedOffsets => _previewSelection;
     internal RecentTabState? UnrestoredRecentState { private get; set; }
-    public string LoadingProgressText => HasLoadError ? DisplayStatusText : UsesByteNavigation ? "Opening log…" :
+    public string LoadingProgressText => HasLoadError ? DisplayStatusText : UsesByteNavigation
+        ? _waitForRestoredFilter ? "Waiting for filtered content…" : "Opening log…" :
         _restoringDashboardContent && !HasNoLineIndex && !IsLoading
         ? "Restoring content…" : _session.IndexProgress is { TotalBytes: > 0 } progress && IsLoading
             ? $"Indexing {progress.ProcessedBytes / 1048576d:N1} MB of {progress.TotalBytes / 1048576d:N1} MB"
@@ -62,7 +63,14 @@ public partial class LogTabViewModel
     {
         _restoringDashboardContent = restoring;
         if (restoring) _interactiveContent = true;
-        _waitForRestoredFilter = waitForFilter;
+        SetFilterRestoreWait(waitForFilter);
+        if (UsesByteNavigation)
+        {
+            NotifyByteViewportChanged();
+            OnPropertyChanged(nameof(LoadingProgressText));
+            OnPropertyChanged(nameof(PreviewStatusText));
+            return;
+        }
         OnPropertyChanged(nameof(IsIndexReady));
         OnPropertyChanged(nameof(IsOpenReady));
         OnPropertyChanged(nameof(ShowViewportContent));
@@ -70,17 +78,28 @@ public partial class LogTabViewModel
         OnPropertyChanged(nameof(IsWaitingForContent));
         OnPropertyChanged(nameof(LoadingProgressText));
         OnPropertyChanged(nameof(HasPreview));
-        NotifyIndexNavigationChanged();
+        NotifyNavigationCommandsChanged();
     }
 
-    internal void SetPreviewSelected(bool selected)
+    private void SetFilterRestoreWait(bool waiting)
+    {
+        if (_waitForRestoredFilter == waiting)
+            return;
+        _waitForRestoredFilter = waiting;
+        if (UsesByteNavigation)
+            OnPropertyChanged(nameof(IsAwaitingByteFilter));
+    }
+
+    internal void SetViewportSelected(bool selected)
     {
         if (UsesByteNavigation)
-        {
             SetByteViewportSelected(selected);
-            return;
-        }
+        else
+            SetIndexedPreviewSelected(selected);
+    }
 
+    private void SetIndexedPreviewSelected(bool selected)
+    {
         _previewSelected = selected;
         _previewCts?.Cancel();
         _previewCts = null;
@@ -157,7 +176,7 @@ public partial class LogTabViewModel
         _previewSelection.Clear();
         PreviewLines = Array.Empty<LogPreviewLineViewModel>();
         PublishPreviewChanged();
-        if (_previewSelected) SetPreviewSelected(true);
+        if (_previewSelected) SetIndexedPreviewSelected(true);
     }
 
     internal void RememberPreviewPosition(long? anchor, IEnumerable<long> selection)
@@ -190,7 +209,7 @@ public partial class LogTabViewModel
         _previewRevision++;
         PublishPreviewChanged();
         OnPropertyChanged(nameof(IsIndexReady));
-        NotifyIndexNavigationChanged();
+        NotifyNavigationCommandsChanged();
     }
 
     internal async Task CompletePreviewTransitionAsync(FileSessionLease? encodingReload = null)

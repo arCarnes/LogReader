@@ -189,19 +189,24 @@ public partial class LogTabViewModel
 
             if (text == null)
                 throw new IOException("The selected file contents are no longer available.");
-            await InvokeOnUiAsync(() =>
-            {
-                ct.ThrowIfCancellationRequested();
-                if (!IsCompatible())
-                    throw new IOException("The selected file contents changed before Copy completed.");
-                publishText(text);
-            }).ConfigureAwait(false);
+            await PublishSelectedTextAsync(text, publishText, IsCompatible,
+                "The selected file contents changed before Copy completed.", ct).ConfigureAwait(false);
         }
         catch (Exception) when (IsShutdownOrDisposed)
         {
             // Closing a tab during a read is expected and must leave the clipboard alone.
         }
     }
+
+    private Task PublishSelectedTextAsync(string text, Action<string> publishText, Func<bool> isCurrent,
+        string staleSelectionMessage, CancellationToken ct)
+        => InvokeOnUiAsync(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!isCurrent())
+                throw new IOException(staleSelectionMessage);
+            publishText(text);
+        });
 
     private static bool GenerationsCompatible(FileGenerationToken first, FileGenerationToken second)
         => !first.IsKnown || !second.IsKnown || first == second;

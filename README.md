@@ -18,9 +18,9 @@ MCP design details and release evidence are recorded separately in the [architec
 
 ## Append-only logs
 
-WeezTail’s desktop index assumes that writers append data to local and UNC logs. It handles rotation and truncation. Indexing and recent-line previews tolerate changes to the reported last-write time when the file identity, required extent, and sampled bytes still agree. This helps when network shares report fluctuating timestamps.
+WeezTail opens local and UNC logs in bounded byte windows. Scrolling and jumps can reach rows whose physical line numbers are still unknown. Compatible appends advance the captured extent, while rotation and truncation reopen the source. Changes to the reported last-write time alone do not require a scan of historical rows.
 
-**Same-size in-place rewrites are unsupported.** If a writer moves line breaks without changing the file’s identity, size, or sampled bytes, line numbers and navigation can be wrong. Use log rotation when replacing earlier content. See the [indexing review notes](./LogReader/docs/DeveloperGuide.md#reviewing-append-only-indexing).
+**Same-size in-place rewrites are unsupported.** If a writer moves line breaks without changing the file’s identity, size, or sampled bytes, line numbers and navigation can be wrong. Use log rotation when replacing earlier content. The libraries also support explicit indexed reads for callers that need a physical line index. [Developer guide](./LogReader/docs/DeveloperGuide.md#reviewing-append-only-indexing)
 
 ## Repository Layout
 

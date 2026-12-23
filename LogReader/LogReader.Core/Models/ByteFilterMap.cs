@@ -20,6 +20,7 @@ internal sealed class ByteFilterMap
     }
 
     internal ByteLogSnapshot Snapshot { get; }
+    internal object PageCacheScope { get; } = new();
     internal IReadOnlyList<Block> Blocks => _blocks;
     internal long PhysicalRows { get; }
     internal long VisibleRows { get; }
@@ -141,8 +142,7 @@ internal sealed class ByteFilterMap
             _start = _end = snapshot.PreambleLength;
             if (previous?._blocks.LastOrDefault() is { } last)
             {
-                if (snapshot.Generation != previous.Snapshot.Generation || snapshot.Encoding != previous.Snapshot.Encoding ||
-                    snapshot.PreambleLength != previous.Snapshot.PreambleLength || snapshot.DecodableEnd < previous.EvaluatedEnd)
+                if (!snapshot.HasSameSourceAs(previous.Snapshot) || snapshot.DecodableEnd < previous.EvaluatedEnd)
                     throw new InvalidOperationException("The filtered extent cannot advance across a file replacement.");
                 _blocks.AddRange(previous._blocks.Take(previous._blocks.Length - 1));
                 _bytes = previous.RetainedBytes - last.RetainedBytes;

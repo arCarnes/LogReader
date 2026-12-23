@@ -4,46 +4,10 @@
              xmlns:controls="clr-namespace:LogReader.App.Controls"
              xmlns:converters="clr-namespace:LogReader.App.Converters"
              xmlns:vm="clr-namespace:LogReader.App.ViewModels"
+             xmlns:views="clr-namespace:LogReader.App.Views"
              Background="{DynamicResource AppViewportCanvasBrush}">
     <UserControl.Resources>
         <converters:LineNumberWidthConverter x:Key="LineNumberWidthConverter"/>
-        <DataTemplate x:Key="LegacyPreviewTemplate">
-            <DockPanel Background="{DynamicResource AppViewportContentBrush}">
-                <StackPanel DockPanel.Dock="Top" Margin="8,6,8,4">
-                    <TextBlock Text="{Binding PreviewStatusText}" Foreground="{DynamicResource AppMutedTextBrush}"/>
-                    <TextBlock Text="{Binding LoadingProgressText}" Margin="0,3,0,0" Foreground="{DynamicResource AppMutedTextBrush}"/>
-                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding LoadingProgressValue, Mode=OneWay}" Height="3" Margin="0,4,0,0"/>
-                </StackPanel>
-                <ListBox x:Name="PreviewListBox" ItemsSource="{Binding PreviewLines}" SelectionMode="Extended"
-                         Loaded="PreviewListBox_Loaded" SelectionChanged="PreviewListBox_SelectionChanged"
-                         ScrollViewer.ScrollChanged="PreviewListBox_ScrollChanged" PreviewMouseWheel="PreviewListBox_PreviewMouseWheel"
-                         ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                         VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
-                         ScrollViewer.CanContentScroll="True" BorderThickness="0"
-                         FontFamily="{DynamicResource LogFontFamilyResource}" FontSize="{DynamicResource LogViewportFontSizeResource}"
-                         Foreground="{DynamicResource AppTextBrush}" Background="{DynamicResource AppViewportContentBrush}">
-                    <ListBox.CommandBindings>
-                        <CommandBinding Command="ApplicationCommands.Copy" CanExecute="CopyPreview_CanExecute" Executed="CopyPreview_Executed"/>
-                    </ListBox.CommandBindings>
-                    <ListBox.ContextMenu>
-                        <ContextMenu>
-                            <MenuItem Header="Copy Selected Preview Lines" InputGestureText="Ctrl+C" Command="ApplicationCommands.Copy"
-                                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
-                        </ContextMenu>
-                    </ListBox.ContextMenu>
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="{Binding Text}"/>
-                                <TextBlock Text=" …" Foreground="{DynamicResource AppMutedTextBrush}"
-                                           ToolTip="This preview line is truncated; Copy includes only the displayed text."
-                                           Visibility="{Binding IsTruncated, Converter={StaticResource BoolToVis}}"/>
-                            </StackPanel>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </DockPanel>
-        </DataTemplate>
         <Style x:Key="ViewportScrollThumb" TargetType="Thumb">
             <Setter Property="Template">
                 <Setter.Value>
@@ -368,23 +332,39 @@
                                 <Style TargetType="ContentControl">
                                     <Setter Property="Visibility" Value="Collapsed"/>
                                     <Style.Triggers>
-                                        <DataTrigger Binding="{Binding HasPreview}" Value="True">
-                                            <Setter Property="Content" Value="{Binding}"/>
-                                            <Setter Property="ContentTemplate" Value="{StaticResource LegacyPreviewTemplate}"/>
+                                        <DataTrigger Binding="{Binding ShowIndexLoadingProgress}" Value="True">
                                             <Setter Property="Visibility" Value="Visible"/>
+                                            <Setter Property="Content" Value="{Binding}"/>
+                                            <Setter Property="ContentTemplate">
+                                                <Setter.Value>
+                                                    <DataTemplate>
+                                                        <views:IndexedViewportFeedback/>
+                                                    </DataTemplate>
+                                                </Setter.Value>
+                                            </Setter>
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
                             </ContentControl.Style>
                         </ContentControl>
 
-                        <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16"
-                                    Visibility="{Binding IsWaitingForContent, Converter={StaticResource BoolToVis}}">
-                            <TextBlock Text="{Binding LoadingProgressText}" Foreground="{DynamicResource AppMutedTextBrush}" TextWrapping="Wrap"/>
-                            <TextBlock Text="{Binding PreviewStatusText}" Margin="0,6,0,0" Foreground="{DynamicResource AppMutedTextBrush}" TextWrapping="Wrap"/>
-                            <ProgressBar Minimum="0" Maximum="100" Value="{Binding LoadingProgressValue, Mode=OneWay}" Height="3" Width="260" Margin="0,8,0,0"
-                                         Visibility="{Binding ShowIndexLoadingProgress, Converter={StaticResource BoolToVis}}"/>
-                        </StackPanel>
+                        <TextBlock Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16"
+                                   Text="{Binding LoadingProgressText}" Foreground="{DynamicResource AppMutedTextBrush}" TextWrapping="Wrap">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding ShowIndexLoadingProgress}" Value="False"/>
+                                                <Condition Binding="{Binding IsWaitingForContent}" Value="True"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </MultiDataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
 
                         <Border Grid.Row="2"
                                 Background="{DynamicResource AppViewportChromeBrush}"

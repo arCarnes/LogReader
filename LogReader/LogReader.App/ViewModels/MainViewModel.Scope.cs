@@ -201,6 +201,9 @@ public partial class MainViewModel
         if (sender is not LogTabViewModel tab)
             return;
 
+        if (e.PropertyName == nameof(LogTabViewModel.IsAwaitingByteFilter))
+            SearchPanel.RefreshLoadFreezeState();
+
         if (e.PropertyName is nameof(LogTabViewModel.IsIndexReady) or
             nameof(LogTabViewModel.IsOpenReady) or nameof(LogTabViewModel.IsLoading) or nameof(LogTabViewModel.HasLoadError))
         {
@@ -419,12 +422,12 @@ public partial class MainViewModel
 
     partial void OnSelectedTabChanging(LogTabViewModel? value)
     {
-        SelectedTab?.SetPreviewSelected(false);
+        SelectedTab?.SetViewportSelected(false);
     }
 
     partial void OnSelectedTabChanged(LogTabViewModel? value)
     {
-        value?.SetPreviewSelected(true);
+        value?.SetViewportSelected(true);
         NotifyDashboardLoadStateChanged();
         _ = value?.SynchronizeViewportCapacityAsync();
         OnPropertyChanged(nameof(ShouldShowEmptyState));

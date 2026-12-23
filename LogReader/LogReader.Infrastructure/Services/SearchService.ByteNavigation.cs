@@ -18,7 +18,7 @@ public partial class SearchService
             diagnostics?.Record("byteSearchScanCompleted", filePath);
     }
 
-    internal async Task<SearchResult> SearchByteRangeAsync(IByteLogSource file, string filePath, SearchRequest request,
+    async Task<SearchResult> IByteSearchService.SearchByteRangeAsync(IByteLogSource file, string filePath, SearchRequest request,
         long start, long? firstOrdinal, int maximumRows, CancellationToken ct)
     {
         var result = new SearchResult { FilePath = filePath };
@@ -90,8 +90,7 @@ public partial class SearchService
         CancellationToken ct)
     {
         var snapshot = file.Snapshot;
-        if (snapshot.Generation != map.Snapshot.Generation || snapshot.Encoding != map.Snapshot.Encoding ||
-            snapshot.PreambleLength != map.Snapshot.PreambleLength || snapshot.DecodableEnd < map.EvaluatedEnd || start > map.EvaluatedEnd)
+        if (!snapshot.HasSameSourceAs(map.Snapshot) || snapshot.DecodableEnd < map.EvaluatedEnd || start > map.EvaluatedEnd)
             throw new IOException("The filtered search scope belongs to a different or incomplete file extent.");
 
         var bytesRead = 0L;

@@ -233,7 +233,11 @@ public partial class SearchPanelViewModel
                     session.SearchContentVersion != file.SearchContentVersion)
                     throw CopySourceUnavailable();
                 if (count == 1)
-                    return new[] { await ByteLogContentReader.ReadExactLineAsync(source, bounds, characters, token).ConfigureAwait(false) };
+                {
+                    var line = await ByteLogContentReader.ReadCapturedSearchLineAsync(source, bounds, characters, token)
+                        .ConfigureAwait(false);
+                    return new[] { line.Text };
+                }
 
                 var text = await ByteLogContentReader.ReadSelectionAsync(source, [(bounds.Start, end)], characters, token)
                     .ConfigureAwait(false);

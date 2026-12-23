@@ -2,20 +2,29 @@ namespace LogReader.App.Views;
 
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using LogReader.App.ViewModels;
 
-public partial class LogViewportView
+internal partial class IndexedViewportFeedback : UserControl
 {
     private ListBox? _positioningPreview;
     private IReadOnlyList<LogPreviewLineViewModel>? _positioningPreviewRows;
     private long _previewPositionRevision;
 
+    public IndexedViewportFeedback() => InitializeComponent();
+
     private void PreviewListBox_Loaded(object sender, RoutedEventArgs e)
+        => PositionPreview(sender);
+
+    private void PreviewListBox_TargetUpdated(object sender, DataTransferEventArgs e)
+        => Dispatcher.InvokeAsync(() => PositionPreview(sender), DispatcherPriority.Loaded);
+
+    private void PositionPreview(object sender)
     {
-        if (sender is not ListBox { DataContext: LogTabViewModel tab } list || list.Items.Count == 0)
+        if (sender is not ListBox { IsLoaded: true, DataContext: LogTabViewModel tab } list || !tab.HasPreview || list.Items.Count == 0)
             return;
         if (ReferenceEquals(_positioningPreview, list) && ReferenceEquals(_positioningPreviewRows, tab.PreviewLines))
             return;
@@ -56,14 +65,15 @@ public partial class LogViewportView
         if (sender is not ListBox { DataContext: LogTabViewModel tab } list || ReferenceEquals(_positioningPreview, list) || !tab.HasPreview)
             return;
         RememberPreview(list, tab);
-        if (e.VerticalChange != 0 && tab.IsIndexReady == false && ViewModel?.GlobalAutoScrollEnabled == true)
-            ViewModel.GlobalAutoScrollEnabled = false;
+        if (e.VerticalChange != 0 && !tab.IsIndexReady &&
+            LogViewportView.FindAncestorViewport(list)?.ViewModel is { GlobalAutoScrollEnabled: true } owner)
+            owner.GlobalAutoScrollEnabled = false;
     }
 
     private void PreviewListBox_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (ViewModel?.GlobalAutoScrollEnabled == true)
-            ViewModel.GlobalAutoScrollEnabled = false;
+        if (sender is ListBox list && LogViewportView.FindAncestorViewport(list)?.ViewModel is { GlobalAutoScrollEnabled: true } owner)
+            owner.GlobalAutoScrollEnabled = false;
     }
 
     private static void RememberPreview(ListBox list, LogTabViewModel tab)
@@ -72,17 +82,6 @@ public partial class LogViewportView
         var first = Math.Clamp((int)(scroll?.VerticalOffset ?? 0), 0, Math.Max(0, tab.PreviewLines.Count - 1));
         tab.RememberPreviewPosition(tab.PreviewLines.Count > 0 ? tab.PreviewLines[first].ByteOffset : null,
             list.SelectedItems.OfType<LogPreviewLineViewModel>().Select(line => line.ByteOffset));
-    }
-
-    private static ListBox? FindPreviewList(DependencyObject root, LogTabViewModel tab)
-    {
-        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
-        {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (child is ListBox { Name: "PreviewListBox" } list && ReferenceEquals(list.DataContext, tab)) return list;
-            if (FindPreviewList(child, tab) is { } found) return found;
-        }
-        return null;
     }
 
     private static ScrollViewer? FindPreviewScrollViewer(DependencyObject root)
@@ -100,17 +99,18 @@ public partial class LogViewportView
     private void CopyPreview_CanExecute(object sender, CanExecuteRoutedEventArgs e)
     {
         e.CanExecute = sender is ListBox { DataContext: LogTabViewModel tab } list && tab.HasPreview &&
-            ReferenceEquals(ViewModel?.SelectedTab, tab) && list.SelectedItems.Count > 0;
+            ReferenceEquals(LogViewportView.FindAncestorViewport(list)?.ViewModel?.SelectedTab, tab) && list.SelectedItems.Count > 0;
         e.Handled = true;
     }
 
     private async void CopyPreview_Executed(object sender, ExecutedRoutedEventArgs e)
     {
         e.Handled = true;
-        if (sender is ListBox { DataContext: LogTabViewModel tab } list && tab.HasPreview && ReferenceEquals(ViewModel?.SelectedTab, tab))
-            await ViewModel!.RunViewActionAsync(() =>
+        if (sender is ListBox { DataContext: LogTabViewModel tab } list && tab.HasPreview &&
+            LogViewportView.FindAncestorViewport(list) is { ViewModel: { } owner } viewport && ReferenceEquals(owner.SelectedTab, tab))
+            await owner.RunViewActionAsync(() =>
             {
-                _copyTextToClipboard(tab.GetPreviewCopyText(list.SelectedItems.OfType<LogPreviewLineViewModel>()));
+                viewport.CopyTextToClipboard(tab.GetPreviewCopyText(list.SelectedItems.OfType<LogPreviewLineViewModel>()));
                 return Task.CompletedTask;
             }, "Copy Selected Preview Lines Failed");
     }

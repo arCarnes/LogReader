@@ -60,7 +60,7 @@ internal static partial class UiWorkflowMeasurements
         internal AppendFixtureCopy(string source, string directory)
         {
             Directory.CreateDirectory(directory);
-            Path = System.IO.Path.Combine(directory, "private-polling-copy.log");
+            Path = System.IO.Path.Combine(directory, $"private-polling-{Guid.NewGuid():N}.log");
             File.Copy(source, Path);
         }
 

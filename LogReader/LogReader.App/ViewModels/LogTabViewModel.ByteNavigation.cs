@@ -7,8 +7,11 @@ public partial class LogTabViewModel
 {
     private bool _byteViewportSelected;
     private Task? _openingByteViewport;
-    private RecentByteAnchor? _pendingByteAnchor;
-    private long? _pendingByteViewportOffset;
+    private DeferredBytePosition? _pendingBytePosition;
+    private bool _publishedByteOpenReady;
+    private bool _publishedByteEncodingAvailable;
+    private bool _publishedByteViewportVisible;
+    private bool _publishedByteWaiting = true;
 
     internal bool UsesByteNavigation => _session.UsesByteNavigation;
     internal bool HasReadableFile => _session.HasReadableFile;
@@ -38,12 +41,40 @@ public partial class LogTabViewModel
             StatusText = ActiveByteFilterMap is { } map ? _filterSession.ActiveFilterStatusText ?? $"Filter active: {map.VisibleRows:N0} matching lines." :
                 $"Byte {offset:N0} of {size:N0} ({fraction:P1})";
         }
-        OnPropertyChanged(nameof(IsOpenReady));
-        OnPropertyChanged(nameof(ShowViewportContent));
-        OnPropertyChanged(nameof(IsWaitingForContent));
-        OnPropertyChanged(nameof(GutterLineNumberHint));
-        RaiseScrollBarPropertiesChanged();
-        NotifyIndexNavigationChanged();
+        var visible = ShowViewportContent;
+        if (_publishedByteViewportVisible != visible)
+        {
+            _publishedByteViewportVisible = visible;
+            OnPropertyChanged(nameof(ShowViewportContent));
+            JumpToTopCommand.NotifyCanExecuteChanged();
+            JumpToBottomCommand.NotifyCanExecuteChanged();
+        }
+
+        var waiting = IsWaitingForContent;
+        if (_publishedByteWaiting != waiting)
+        {
+            _publishedByteWaiting = waiting;
+            OnPropertyChanged(nameof(IsWaitingForContent));
+        }
+    }
+
+    private void NotifyByteReadinessChanged()
+    {
+        var ready = IsOpenReady;
+        if (_publishedByteOpenReady != ready)
+        {
+            _publishedByteOpenReady = ready;
+            OnPropertyChanged(nameof(IsOpenReady));
+        }
+
+        var encodingAvailable = CanChangeEncoding;
+        if (_publishedByteEncodingAvailable != encodingAvailable)
+        {
+            _publishedByteEncodingAvailable = encodingAvailable;
+            OnPropertyChanged(nameof(CanChangeEncoding));
+        }
+
+        NotifyByteViewportChanged();
     }
 
     private void SetByteViewportSelected(bool selected)
@@ -60,52 +91,59 @@ public partial class LogTabViewModel
 
     private RecentByteAnchor? CaptureByteAnchor()
     {
-        if (_pendingByteAnchor is { } pending)
+        if (_pendingBytePosition?.Anchor is { } pending)
             return pending;
-        return _viewportService.ByteWindow is { } window && window.Snapshot.Generation.IsKnown &&
+        return ReferenceEquals(_viewportService.AppliedByteMap, ActiveByteFilterMap) &&
+            _viewportService.ByteWindow is { } window && window.Snapshot.Generation.IsKnown &&
             window.Rows.FirstOrDefault() is { } row
             ? new(window.Snapshot.Generation, window.Snapshot.Encoding, row)
             : null;
     }
 
-    private async Task RefreshVisibleByteViewportAsync(CancellationToken ct = default, bool tailUpdate = false)
+    internal async Task<bool> RefreshVisibleByteViewportAsync(CancellationToken ct = default, bool tailUpdate = false)
     {
         _viewportRefreshPending = true;
         var visibility = _visibilityRevision;
         if (!CanReadByteViewport)
-            return;
+            return false;
 
-        var anchor = _pendingByteAnchor;
-        var manualOffset = _pendingByteViewportOffset;
-        var displayRank = _pendingByteFilterRank;
-        var updated = await _viewportService.RefreshByteViewportAsync(anchor, ct, manualOffset, tailUpdate, displayRank);
+        var position = _pendingBytePosition;
+        var updated = await _viewportService.RefreshByteViewportAsync(position?.Anchor, ct, position?.Offset, tailUpdate,
+            position?.DisplayRank);
         if (updated && visibility == _visibilityRevision)
         {
             _viewportRefreshPending = false;
-            if (_pendingByteAnchor == anchor)
-                _pendingByteAnchor = null;
-            if (_pendingByteViewportOffset == manualOffset)
-                _pendingByteViewportOffset = null;
-            if (_pendingByteFilterRank == displayRank)
-                _pendingByteFilterRank = null;
+            if (ReferenceEquals(_pendingBytePosition, position))
+                _pendingBytePosition = null;
         }
+        return updated;
     }
 
-    internal async Task NavigateToByteSearchHitAsync(SearchHit hit, FileGenerationToken generation, int searchContentVersion)
+    internal void CommitExplicitBytePosition() => _pendingBytePosition = null;
+
+    private void ResetBytePositions()
     {
-        if (await _viewportService.NavigateToByteSearchHitAsync(hit, generation, searchContentVersion) &&
-            (_visibleLines.FirstOrDefault(line => line.SourceBounds?.Start == hit.SourceBounds?.Start) ??
-             _visibleLines.FirstOrDefault(line => line.SourceFragment != null)) is { } row)
+        _pendingBytePosition = null;
+        _unfilteredBytePosition = null;
+    }
+
+    internal Task NavigateToByteSearchHitAsync(SearchHit hit, FileGenerationToken generation, int searchContentVersion)
+    {
+        CancelFragmentSelection();
+        var selection = ++_byteSelectionRevision;
+        return _viewportService.NavigateToByteSearchHitAsync(hit, generation, searchContentVersion, bounds =>
         {
-            if (row.SourceFragment is { } fragment && hit.SourceBounds is { } bounds &&
-                _viewportService.ByteWindow?.Snapshot is { } snapshot && snapshot == _session.ReadableSnapshot)
-            {
-                CancelFragmentSelection();
-                CommitByteSelection(row, new(bounds, null, fragment), snapshot, extend: false, toggle: false);
-            }
-            else
-                SelectByteRow(row, extend: false, toggle: false);
-        }
+            if (_byteSelectionRevision != selection || _viewportService.ByteWindow?.Snapshot is not { } snapshot ||
+                snapshot != _session.ReadableSnapshot)
+                return;
+            var index = FindVisibleByteCaret(bounds);
+            if (index < 0)
+                return;
+
+            var row = _visibleLines[index];
+            CommitByteSelection(row, new(bounds, row.SourceFragment == null ? row.Text : null, row.SourceFragment),
+                snapshot, extend: false, toggle: false);
+        });
     }
 
     Task IFileSessionClient.HandleSessionByteContentChangedAsync(ByteSnapshotAdvance update, CancellationToken ct)
@@ -120,8 +158,7 @@ public partial class LogTabViewModel
 
             if (update.IsGenerationReset)
             {
-                _pendingByteAnchor = null;
-                _pendingByteViewportOffset = null;
+                ResetBytePositions();
                 ResetHorizontalContentMinWidth();
                 ResetSelection();
             }
@@ -134,18 +171,22 @@ public partial class LogTabViewModel
                     else
                         ResetSelection();
                 }
-                if (_viewportService.ByteWindow?.Snapshot == update.Previous)
-                    _pendingByteViewportOffset = _viewportService.ByteViewportOffset;
             }
 
             var stable = _viewportService.AdvanceStableByteWindow(update);
             if (stable && !AutoScrollEnabled && !mapChanged)
             {
-                _pendingByteViewportOffset = null;
                 NotifyByteViewportChanged();
                 return;
             }
+            if (!update.IsGenerationReset && _viewportService.ByteWindow?.Snapshot == update.Previous &&
+                ActiveByteFilterMap == null)
+                _pendingBytePosition ??= new(Offset: _viewportService.ByteViewportOffset);
 
             await RefreshVisibleByteViewportAsync(ct, tailUpdate: true);
         });
+
+    // Follow overrides a deferred position. A saved anchor takes precedence over offsets or
+    // ranks carried forward by tailing. An explicit navigation supersedes any deferred position.
+    private sealed record DeferredBytePosition(RecentByteAnchor? Anchor = null, long? Offset = null, long? DisplayRank = null);
 }

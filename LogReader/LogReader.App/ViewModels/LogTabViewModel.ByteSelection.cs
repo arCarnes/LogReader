@@ -1,7 +1,6 @@
 namespace LogReader.App.ViewModels;
 
 using System.IO;
-using System.Text;
 using LogReader.Core.Models;
 using LogReader.Infrastructure.Services;
 
@@ -14,6 +13,7 @@ public partial class LogTabViewModel
     private ByteLineBounds? _byteSelectionCaret;
     private ByteLogSnapshot? _byteSelectionSnapshot;
     private ByteFilterMap? _byteSelectionFilter;
+    private long _byteSelectionRevision;
     private CancellationTokenSource? _fragmentSelection;
     private LogLineViewModel? _selectingFragmentRow;
 
@@ -40,10 +40,12 @@ public partial class LogTabViewModel
 
     private long? GetByteDisplayRank(LogLineViewModel row, ByteFilterMap map)
     {
-        if (row.DisplayLineNumber is { } number)
-            return map.FindRank(number);
-        var index = _visibleLines.IndexOf(row);
-        return index < 0 ? null : checked(_viewportService.ByteDisplayRank + index);
+        if (row.FilteredRank is not { } rank || !ReferenceEquals(_viewportService.AppliedByteMap, map) ||
+            _viewportService.ByteWindow?.Snapshot != _session.ReadableSnapshot)
+            return null;
+
+        var index = rank - _viewportService.ByteDisplayRank;
+        return index >= 0 && index < _visibleLines.Count && ReferenceEquals(_visibleLines[(int)index], row) ? rank : null;
     }
 
     internal bool SelectByteRow(LogLineViewModel row, bool extend, bool toggle)
@@ -69,6 +71,7 @@ public partial class LogTabViewModel
             return;
 
         CancelFragmentSelection();
+        _byteSelectionRevision++;
         using var cancellation = new CancellationTokenSource();
         _fragmentSelection = cancellation;
         _selectingFragmentRow = row;
@@ -81,6 +84,8 @@ public partial class LogTabViewModel
                 if (source.Snapshot != snapshot || !await ByteLogContentReader.MatchesFragmentAsync(source, fragment, ct).ConfigureAwait(false))
                     throw new IOException("The displayed row changed before selection completed.");
                 var resolved = await ByteWindowReader.ResolveLineAsync(source, fragment.PreviousOffset, ct).ConfigureAwait(false);
+                if (!resolved.ContainsFragment(fragment))
+                    throw new IOException("The displayed fragment no longer belongs to the selected row.");
                 if (map != null && resolved.NextStart > map.EvaluatedEnd)
                     throw new IOException("The displayed row is awaiting filter evaluation.");
                 return resolved;
@@ -162,16 +167,19 @@ public partial class LogTabViewModel
             if (!_selectedByteRanges.Any(item => item.Start == witness.SelectionRange.Start || item.End == witness.SelectionRange.End))
                 _byteSelectionWitnesses.Remove(witness.Bounds.Start);
         }
+        _byteSelectionRevision++;
         PublishSelectionChanged();
     }
 
     internal async Task MoveByteSelectionAsync(int delta, bool extend, bool additive)
     {
+        CancelFragmentSelection();
+        var selection = ++_byteSelectionRevision;
         var caret = HasByteCaret ? _byteSelectionCaret : null;
-        var index = caret is not { } bounds ? -1 : _visibleLines.ToList().FindIndex(row => row.SourceBounds == bounds);
+        var index = caret is { } bounds ? FindVisibleByteCaret(bounds) : -1;
         if (index < 0)
         {
-            if (_visibleLines.FirstOrDefault(row => row.SourceBounds.HasValue) is { } first)
+            if (_visibleLines.FirstOrDefault() is { } first)
                 await SelectByteRowAsync(first, extend, toggle: extend && additive);
             return;
         }
@@ -179,17 +187,51 @@ public partial class LogTabViewModel
         var next = index + delta;
         if (next < 0 || next >= _visibleLines.Count)
         {
-            await RequestScrollBy(delta);
-            if (!CanReadByteViewport || _byteSelectionCaret != caret)
+            var previousFragment = _visibleLines[index].SourceFragment;
+            if (AutoScrollEnabled || !await _viewportService.StepByteRowsAsync(delta) ||
+                !CanReadByteViewport || !HasByteCaret || _byteSelectionCaret != caret ||
+                _byteSelectionRevision != selection)
                 return;
-            index = _visibleLines.ToList().FindIndex(row => row.SourceBounds == caret);
+
+            var owningRow = caret!.Value;
+            index = FindVisibleByteCaret(owningRow);
             next = index + delta;
-            if (index < 0)
+            if (index >= 0 && previousFragment is { } previous && _visibleLines[index].SourceFragment is { } current &&
+                (delta > 0 ? current.NextOffset > previous.NextOffset : current.PreviousOffset < previous.PreviousOffset))
+            {
+                // Moving within an oversized row changes the visible interval, but its selection
+                // range and Shift anchor continue to refer to the whole row.
+                CommitByteSelection(_visibleLines[index], new(owningRow, null, current), _byteSelectionSnapshot!.Value,
+                    extend, toggle: extend && additive);
                 return;
+            }
+            if (index < 0)
+            {
+                // A byte-limited window can move completely past the previous caret.
+                next = delta > 0 ? 0 : _visibleLines.Count - 1;
+                if (next < 0 || next >= _visibleLines.Count ||
+                    ByteRowStart(_visibleLines[next]) is not { } offset ||
+                    (delta > 0 ? offset < owningRow.NextStart : offset >= owningRow.Start))
+                    return;
+            }
         }
         if (next >= 0 && next < _visibleLines.Count)
             await SelectByteRowAsync(_visibleLines[next], extend, toggle: extend && additive);
     }
+
+    private int FindVisibleByteCaret(ByteLineBounds bounds)
+    {
+        for (var index = 0; index < _visibleLines.Count; index++)
+        {
+            var row = _visibleLines[index];
+            if (row.SourceBounds == bounds || row.SourceFragment is { } fragment && bounds.ContainsFragment(fragment))
+                return index;
+        }
+        return -1;
+    }
+
+    private static long? ByteRowStart(LogLineViewModel row)
+        => row.SourceBounds?.Start ?? row.SourceFragment?.PreviousOffset;
 
     private void IncludeByteRange(long start, long end)
     {
@@ -208,6 +250,7 @@ public partial class LogTabViewModel
 
     private void ClearByteSelection()
     {
+        _byteSelectionRevision++;
         _selectedByteRanges.Clear();
         _byteSelectionWitnesses.Clear();
         _byteSelectionAnchor = null;
@@ -247,59 +290,15 @@ public partial class LogTabViewModel
                 }
 
                 return copy.Filter is { } filter
-                    ? await CopyFilteredRowsAsync(source, filter, copy.Ranges, maximumClipboardCharacters, token).ConfigureAwait(false)
+                    ? await ByteFilteredWindowReader.ReadSelectionAsync(source, filter, copy.Ranges, maximumClipboardCharacters, token).ConfigureAwait(false)
                     : await ByteLogContentReader.ReadSelectionAsync(source, copy.Ranges, maximumClipboardCharacters, token).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
-            await InvokeOnUiAsync(() =>
-            {
-                ct.ThrowIfCancellationRequested();
-                if (!IsCurrent())
-                    throw new IOException("The file changed before Copy completed.");
-                publishText(text);
-            }).ConfigureAwait(false);
+            await PublishSelectedTextAsync(text, publishText, IsCurrent,
+                "The file changed before Copy completed.", ct).ConfigureAwait(false);
         }
         catch (Exception) when (IsShutdownOrDisposed)
         {
             // Closing a tab cancels publication of the captured selection.
-        }
-    }
-
-    private static async Task<string> CopyFilteredRowsAsync(IByteLogSource source, ByteFilterMap map, (long Start, long End)[] ranges,
-        int maximumCharacters, CancellationToken ct)
-    {
-        var builder = new StringBuilder();
-        var wroteLine = false;
-        foreach (var (start, end) in ranges)
-        {
-            for (var rank = start; rank < end;)
-            {
-                var window = await ByteFilteredWindowReader.ReadAsync(source, map, rank, (int)Math.Min(64, end - rank), ct)
-                    .ConfigureAwait(false);
-                foreach (var row in window.Rows)
-                    Append(row.Text);
-                rank += window.Rows.Count;
-                if (window.Fragment is { } fragment)
-                {
-                    var bounds = await ByteWindowReader.ResolveLineAsync(source, fragment.PreviousOffset, ct).ConfigureAwait(false);
-                    if (bounds.NextStart > map.EvaluatedEnd)
-                        throw new IOException("A selected row is awaiting filter evaluation.");
-                    Append(await ByteLogContentReader.ReadExactLineAsync(source, bounds, maximumCharacters - builder.Length, ct)
-                        .ConfigureAwait(false));
-                    rank++;
-                }
-                else if (window.Rows.Count == 0)
-                    throw new IOException("The selected filtered rows are no longer available.");
-            }
-        }
-        return builder.ToString();
-
-        void Append(string text)
-        {
-            var delimiter = wroteLine ? Environment.NewLine : string.Empty;
-            if (delimiter.Length + (long)text.Length > maximumCharacters - builder.Length)
-                throw new IOException("The selection exceeds the clipboard's text capacity.");
-            builder.Append(delimiter).Append(text);
-            wroteLine = true;
         }
     }
 

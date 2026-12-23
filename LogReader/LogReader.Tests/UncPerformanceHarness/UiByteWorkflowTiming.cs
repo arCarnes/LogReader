@@ -2,6 +2,7 @@ namespace LogReader.Tests.UncPerformance;
 
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -12,10 +13,11 @@ using LogReader.Core.Tests.UncPerformance;
 internal static partial class UiWorkflowMeasurements
 {
     private sealed record ByteWorkflowTiming(double[] ScrollSteps, double ScrollP95, double FullSearch,
-        double SparseFilter, double DenseFilter);
+        double SparseFilter, double DenseFilter, double? DenseFilteredScroll, double? FilteredCopy);
 
     private static async Task<ByteWorkflowTiming> MeasureOpenedWorkflowsAsync(Window window, MainViewModel vm,
-        LogTabViewModel tab, string witness, int totalLines, Func<string, double, BaselineIoDiagnostics.Interval?> capture, CancellationToken ct)
+        LogTabViewModel tab, string witness, int totalLines, bool byteNavigation,
+        Func<string, double, BaselineIoDiagnostics.Interval?> capture, CancellationToken ct)
     {
         Stage = "byte-workflow/repeated-scroll";
         var timings = new double[12];
@@ -74,7 +76,10 @@ internal static partial class UiWorkflowMeasurements
         var sparseFilter = await ApplyFilterAsync("sparse-filter", 1);
         filter.ExcludeMatches = true;
         var denseFilter = await ApplyFilterAsync("dense-inverse-filter", totalLines - 1);
-        return new(timings, scrollP95, searchMilliseconds, sparseFilter, denseFilter);
+        var (filteredScroll, filteredCopy) = byteNavigation
+            ? await MeasureByteFilteredInteractionsAsync(tab, capture, ct)
+            : ((double?)null, (double?)null);
+        return new(timings, scrollP95, searchMilliseconds, sparseFilter, denseFilter, filteredScroll, filteredCopy);
 
         async Task<double> ApplyFilterAsync(string milestone, int expected)
         {
@@ -102,5 +107,41 @@ internal static partial class UiWorkflowMeasurements
                 interval.Events.Any(item => item.Operation.EndsWith("IndexAttempt", StringComparison.Ordinal)))
                 throw new IOException("The workflow did not perform one captured-extent scan plus bounded viewport reads.");
         }
+    }
+
+    // The indexed comparison can load an application built before the byte selection API existed.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<(double? Scroll, double? Copy)> MeasureByteFilteredInteractionsAsync(LogTabViewModel tab,
+        Func<string, double, BaselineIoDiagnostics.Interval?> capture, CancellationToken ct)
+    {
+        Stage = "byte-workflow/dense-filtered-scroll";
+        await tab.JumpToTopCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(20), ct);
+        capture("dense-filtered-scroll-setup", 0);
+        var first = tab.VisibleLines[0].Text;
+        var second = tab.VisibleLines[1].Text;
+        var timer = Stopwatch.StartNew();
+        for (var index = 0; index < 12; index++)
+        {
+            var forward = index % 2 == 0;
+            await tab.RequestScrollBy(forward ? 1 : -1).WaitAsync(TimeSpan.FromSeconds(20), ct);
+            if (tab.VisibleLines[0].Text != (forward ? second : first))
+                throw new IOException("Filtered scrolling did not reach the expected row.");
+        }
+        var filteredScroll = timer.Elapsed.TotalMilliseconds;
+        capture("dense-filtered-scroll", filteredScroll);
+
+        Stage = "byte-workflow/filtered-copy";
+        var expectedCopy = string.Join(Environment.NewLine, tab.VisibleLines.Select(row => row.Text));
+        if (!tab.SelectByteRow(tab.VisibleLines[0], extend: false, toggle: false) ||
+            !tab.SelectByteRow(tab.VisibleLines[^1], extend: true, toggle: false))
+            throw new IOException("Could not select the filtered viewport for copy.");
+        string? copied = null;
+        timer.Restart();
+        await tab.CopySelectedLinesAsync(text => copied = text, ct).WaitAsync(TimeSpan.FromSeconds(20), ct);
+        var filteredCopy = timer.Elapsed.TotalMilliseconds;
+        if (copied != expectedCopy)
+            throw new IOException("Filtered copy did not preserve the rendered selection.");
+        capture("filtered-copy", filteredCopy);
+        return (filteredScroll, filteredCopy);
     }
 }

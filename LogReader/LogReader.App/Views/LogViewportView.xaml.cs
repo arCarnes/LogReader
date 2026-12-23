@@ -67,7 +67,9 @@ public partial class LogViewportView : UserControl
         };
     }
 
-    private MainViewModel? ViewModel => DataContext as MainViewModel;
+    internal MainViewModel? ViewModel => DataContext as MainViewModel;
+
+    internal void CopyTextToClipboard(string text) => _copyTextToClipboard(text);
 
     private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -188,16 +190,6 @@ public partial class LogViewportView : UserControl
 
     private void Tab_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(LogTabViewModel.HasPreview) && sender is LogTabViewModel previewTab && previewTab.HasPreview)
-        {
-            Dispatcher.InvokeAsync(() =>
-            {
-                if (!ReferenceEquals(ViewModel?.SelectedTab, previewTab) || !previewTab.HasPreview)
-                    return;
-                if (FindPreviewList(this, previewTab) is { } list)
-                    PreviewListBox_Loaded(list, new RoutedEventArgs());
-            }, System.Windows.Threading.DispatcherPriority.Loaded);
-        }
         if (e.PropertyName == nameof(LogTabViewModel.SelectionRevision) && sender is LogTabViewModel selectionTab)
         {
             if (_pendingLineSelection is { } pending &&
@@ -958,32 +950,12 @@ public partial class LogViewportView : UserControl
             RestoreSelectionByLineNumber(listBox, tab.SelectedLineNumbers.ToArray());
     }
 
-    private static LogViewportView? FindAncestorViewport(DependencyObject item)
+    internal static LogViewportView? FindAncestorViewport(DependencyObject item)
     {
         for (var parent = VisualTreeHelper.GetParent(item); parent != null; parent = VisualTreeHelper.GetParent(parent))
             if (parent is LogViewportView view)
                 return view;
         return null;
-    }
-
-    internal static int? GetSelectionMoveTargetLineNumber(
-        ListBox listBox,
-        LogTabViewModel tab,
-        Key key,
-        ModifierKeys modifiers)
-    {
-        ArgumentNullException.ThrowIfNull(listBox);
-        ArgumentNullException.ThrowIfNull(tab);
-
-        if ((modifiers & ~(ModifierKeys.Control | ModifierKeys.Shift)) != 0 ||
-            modifiers == ModifierKeys.Control || key is not (Key.Up or Key.Down))
-            return null;
-
-        var currentLineNumber = tab.SelectionCaret ?? GetSelectedLineNumber(listBox);
-        if (currentLineNumber == null)
-            return null;
-
-        return tab.GetAdjacentDisplayLineNumber(currentLineNumber.Value, key == Key.Up ? -1 : 1);
     }
 
     private static int? GetSelectedLineNumber(ListBox listBox)

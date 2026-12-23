@@ -149,17 +149,21 @@ The shared session scheduler prioritizes visible window requests and foreground 
 
 Disk search and filter evaluate their captured extent in one pass. Search results carry both the verified source byte range and the physical ordinal when known. A filter builds an immutable membership map during its scan and uses display ranks to resolve visible rows. Maps have an 8 MiB per-map ceiling and a 128 MiB aggregate ceiling across active and retained scopes. A compatible append re-evaluates the last mutable membership block and any new blocks. Stored filters keep raw rows hidden during restore, and dashboard unload clears filter and recent-tab state.
 
+Filtered paging limits each window to 1 MiB. Reverse paging measures coverage before the current display rank. Neighboring scroll requests can reuse dense pages within the existing cache budget and sparse rows from the same validated window. Explicit search navigation verifies an oversized hit against the whole source row and reveals its match in a bounded fragment using the effective encoding. Resize preserves the fragment's visible interval. Arrow movement can page through fragments while the caret and clipboard selection retain the owning row. A verified terminator-only append keeps the hit navigable and selects the current row extent. Filtered selection projection uses the applied window's display ranks. Explicit ordinal targets still consult the filter map. Filtered copy streams each touched dense block once and validates the source before clipboard publication.
+
 MCP disk admission is independent of the UI: eight operations globally per process, four per UNC host/share, two per local root and one for unknown paths. Two heavy requests and two-file search/count lookahead remain separate bounds; a single search can overlap two UNC files. Multiple shares on the same host share its four slots, and a blocked group does not reserve global capacity. Detached OS probes keep their slot until actual completion. These limits are process-local and do not coordinate separate MCP clients or the UI. Validation, UNC timings and the measured local-count tradeoff are recorded in [MCP admission measurements](McpAdmissionMeasurements.md).
 
 Dashboard progress reports ready, settled and failed file counts with immediate initial and terminal updates. A loading dashboard has a spinner beside its name. Background completion fades its row once when at least one file is usable and all files have settled. Scope, selection, and row order survive completion. Windows animation preferences govern the cue. Shutdown cancels scope subscribers, drains owned work, and releases file handles and page caches.
 
 ### Reviewing captured byte extents
 
+The desktop workspace created by `AppCompositionBuilder` shares byte sources and a bounded window cache across tabs. Each tab keeps its own viewport, filter map and selection. Filters navigate by display rank. Physical ordinals are supplied when established by an explicit lookup, scan or a known boundary. MCP exact reads use separate sparse checkpoints.
+
 Byte snapshots bind file identity, encoding and a captured extent. Validation checks bounded prefix and suffix evidence. A compatible append advances from the last stable boundary, including split delimiters and partial characters. Replacement and truncation discard old byte positions. A same-size in-place rewrite outside the bounded samples is unsupported. Timestamps alone never schedule a historical scan.
 
 ### Reviewing append-only indexing
 
-The supported legacy indexed APIs assume append-only writes on both local and UNC paths. A same-size rewrite that preserves file identity and both byte samples can leave stale line offsets if it moves a newline.
+The supported indexed APIs assume append-only writes on both local and UNC paths. The public view-model constructors also retain indexed behavior for callers supplying `ILogReaderService`. The historical UI harness exercises that compatibility path. A same-size rewrite that preserves file identity and both byte samples can leave stale line offsets if it moves a newline.
 
 UNC metadata can report a different last-write time even when the bytes are unchanged. The previous implementation hashed every block and reread the entire scanned prefix on a same-size timestamp change. Repeated changes could restart verification before the index advanced. Do not reintroduce per-block hashing to detect unsampled edits. A timestamp change alone must never trigger a rescan of previously indexed data or restart the build.
 
@@ -539,6 +543,6 @@ Current converters in `LogReader.App/Converters`:
 Threading and safety notes:
 
 - JSON repositories serialize mutations with `SemaphoreSlim(1,1)`
-- `FileSession` guards byte-source swaps, legacy index swaps, and disposal with `_lineIndexGate`
+- `FileSession` guards byte-source swaps, legacy index swaps, and disposal with `_sourceGate`
 - `LogTabViewModel` projects session-backed state and ignores stale property notifications from detached sessions
 - `MainViewModel` uses cycle-safe traversal for dashboard tree building and file ID resolution

@@ -22,6 +22,13 @@ internal static class ByteNewlineScanner
     internal static int CodeUnitWidth(FileEncoding encoding)
         => encoding is FileEncoding.Utf16 or FileEncoding.Utf16Be ? sizeof(ushort) : sizeof(byte);
 
+    internal static char ReadCodeUnit(ReadOnlySpan<byte> unit, FileEncoding encoding) => encoding switch
+    {
+        FileEncoding.Utf16 => (char)BinaryPrimitives.ReadUInt16LittleEndian(unit),
+        FileEncoding.Utf16Be => (char)BinaryPrimitives.ReadUInt16BigEndian(unit),
+        _ => (char)unit[0]
+    };
+
     internal static int FindDelimiter(ReadOnlySpan<byte> bytes, FileEncoding encoding, bool last)
     {
         if (CodeUnitWidth(encoding) == sizeof(byte))

@@ -47,6 +47,119 @@ internal static class ByteLogContentReader
         return text.ToString();
     }
 
+    // Validate the saved row start and resolve the delimiter at its captured content endpoint.
+    // The caller verifies the complete text, and exact row reads keep their supplied extent.
+    internal static async Task<(ByteLineBounds Bounds, string Text)> ReadCapturedSearchLineAsync(IByteLogSource file,
+        ByteLineBounds captured, int maximumCharacters, CancellationToken ct)
+    {
+        var snapshot = file.Snapshot;
+        var width = ByteNewlineScanner.CodeUnitWidth(snapshot.Encoding);
+        if (captured.Start < snapshot.PreambleLength || captured.ContentEnd < captured.Start ||
+            captured.NextStart < captured.ContentEnd || captured.NextStart > snapshot.DecodableEnd ||
+            (captured.Start - snapshot.PreambleLength) % width != 0 || (captured.ContentEnd - captured.Start) % width != 0)
+            throw new IOException("The captured search row is outside the current source extent.");
+
+        if (captured.Start > snapshot.PreambleLength)
+        {
+            var boundary = new byte[2 * width];
+            await ByteLogFile.ReadFullyAsync(file.ReadAsync, boundary, captured.Start - width, ct).ConfigureAwait(false);
+            var previous = ByteNewlineScanner.ReadCodeUnit(boundary, snapshot.Encoding);
+            var first = ByteNewlineScanner.ReadCodeUnit(boundary.AsSpan(width), snapshot.Encoding);
+            if (previous is not ('\r' or '\n') || previous == '\r' && first == '\n')
+                throw new IOException("The captured search row no longer starts at the same position.");
+        }
+
+        var bounds = captured;
+        if (captured.NextStart - captured.ContentEnd < 2 * width && captured.ContentEnd < snapshot.DecodableEnd)
+        {
+            var bytes = new byte[(int)Math.Min(2 * width, snapshot.DecodableEnd - captured.ContentEnd)];
+            await ByteLogFile.ReadFullyAsync(file.ReadAsync, bytes, captured.ContentEnd, ct).ConfigureAwait(false);
+            var first = ByteNewlineScanner.ReadCodeUnit(bytes, snapshot.Encoding);
+            var delimiter = first switch
+            {
+                '\r' when bytes.Length == 2 * width &&
+                    ByteNewlineScanner.ReadCodeUnit(bytes.AsSpan(width), snapshot.Encoding) == '\n' => 2 * width,
+                '\r' or '\n' => width,
+                _ => 0
+            };
+            if (delimiter == 0 || captured.ContentEnd + delimiter < captured.NextStart)
+                throw new IOException("The captured search row no longer ends at the same content position.");
+            bounds = captured with { NextStart = captured.ContentEnd + delimiter };
+        }
+
+        return (bounds, await ReadExactLineAsync(file, bounds, maximumCharacters, ct).ConfigureAwait(false));
+    }
+
+    internal static async Task<ByteWindowFragment> CreateSearchFragmentAsync(IByteLogSource file, ByteLineBounds bounds,
+        string verifiedText, int matchStart, int matchLength, CancellationToken ct)
+    {
+        if ((uint)matchStart > (uint)verifiedText.Length || matchLength < 0 || matchLength > verifiedText.Length - matchStart)
+            throw new IOException("The search match is outside the verified row.");
+
+        // Include a little leading context, and leave room for a match crossing a page boundary.
+        var first = Math.Max(0, matchStart - 256);
+        var capacity = Math.Clamp(matchLength + 256L, ByteWindowReader.PageBytes / 4, ByteWindowReader.MaximumWindowBytes / 4);
+        if (first > 0 && char.IsLowSurrogate(verifiedText[first]))
+            first--;
+        var last = (int)Math.Min(verifiedText.Length, first + capacity);
+        if (last < verifiedText.Length && last > first && char.IsHighSurrogate(verifiedText[last - 1]))
+            last--;
+
+        var (start, end) = await ResolveDecodedOffsetsAsync(file, bounds, verifiedText, first, last, ct).ConfigureAwait(false);
+        await file.ValidateAsync(ct).ConfigureAwait(false);
+        return new(start, end, verifiedText[first..last], start > bounds.Start, end < bounds.ContentEnd,
+            start, end < bounds.ContentEnd ? end : bounds.NextStart);
+    }
+
+    private static async Task<(long Start, long End)> ResolveDecodedOffsetsAsync(IByteLogSource file, ByteLineBounds bounds,
+        string text, int first, int last, CancellationToken ct)
+    {
+        var encoding = EncodingHelper.GetEncoding(file.Snapshot.Encoding);
+        if (file.Snapshot.Encoding is not (FileEncoding.Utf8 or FileEncoding.Utf8Bom) ||
+            !text.AsSpan(0, last).Contains('\uFFFD'))
+            return (bounds.Start + encoding.GetByteCount(text.AsSpan(0, first)),
+                bounds.Start + encoding.GetByteCount(text.AsSpan(0, last)));
+
+        // A UTF-8 replacement character can represent a shorter invalid sequence on disk.
+        // Walk those source bytes with the same replacement semantics as the UTF-8 decoder.
+        var buffer = ArrayPool<byte>.Shared.Rent(ByteWindowReader.PageBytes);
+        try
+        {
+            long offset = bounds.Start, start = bounds.Start;
+            var characters = 0;
+            var remaining = 0;
+            while (characters < last)
+            {
+                ct.ThrowIfCancellationRequested();
+                var count = (int)Math.Min(ByteWindowReader.PageBytes - remaining, bounds.ContentEnd - offset - remaining);
+                if (count > 0)
+                    await ByteLogFile.ReadFullyAsync(file.ReadAsync, buffer.AsMemory(remaining, count), offset + remaining, ct)
+                        .ConfigureAwait(false);
+                var available = remaining + count;
+                var position = 0;
+                while (position < available && characters < last)
+                {
+                    var status = Rune.DecodeFromUtf8(buffer.AsSpan(position, available - position), out var rune, out var consumed);
+                    if (status == OperationStatus.NeedMoreData && offset + available < bounds.ContentEnd)
+                        break;
+                    if (characters == first)
+                        start = offset + position;
+                    characters += rune.Utf16SequenceLength;
+                    position += consumed;
+                }
+                if (position == 0 && count == 0)
+                    throw new IOException("The verified match position could not be located in the source.");
+                offset += position;
+                remaining = available - position;
+                buffer.AsSpan(position, remaining).CopyTo(buffer);
+            }
+            if (first == last)
+                start = offset;
+            return (start, offset);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+
     /// <summary>Copies ordered whole-row ranges with the clipboard's newline convention.</summary>
     internal static async Task<string> ReadSelectionAsync(IByteLogSource file, IReadOnlyList<(long Start, long End)> ranges,
         int maximumCharacters, CancellationToken ct)

@@ -9,6 +9,10 @@ internal readonly record struct ByteSearchCursor(ByteLogSnapshot Snapshot, long 
 {
     internal static ByteSearchCursor AtEnd(ByteLogSnapshot snapshot)
         => new(snapshot, snapshot.DecodableEnd, null, null, false);
+
+    internal bool CanResumeIn(ByteLogSnapshot current)
+        => current.HasSameSourceAs(Snapshot) && current.RawLength >= Snapshot.RawLength &&
+            current.DecodableEnd >= CommittedEnd;
 }
 
 internal sealed partial class SearchTailMonitoringSession
@@ -21,7 +25,7 @@ internal sealed partial class SearchTailMonitoringSession
             return TailTrackerProcessOutcome.NoWork;
 
         if (HasTailTrackerContinuityChanged(tracker) || tracker.SearchContentVersion != tab.SearchContentVersion ||
-            tracker.ByteCursor is { } older && snapshot.RawLength < older.Snapshot.RawLength)
+            tracker.ByteCursor is { } older && !older.CanResumeIn(snapshot))
         {
             if (tracker.IsMonitoringTracker)
             {
@@ -42,7 +46,7 @@ internal sealed partial class SearchTailMonitoringSession
         if (_sink!.GetFilterSnapshot(tracker.FilePath) is { ByteMap: { } filter } filterState &&
             filter.EvaluatedEnd < snapshot.DecodableEnd)
             return filterState.IsTailEvaluationPaused ? TailTrackerProcessOutcome.NoWork : TailTrackerProcessOutcome.RetryPendingRange;
-        if (_searchService is not SearchService byteSearcher)
+        if (_searchService is not IByteSearchService byteSearcher)
             throw new InvalidOperationException("The search provider does not support byte tail ranges.");
 
         var request = _sink!.CreateRequest(tracker.FilePath, 1, long.MaxValue);
@@ -53,9 +57,7 @@ internal sealed partial class SearchTailMonitoringSession
             batch = await session.ReadByteSourceAsync(async (source, ct) =>
             {
                 var current = source.Snapshot;
-                if (current.Generation != cursor.Snapshot.Generation || current.Encoding != cursor.Snapshot.Encoding ||
-                    current.PreambleLength != cursor.Snapshot.PreambleLength || current.RawLength < cursor.Snapshot.RawLength ||
-                    session.SearchContentVersion != contentVersion)
+                if (!cursor.CanResumeIn(current) || session.SearchContentVersion != contentVersion)
                     throw new IOException("The log changed while preparing its appended search range.");
 
                 var start = await ByteTailBoundaryReader.FindAsync(source, cursor.CommittedEnd, cursor.LastRow, ct).ConfigureAwait(false);
