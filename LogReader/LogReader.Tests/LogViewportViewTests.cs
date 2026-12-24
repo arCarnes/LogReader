@@ -180,21 +180,18 @@ public class LogViewportViewTests
                 finally { window.Close(); }
             });
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ViewportHidesLineNumbersRegardlessOfLegacySetting(bool showLineNumbers)
+    [Fact]
+    public async Task ViewportRendersLogTextWithoutLineNumberGutter()
     {
         await WpfTestHost.RunAsync(async () =>
         {
             var service = new LogReader.App.Services.WpfLogAppearanceService();
-            var settings = new AppSettings { ShowLineNumbers = showLineNumbers };
-            service.Apply(settings);
+            service.Apply(new AppSettings());
             using var viewModel = TestMainViewModelFactory.Create(
                 new StubLogFileRepository(), new StubLogGroupRepository(), new StubSettingsRepository(),
                 new StubLogReaderService(), new StubSearchService(), new StubFileTailService(),
                 new StubEncodingDetectionService(), enableLifecycleTimer: false);
-            var tab = CreateTab("line-number-visibility", settings);
+            var tab = CreateTab("line-number-visibility");
             await tab.LoadAsync();
             viewModel.Tabs.Add(tab);
             viewModel.SelectedTab = tab;

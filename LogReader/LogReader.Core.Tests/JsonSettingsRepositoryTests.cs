@@ -35,7 +35,6 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
 
         Assert.Null(settings.DefaultOpenDirectory);
         Assert.Equal("Consolas", settings.LogFontFamily);
-        Assert.True(settings.ShowLineNumbers);
         Assert.Equal(12, settings.DashboardFontSize);
         Assert.False(settings.IsDarkMode);
         Assert.Null(settings.Theme);
@@ -57,7 +56,6 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
             DefaultOpenDirectory = @"C:\logs",
             LogFontFamily = "Cascadia Mono",
             DashboardFontSize = 16,
-            ShowLineNumbers = false,
             IsDarkMode = true,
             Theme = AppTheme.Dark,
             ShowFullPathsInDashboard = true,
@@ -97,7 +95,6 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.Equal(expected.DefaultOpenDirectory, loaded.DefaultOpenDirectory);
         Assert.Equal(expected.LogFontFamily, loaded.LogFontFamily);
         Assert.Equal(16, loaded.DashboardFontSize);
-        Assert.False(loaded.ShowLineNumbers);
         Assert.True(loaded.IsDarkMode);
         Assert.Equal(AppTheme.Dark, loaded.GetEffectiveTheme());
         Assert.Equal(expected.ShowFullPathsInDashboard, loaded.ShowFullPathsInDashboard);
@@ -123,6 +120,40 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.Equal("#FFE082", data.GetProperty("searchMatchHighlightColor").GetString());
         Assert.Equal(new[] { "#FF4D4D", "#00AA66" }, data.GetProperty("colorPickerCustomColors").EnumerateArray().Select(color => color.GetString()));
         Assert.Single(data.GetProperty("dateRollingPatterns").EnumerateArray());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ObsoleteLineNumberSetting_IsOmittedWhenSettingsAreSaved(bool import)
+    {
+        var repo = new JsonSettingsRepository();
+        var path = JsonStore.GetFilePath("settings.json");
+        await File.WriteAllTextAsync(path, """
+            {
+              "schemaVersion": 1,
+              "data": { "logFontSize": 16, "showLineNumbers": false }
+            }
+            """);
+
+        var settings = import ? await repo.LoadFromFileAsync(path) : await repo.LoadAsync();
+        Assert.Equal(16, settings.LogFontSize);
+
+        var savedPath = path;
+        if (import)
+        {
+            savedPath = Path.Combine(_testDir, "settings-export.json");
+            await repo.SaveToFileAsync(savedPath, settings);
+        }
+        else
+        {
+            await repo.SaveAsync(settings);
+        }
+
+        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(savedPath));
+        var data = JsonRepositoryAssertions.AssertVersionedEnvelope(document);
+        Assert.Equal(16, data.GetProperty("logFontSize").GetInt32());
+        Assert.False(data.TryGetProperty("showLineNumbers", out _));
     }
 
     [Theory]
@@ -369,7 +400,6 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
             DefaultOpenDirectory = @"C:\logs",
             LogFontFamily = "Cascadia Mono",
             LogFontSize = 17,
-            ShowLineNumbers = false,
             ShowFullPathsInDashboard = true,
             EnableSearchMatchHighlighting = false,
             SearchMatchHighlightColor = "#ABCDEF",
@@ -400,7 +430,6 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.Equal(expected.DefaultOpenDirectory, loaded.DefaultOpenDirectory);
         Assert.Equal(expected.LogFontFamily, loaded.LogFontFamily);
         Assert.Equal(expected.LogFontSize, loaded.LogFontSize);
-        Assert.False(loaded.ShowLineNumbers);
         Assert.Equal(expected.ShowFullPathsInDashboard, loaded.ShowFullPathsInDashboard);
         Assert.Equal(expected.EnableSearchMatchHighlighting, loaded.EnableSearchMatchHighlighting);
         Assert.Equal(expected.SearchMatchHighlightColor, loaded.SearchMatchHighlightColor);
@@ -471,7 +500,6 @@ public class JsonSettingsRepositoryTests : IAsyncLifetime
         Assert.Equal(@"C:\legacy-logs", loaded.DefaultOpenDirectory);
         Assert.Equal("Cascadia Code", loaded.LogFontFamily);
         Assert.Equal(14, loaded.LogFontSize);
-        Assert.True(loaded.ShowLineNumbers);
         Assert.True(loaded.ShowFullPathsInDashboard);
         Assert.False(loaded.EnableSearchMatchHighlighting);
         Assert.Equal("#FFE082", loaded.SearchMatchHighlightColor);

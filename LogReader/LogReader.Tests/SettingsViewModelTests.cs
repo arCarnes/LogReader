@@ -92,22 +92,6 @@ public class SettingsViewModelTests : IDisposable
         Assert.Equal(@"C:\logs", vm.DefaultOpenDirectory);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SaveAsync_PreservesStoredLineNumberVisibility(bool showLineNumbers)
-    {
-        var repo = new StubSettingsRepository { Settings = new AppSettings { ShowLineNumbers = showLineNumbers } };
-        var vm = new SettingsViewModel(repo);
-        await vm.LoadAsync();
-        vm.LogFontSize = 16;
-
-        await vm.SaveAsync();
-
-        Assert.Equal(16, repo.Settings.LogFontSize);
-        Assert.Equal(showLineNumbers, repo.Settings.ShowLineNumbers);
-    }
-
     [Fact]
     public async Task SaveAsync_PersistsHighlightRules()
     {
@@ -634,7 +618,6 @@ public class SettingsViewModelTests : IDisposable
                     DefaultOpenDirectory = @"C:\logs",
                     LogFontFamily = "Cascadia Code",
                     LogFontSize = 16,
-                    ShowLineNumbers = false,
                     ShowFullPathsInDashboard = true,
                     EnableSearchMatchHighlighting = false,
                     SearchMatchHighlightColor = "#ffe082",
@@ -693,11 +676,12 @@ public class SettingsViewModelTests : IDisposable
         Assert.False(importedRule.IsEnabled);
         Assert.Equal("Log4Net", Assert.Single(vm.DateRollingPatterns).Name);
         Assert.Equal(@"C:\old", repo.Settings.DefaultOpenDirectory);
-        Assert.True(repo.Settings.ShowLineNumbers);
         Assert.Equal(@"C:\exports\settings.json", settingsImportService.LastImportPath);
 
         await vm.SaveAsync();
-        Assert.False(repo.Settings.ShowLineNumbers);
+
+        Assert.Equal(@"C:\logs", repo.Settings.DefaultOpenDirectory);
+        Assert.Equal(16, repo.Settings.LogFontSize);
     }
 
     [Fact]
@@ -858,7 +842,7 @@ public class SettingsViewModelTests : IDisposable
     [InlineData(AppTheme.Dark)]
     public async Task ExportSettingsCommand_ExportsCurrentUnsavedDialogValues(AppTheme theme)
     {
-        var repo = new StubSettingsRepository { Settings = new AppSettings { ShowLineNumbers = false } };
+        var repo = new StubSettingsRepository();
         var fileDialogService = new StubFileDialogService
         {
             OnShowSaveFileDialog = request =>
@@ -908,7 +892,6 @@ public class SettingsViewModelTests : IDisposable
         Assert.Equal(@"C:\logs", repo.LastSavedToFileSettings!.DefaultOpenDirectory);
         Assert.Equal("Cascadia Mono", repo.LastSavedToFileSettings.LogFontFamily);
         Assert.Equal(18, repo.LastSavedToFileSettings.LogFontSize);
-        Assert.False(repo.LastSavedToFileSettings.ShowLineNumbers);
         Assert.Equal(17, repo.LastSavedToFileSettings.DashboardFontSize);
         Assert.Equal(theme, repo.LastSavedToFileSettings.Theme);
         Assert.Equal(theme == AppTheme.Dark, repo.LastSavedToFileSettings.IsDarkMode);

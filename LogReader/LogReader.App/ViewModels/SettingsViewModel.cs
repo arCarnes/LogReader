@@ -352,7 +352,6 @@ public partial class SettingsViewModel : ObservableObject
             DefaultOpenDirectory = DefaultOpenDirectory,
             LogFontFamily = NormalizeLogFont(LogFontFamily),
             LogFontSize = NormalizeLogFontSize(LogFontSize),
-            ShowLineNumbers = _settings.ShowLineNumbers,
             DashboardFontSize = NormalizeDashboardFontSize(DashboardFontSize),
             Theme = Theme,
             IsDarkMode = Theme == AppTheme.Dark,
