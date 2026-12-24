@@ -1566,7 +1566,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 if (!_restoringDashboardContent)
                     OnPropertyChanged(nameof(HasPreview));
                 OnPropertyChanged(nameof(ShowIndexedContent));
-                OnPropertyChanged(nameof(ShowViewportContent));
+                NotifyIndexedViewportVisibilityChanged();
                 OnPropertyChanged(nameof(IsOpenReady));
                 OnPropertyChanged(nameof(IsWaitingForContent));
                 NotifyNavigationCommandsChanged();
@@ -1591,7 +1591,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                     break;
                 }
                 OnPropertyChanged(nameof(IsOpenReady));
-                OnPropertyChanged(nameof(ShowViewportContent));
+                NotifyIndexedViewportVisibilityChanged();
                 OnPropertyChanged(nameof(CanChangeEncoding));
                 OnPropertyChanged(nameof(HasPreview));
                 OnPropertyChanged(nameof(IsWaitingForContent));
@@ -1628,6 +1628,10 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 OnPropertyChanged(nameof(CurrentGenerationToken));
                 ScheduleFilterCompatibilityCheck();
                 break;
+            case nameof(FileSession.PendingByteAppend):
+                if (_publishedByteViewportVisible && !IsViewportVisible)
+                    NotifyByteViewportChanged();
+                break;
             case nameof(FileSession.ReadableSnapshot):
                 NotifyByteReadinessChanged();
                 if (IsLoading && CanReadByteViewport && _openingByteViewport == null)
@@ -1652,7 +1656,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         else
         {
             OnPropertyChanged(nameof(IsOpenReady));
-            OnPropertyChanged(nameof(ShowViewportContent));
+            NotifyIndexedViewportVisibilityChanged();
         }
         OnPropertyChanged(nameof(HasLoadError));
         OnPropertyChanged(nameof(IsSuspended));

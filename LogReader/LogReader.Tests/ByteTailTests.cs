@@ -95,10 +95,17 @@ public sealed class ByteTailTests
                 var first = tab.VisibleLines[0];
                 Assert.True(tab.SelectByteRow(first, extend: false, toggle: false));
                 var expectedLength = tab.FileSizeBytes + "-last".Length;
+                var hidden = false;
+                tab.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(tab.IsViewportVisible) && !tab.IsViewportVisible)
+                        hidden = true;
+                };
                 diagnostics.TakeInterval("manual", 0);
                 await AppendAsync(path, "-last"u8.ToArray(), ct);
                 await WaitForStateAsync(tab, () => tab.FileSizeBytes == expectedLength && tab.HasCopyableSelection, ct);
                 Assert.Same(first, tab.VisibleLines[0]);
+                Assert.False(hidden);
                 var manual = diagnostics.TakeInterval("manual append", 0);
                 Assert.DoesNotContain(manual.Reads, read => read.Operation == "bytePayload");
 
