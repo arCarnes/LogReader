@@ -164,7 +164,7 @@ public sealed partial class DashboardLoadingResponsivenessTests
             var load = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
             await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var pending = vm.Tabs.Single(tab => tab.FilePath == fixture.LargePath);
-            var ready = vm.Tabs.Single(tab => tab.FilePath.EndsWith("small.log"));
+            var ready = await WaitForTabAsync(vm, tab => tab.FilePath.EndsWith("small.log", StringComparison.OrdinalIgnoreCase));
             await WaitForIndexReadyAsync(ready);
             var panel = vm.SearchPanel;
             panel.SearchDataMode = mode;

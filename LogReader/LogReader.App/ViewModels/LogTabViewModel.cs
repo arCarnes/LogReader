@@ -1542,7 +1542,6 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
                 break;
             case nameof(FileSession.TotalLines):
                 OnPropertyChanged(nameof(TotalLines));
-                OnPropertyChanged(nameof(GutterLineNumberHint));
                 OnPropertyChanged(nameof(DisplayLineCount));
                 RaiseScrollMetricsChanged();
                 break;
@@ -1655,7 +1654,6 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             OnPropertyChanged(nameof(IsOpenReady));
             OnPropertyChanged(nameof(ShowViewportContent));
         }
-        OnPropertyChanged(nameof(GutterLineNumberHint));
         OnPropertyChanged(nameof(HasLoadError));
         OnPropertyChanged(nameof(IsSuspended));
         OnPropertyChanged(nameof(IsAutomaticReloadPaused));

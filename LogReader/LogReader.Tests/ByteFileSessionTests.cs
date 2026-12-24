@@ -175,7 +175,6 @@ public sealed partial class ByteFileSessionTests
             Assert.Contains(nameof(tab.ScrollBarValue), properties);
             Assert.DoesNotContain(nameof(tab.IsOpenReady), properties);
             Assert.DoesNotContain(nameof(tab.ShowViewportContent), properties);
-            Assert.DoesNotContain(nameof(tab.GutterLineNumberHint), properties);
             Assert.Equal(0, commandUpdates);
         });
 

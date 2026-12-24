@@ -92,20 +92,20 @@ public class SettingsViewModelTests : IDisposable
         Assert.Equal(@"C:\logs", vm.DefaultOpenDirectory);
     }
 
-    [Fact]
-    public async Task LoadAndSave_RoundTripsLineNumberVisibility()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveAsync_PreservesStoredLineNumberVisibility(bool showLineNumbers)
     {
-        var repo = new StubSettingsRepository { Settings = new AppSettings { ShowLineNumbers = false } };
+        var repo = new StubSettingsRepository { Settings = new AppSettings { ShowLineNumbers = showLineNumbers } };
         var vm = new SettingsViewModel(repo);
         await vm.LoadAsync();
-        Assert.False(vm.ShowLineNumbers);
+        vm.LogFontSize = 16;
 
         await vm.SaveAsync();
-        Assert.False(repo.Settings.ShowLineNumbers);
 
-        vm.ShowLineNumbers = true;
-        await vm.SaveAsync();
-        Assert.True(repo.Settings.ShowLineNumbers);
+        Assert.Equal(16, repo.Settings.LogFontSize);
+        Assert.Equal(showLineNumbers, repo.Settings.ShowLineNumbers);
     }
 
     [Fact]
@@ -618,7 +618,7 @@ public class SettingsViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task ImportSettingsCommand_LoadsAllSettingsIntoDialogWithoutPersisting()
+    public async Task ImportSettingsCommand_LoadsAllSettingsIntoDialogWithoutPersistingUntilSaved()
     {
         var repo = new StubSettingsRepository
         {
@@ -678,7 +678,6 @@ public class SettingsViewModelTests : IDisposable
         Assert.Equal(@"C:\logs", vm.DefaultOpenDirectory);
         Assert.Equal("Cascadia Code", vm.LogFontFamily);
         Assert.Equal(16, vm.LogFontSize);
-        Assert.False(vm.ShowLineNumbers);
         Assert.True(vm.ShowFullPathsInDashboard);
         Assert.False(vm.EnableSearchMatchHighlighting);
         Assert.Equal("#FFE082", vm.SearchMatchHighlightColor);
@@ -694,7 +693,11 @@ public class SettingsViewModelTests : IDisposable
         Assert.False(importedRule.IsEnabled);
         Assert.Equal("Log4Net", Assert.Single(vm.DateRollingPatterns).Name);
         Assert.Equal(@"C:\old", repo.Settings.DefaultOpenDirectory);
+        Assert.True(repo.Settings.ShowLineNumbers);
         Assert.Equal(@"C:\exports\settings.json", settingsImportService.LastImportPath);
+
+        await vm.SaveAsync();
+        Assert.False(repo.Settings.ShowLineNumbers);
     }
 
     [Fact]
@@ -855,7 +858,7 @@ public class SettingsViewModelTests : IDisposable
     [InlineData(AppTheme.Dark)]
     public async Task ExportSettingsCommand_ExportsCurrentUnsavedDialogValues(AppTheme theme)
     {
-        var repo = new StubSettingsRepository { Settings = new AppSettings() };
+        var repo = new StubSettingsRepository { Settings = new AppSettings { ShowLineNumbers = false } };
         var fileDialogService = new StubFileDialogService
         {
             OnShowSaveFileDialog = request =>
@@ -874,7 +877,6 @@ public class SettingsViewModelTests : IDisposable
         vm.DefaultOpenDirectory = @"C:\logs";
         vm.LogFontFamily = "Cascadia Mono";
         vm.LogFontSize = 18;
-        vm.ShowLineNumbers = false;
         vm.DashboardFontSize = 17;
         vm.Theme = theme;
         vm.ShowFullPathsInDashboard = true;

@@ -143,6 +143,15 @@ public class SettingsLayoutTests
     }
 
     [Fact]
+    public void SettingsWindowXaml_DoesNotExposeLineNumberVisibility()
+    {
+        var xaml = File.ReadAllText(GetRepoFilePath(@"LogReader.App\Views\SettingsWindow.xaml"));
+
+        Assert.DoesNotContain("Show line numbers", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("ShowLineNumbers", xaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void SettingsWindowXaml_DoesNotExposeDashboardLoadConcurrencySelector()
     {
         var xaml = File.ReadAllText(GetRepoFilePath(@"LogReader.App\Views\SettingsWindow.xaml"));
