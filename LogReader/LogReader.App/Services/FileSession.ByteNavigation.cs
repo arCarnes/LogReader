@@ -17,6 +17,7 @@ internal sealed partial class FileSession
 
     internal bool UsesByteNavigation => _byteWindowCache != null;
     internal ByteLogSnapshot? ReadableSnapshot => Volatile.Read(ref _byteSource)?.Snapshot;
+    internal ByteSnapshotAdvance? PendingByteAppend { get; private set; }
     internal bool HasReadableFile => UsesByteNavigation ? ReadableSnapshot.HasValue : !HasNoLineIndex;
 
     internal Task<ByteLogWindow> ReadByteWindowAsync(ByteWindowRequest request, CancellationToken ct)
@@ -110,10 +111,27 @@ internal sealed partial class FileSession
         }
     }
 
-    internal Task PublishByteTailAsync(ByteSnapshotAdvance update)
-        => Volatile.Read(ref _byteSource) is { } source && source.Snapshot == update.Current
-            ? PublishByteSourceAsync(source, update.LastModifiedLocal, update.Previous.Generation, update.IsGenerationReset)
-            : Task.CompletedTask;
+    internal Task PublishByteTailAsync(ByteSnapshotAdvance update, Func<Task> notifyClients)
+        => InvokeOnSessionContextAsync(async () =>
+        {
+            // Only a verified append can keep the preceding window on screen during delivery.
+            if (!update.IsGenerationReset)
+                PendingByteAppend = update;
+            try
+            {
+                if (Volatile.Read(ref _byteSource) is { } source && source.Snapshot == update.Current)
+                    PublishByteSource(source, update.LastModifiedLocal, update.Previous.Generation, update.IsGenerationReset);
+                await notifyClients();
+            }
+            finally
+            {
+                if (PendingByteAppend != null)
+                {
+                    PendingByteAppend = null;
+                    OnPropertyChanged(nameof(PendingByteAppend));
+                }
+            }
+        });
 
     private async Task<FileEncoding> LoadByteSourceAsync(CancellationToken ct)
     {
@@ -148,8 +166,8 @@ internal sealed partial class FileSession
                 await retired.DisposeAsync().ConfigureAwait(false);
             }
 
-            await PublishByteSourceAsync(completed, lastModified, previousGeneration, reset: retired != null, opened: true)
-                .ConfigureAwait(false);
+            await InvokeOnSessionContextAsync(() =>
+                PublishByteSource(completed, lastModified, previousGeneration, reset: retired != null, opened: true)).ConfigureAwait(false);
             return completed.Snapshot.Encoding;
         }
         finally
@@ -159,33 +177,32 @@ internal sealed partial class FileSession
         }
     }
 
-    private Task PublishByteSourceAsync(ByteLogFile source, DateTime? lastModified, FileGenerationToken previousGeneration, bool reset,
+    private void PublishByteSource(ByteLogFile source, DateTime? lastModified, FileGenerationToken previousGeneration, bool reset,
         bool opened = false)
-        => InvokeOnSessionContextAsync(() =>
-        {
-            if (IsShutdownOrDisposed || !ReferenceEquals(Volatile.Read(ref _byteSource), source) ||
-                _publishedByteRevision == source.Snapshot.Revision)
-                return;
+    {
+        if (IsShutdownOrDisposed || !ReferenceEquals(Volatile.Read(ref _byteSource), source) ||
+            _publishedByteRevision == source.Snapshot.Revision)
+            return;
 
-            var snapshot = source.Snapshot;
-            if (RequestedEncoding == FileEncoding.Auto)
-                ApplyEncodingDecision(new(RequestedEncoding, snapshot.Encoding,
-                    $"Auto -> {EncodingHelper.GetEncodingDisplayName(snapshot.Encoding)}"));
-            else
-                ApplyEncodingDecision(EncodingHelper.ResolveManualEncodingDecision(RequestedEncoding));
+        var snapshot = source.Snapshot;
+        if (RequestedEncoding == FileEncoding.Auto)
+            ApplyEncodingDecision(new(RequestedEncoding, snapshot.Encoding,
+                $"Auto -> {EncodingHelper.GetEncodingDisplayName(snapshot.Encoding)}"));
+        else
+            ApplyEncodingDecision(EncodingHelper.ResolveManualEncodingDecision(RequestedEncoding));
 
-            FileSizeBytes = snapshot.RawLength;
-            LastModifiedLocal = lastModified;
-            IsFileMissing = false;
-            if (previousGeneration != snapshot.Generation)
-                OnPropertyChanged(nameof(CurrentGenerationToken));
-            if (reset)
-                SearchContentVersion++;
-            if (opened)
-                LoadPhase = FileLoadPhase.Readable;
-            OnPropertyChanged(nameof(ReadableSnapshot));
-            _publishedByteRevision = snapshot.Revision;
-        });
+        FileSizeBytes = snapshot.RawLength;
+        LastModifiedLocal = lastModified;
+        IsFileMissing = false;
+        if (previousGeneration != snapshot.Generation)
+            OnPropertyChanged(nameof(CurrentGenerationToken));
+        if (reset)
+            SearchContentVersion++;
+        if (opened)
+            LoadPhase = FileLoadPhase.Readable;
+        OnPropertyChanged(nameof(ReadableSnapshot));
+        _publishedByteRevision = snapshot.Revision;
+    }
 
     private async ValueTask DisposeByteSourceAsync()
     {

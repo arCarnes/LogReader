@@ -18,6 +18,88 @@ namespace LogReader.Tests;
 public class LogViewportViewTests
 {
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public Task TailReadKeepsPaneVisibleOnlyForAppends(bool autoScroll, bool replacement)
+    {
+        var tail = new StubFileTailService();
+        var content = string.Concat(Enumerable.Range(1, 20_000).Select(i => $"row {i:D5}\n"));
+        return ByteFileSessionTests.WithByteTabAsync(content, async (vm, tab, ct) =>
+        {
+            vm.GlobalAutoScrollEnabled = autoScroll;
+            await vm.AutoScrollSyncTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var view = new LogViewportView { DataContext = vm };
+            var window = new Window { Content = view, Width = 640, Height = 320 };
+            var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                WpfTestHost.ShowHidden(window);
+                await WpfTestHost.FlushAsync();
+                await tab.SynchronizeViewportCapacityAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                if (!autoScroll)
+                    await tab.RequestScrollTo(tab.ScrollBarMaximum).WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await WpfTestHost.FlushAsync();
+
+                var list = Assert.IsType<ListBox>(FindDescendant<ListBox>(view, "LogListBox"));
+                Assert.True(list.IsVisible);
+                var hidden = false;
+                list.IsVisibleChanged += (_, _) => hidden |= !list.IsVisible;
+                Assert.Equal("row 20000", tab.VisibleLines[^1].Text);
+                var rows = tab.VisibleLines.ToArray();
+                var session = tab.ActiveSession;
+                var previous = session.ReadableSnapshot;
+                using var diagnostics = new BaselineIoDiagnostics([tab.FilePath])
+                {
+                    OnBytePayloadReadIssued = () =>
+                    {
+                        if (session.ReadableSnapshot == previous)
+                            return ValueTask.CompletedTask;
+                        readStarted.TrySetResult();
+                        return new ValueTask(releaseRead.Task);
+                    }
+                };
+
+                if (replacement)
+                {
+                    await System.IO.File.WriteAllTextAsync(tab.FilePath, content + "replacement\n", ct);
+                    tail.RaiseFileRotated(tab.FilePath);
+                }
+                else
+                {
+                    await System.IO.File.AppendAllTextAsync(tab.FilePath, "appended\n", ct);
+                    tail.RaiseLinesAppended(tab.FilePath);
+                }
+                await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await WpfTestHost.FlushAsync();
+                Assert.Equal(!replacement, list.IsVisible);
+                Assert.Equal(replacement, tab.IsWaitingForContent);
+                if (replacement)
+                    Assert.Empty(tab.VisibleLines);
+                else
+                    Assert.Equal(rows, tab.VisibleLines.ToArray());
+                Assert.False(tab.SelectByteRow(rows[0], extend: false, toggle: false));
+
+                releaseRead.TrySetResult();
+                await ByteFileSessionTests.WaitForStateAsync(tab, () => tab.ShowViewportContent, ct);
+                await WpfTestHost.FlushAsync();
+                Assert.True(list.IsVisible);
+                Assert.Equal(replacement, hidden);
+                var expectedLastRow = replacement ? "replacement" : autoScroll ? "appended" : "row 20000";
+                Assert.Equal(expectedLastRow, tab.VisibleLines[^1].Text);
+                if (!autoScroll)
+                    Assert.Equal(rows[0].Text, tab.VisibleLines[0].Text);
+            }
+            finally
+            {
+                releaseRead.TrySetResult();
+                window.Close();
+            }
+        }, tailService: tail);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task ByteKeyboardSelectionCrossesDisjointWindows(bool filtered)
