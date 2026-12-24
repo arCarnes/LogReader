@@ -51,8 +51,8 @@ internal sealed partial class LogTailCoordinator
         if (pending is not { } update || _owner.IsShutdownOrDisposed)
             return;
 
-        await _owner.PublishByteTailAsync(update).ConfigureAwait(false);
-        await NotifyClientsOnSessionContextAsync(client => client.HandleSessionByteContentChangedAsync(update, ct)).ConfigureAwait(false);
+        await _owner.PublishByteTailAsync(update, () =>
+            NotifyClientsAsync(client => client.HandleSessionByteContentChangedAsync(update, ct))).ConfigureAwait(false);
         lock (_pendingUpdateGate)
             _pendingByteNotification = null;
     }
