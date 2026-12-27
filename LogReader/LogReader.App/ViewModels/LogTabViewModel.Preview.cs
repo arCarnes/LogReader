@@ -40,7 +40,7 @@ public partial class LogTabViewModel
         JumpToTopCommand.NotifyCanExecuteChanged();
         JumpToBottomCommand.NotifyCanExecuteChanged();
     }
-    public bool IsWaitingForContent => UsesByteNavigation ? !ShowViewportContent && !HasLoadError :
+    public bool IsWaitingForContent => UsesByteNavigation ? !IsViewportVisible && !HasLoadError :
         _interactiveContent && !IsIndexReady && !HasPreview && !HasLoadError;
     public string PreviewStatusText => UsesByteNavigation ? (_waitForRestoredFilter ? "Waiting for filtered content…" : string.Empty) :
         _waitForRestoredFilter ? "Waiting for indexed filtered content…"
@@ -73,12 +73,18 @@ public partial class LogTabViewModel
         }
         OnPropertyChanged(nameof(IsIndexReady));
         OnPropertyChanged(nameof(IsOpenReady));
-        OnPropertyChanged(nameof(ShowViewportContent));
+        NotifyIndexedViewportVisibilityChanged();
         OnPropertyChanged(nameof(ShowIndexedContent));
         OnPropertyChanged(nameof(IsWaitingForContent));
         OnPropertyChanged(nameof(LoadingProgressText));
         OnPropertyChanged(nameof(HasPreview));
         NotifyNavigationCommandsChanged();
+    }
+
+    private void NotifyIndexedViewportVisibilityChanged()
+    {
+        OnPropertyChanged(nameof(ShowViewportContent));
+        OnPropertyChanged(nameof(IsViewportVisible));
     }
 
     private void SetFilterRestoreWait(bool waiting)

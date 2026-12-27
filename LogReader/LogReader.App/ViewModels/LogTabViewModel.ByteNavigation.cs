@@ -11,6 +11,7 @@ public partial class LogTabViewModel
     private bool _publishedByteOpenReady;
     private bool _publishedByteEncodingAvailable;
     private bool _publishedByteViewportVisible;
+    private bool _publishedByteViewportCurrent;
     private bool _publishedByteWaiting = true;
 
     internal bool UsesByteNavigation => _session.UsesByteNavigation;
@@ -23,29 +24,42 @@ public partial class LogTabViewModel
     public bool IsOpenReady => UsesByteNavigation ? _session.HasReadableFile && _session.LoadPhase == FileLoadPhase.Readable &&
         !HasLoadError : IsIndexReady;
 
+    private ByteLogWindow? DisplayableByteWindow => CanReadByteViewport &&
+        ReferenceEquals(_viewportService.AppliedByteMap, ActiveByteFilterMap) ? _viewportService.ByteWindow : null;
+
     public bool ShowViewportContent => UsesByteNavigation
-        ? CanReadByteViewport && _viewportService.ByteWindow is { } window && window.Snapshot == _session.ReadableSnapshot &&
-            ReferenceEquals(_viewportService.AppliedByteMap, ActiveByteFilterMap)
+        ? DisplayableByteWindow is { } window && window.Snapshot == _session.ReadableSnapshot
         : ShowIndexedContent;
+
+    public bool IsViewportVisible => ShowViewportContent ||
+        (_session.PendingByteAppend is { } append && append.Previous == DisplayableByteWindow?.Snapshot &&
+            append.Current == _session.ReadableSnapshot);
 
     internal void NotifyByteViewportChanged()
     {
         if (_selectingFragmentRow is { } fragment && (!CanReadByteViewport || !_visibleLines.Contains(fragment)))
             CancelFragmentSelection();
-        if (ShowViewportContent && FileSizeBytes is { } size)
+        var current = ShowViewportContent;
+        if (current && FileSizeBytes is { } size)
         {
             var offset = _viewportService.ByteViewportOffset;
             var fraction = size == 0 ? 0 : (decimal)offset / size;
             StatusText = ActiveByteFilterMap is { } map ? _filterSession.ActiveFilterStatusText ?? $"Filter active: {map.VisibleRows:N0} matching lines." :
                 $"Byte {offset:N0} of {size:N0} ({fraction:P1})";
         }
-        var visible = ShowViewportContent;
-        if (_publishedByteViewportVisible != visible)
+        if (_publishedByteViewportCurrent != current)
         {
-            _publishedByteViewportVisible = visible;
+            _publishedByteViewportCurrent = current;
             OnPropertyChanged(nameof(ShowViewportContent));
             JumpToTopCommand.NotifyCanExecuteChanged();
             JumpToBottomCommand.NotifyCanExecuteChanged();
+        }
+
+        var visible = IsViewportVisible;
+        if (_publishedByteViewportVisible != visible)
+        {
+            _publishedByteViewportVisible = visible;
+            OnPropertyChanged(nameof(IsViewportVisible));
         }
 
         var waiting = IsWaitingForContent;
