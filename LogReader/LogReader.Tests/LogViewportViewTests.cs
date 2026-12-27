@@ -303,6 +303,72 @@ public class LogViewportViewTests
         });
     }
 
+    [Theory]
+    [InlineData(Orientation.Vertical)]
+    [InlineData(Orientation.Horizontal)]
+    public void ViewportScrollBars_UseLargerMinimumWithoutChangingTrackNavigation(Orientation orientation)
+    {
+        WpfTestHost.Run(() =>
+        {
+            var view = new LogViewportView();
+            var scrollBar = new ScrollBar
+            {
+                Orientation = orientation,
+                Style = (Style)view.FindResource(typeof(ScrollBar)),
+                Minimum = 0,
+                Maximum = 1000,
+                ViewportSize = 0
+            };
+            scrollBar.ApplyTemplate();
+            var track = Assert.IsType<Track>(scrollBar.Template.FindName("PART_Track", scrollBar));
+
+            void Arrange(double length)
+            {
+                var size = orientation == Orientation.Vertical ? new Size(14, length) : new Size(length, 14);
+                scrollBar.Measure(size);
+                scrollBar.Arrange(new Rect(size));
+                scrollBar.UpdateLayout();
+            }
+
+            double ThumbLength() => orientation == Orientation.Vertical ? track.Thumb.ActualHeight : track.Thumb.ActualWidth;
+            double ThumbOffset()
+            {
+                var origin = track.Thumb.TranslatePoint(new Point(), track);
+                return orientation == Orientation.Vertical ? origin.Y : origin.X;
+            }
+
+            Arrange(328);
+            Assert.Equal(20, ThumbLength(), 3);
+            Assert.Equal(0, ThumbOffset(), 3);
+
+            scrollBar.Value = scrollBar.Maximum;
+            Arrange(328);
+            Assert.Equal(280, ThumbOffset(), 3);
+
+            scrollBar.Value = 0;
+            Arrange(328);
+            track.Thumb.RaiseEvent(new DragStartedEventArgs(0, 0) { RoutedEvent = Thumb.DragStartedEvent });
+            track.Thumb.RaiseEvent(new DragDeltaEventArgs(
+                orientation == Orientation.Horizontal ? 30 : 0,
+                orientation == Orientation.Vertical ? 30 : 0) { RoutedEvent = Thumb.DragDeltaEvent });
+            track.Thumb.RaiseEvent(new DragCompletedEventArgs(0, 0, false) { RoutedEvent = Thumb.DragCompletedEvent });
+            Assert.InRange(scrollBar.Value, 1, scrollBar.Maximum - 1);
+
+            scrollBar.ViewportSize = 1000;
+            Arrange(328);
+            Assert.Equal(150, ThumbLength(), 3);
+
+            scrollBar.ViewportSize = 0;
+            scrollBar.Value = 0;
+            Arrange(68);
+            Assert.Equal(Visibility.Visible, track.Visibility);
+            Assert.Equal(20, ThumbLength(), 3);
+            scrollBar.Value = scrollBar.Maximum;
+            Arrange(68);
+            Assert.Equal(20, ThumbOffset(), 3);
+        });
+    }
+
     [Fact]
     public async Task ViewportScrollBars_UseLiveAppearanceColors()
     {
