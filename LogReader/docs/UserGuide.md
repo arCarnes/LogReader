@@ -124,7 +124,7 @@ Folder and dashboard expansion is remembered across normal restarts, including e
 
 ### Read While a Dashboard Loads
 
-The selected file shows a window of log rows as soon as it can be read. The scrollbar can jump across the file immediately. The status bar shows the current byte position and the captured file size. Auto-scroll opens at the newest rows. A manual view can start at the beginning or restore its saved position.
+The selected file shows a window of log rows as soon as it can be read. The scrollbar can jump across the file immediately. The status bar shows the captured file size. Auto-scroll opens at the newest rows. A manual view can start at the beginning or restore its saved position.
 
 Search and filter scan the requested content when you run them. Opening, scrolling, and following the end use bounded reads.
 

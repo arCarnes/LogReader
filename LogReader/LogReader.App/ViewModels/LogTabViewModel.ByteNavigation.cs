@@ -42,10 +42,8 @@ public partial class LogTabViewModel
         var current = ShowViewportContent;
         if (current && FileSizeBytes is { } size)
         {
-            var offset = _viewportService.ByteViewportOffset;
-            var fraction = size == 0 ? 0 : (decimal)offset / size;
             StatusText = ActiveByteFilterMap is { } map ? _filterSession.ActiveFilterStatusText ?? $"Filter active: {map.VisibleRows:N0} matching lines." :
-                $"Byte {offset:N0} of {size:N0} ({fraction:P1})";
+                $"{size:N0} bytes";
         }
         if (_publishedByteViewportCurrent != current)
         {
