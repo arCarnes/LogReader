@@ -243,7 +243,7 @@
                 </TextBlock>
             </StackPanel>
 
-            <Expander Grid.Row="2"
+            <Expander Grid.Row="2" x:Name="FilterExpander"
                       Margin="0,6,0,0"
                       IsExpanded="False"
                       Style="{StaticResource DisclosureExpanderStyle}">
@@ -367,11 +367,18 @@
                         </StackPanel>
                         <TextBlock Text="{Binding AppliedTimeRangeText}" VerticalAlignment="Center"
                                    Foreground="{DynamicResource AppMutedTextBrush}" TextWrapping="Wrap"/>
-                        <StackPanel Orientation="Horizontal" Visibility="{Binding IsCustomTimeRange, Converter={StaticResource BoolToVis}}">
+                        <CheckBox x:Name="IncludeDateBox" Content="Include date" Margin="0,2,10,2" VerticalAlignment="Center"
+                                  IsChecked="{Binding IncludeDate, Mode=TwoWay}"
+                                  Visibility="{Binding IsCustomTimeRange, Converter={StaticResource BoolToVis}}"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,2,10,2" Visibility="{Binding IsCustomTimeRange, Converter={StaticResource BoolToVis}}">
                             <TextBlock Text="From" Margin="0,0,4,0" VerticalAlignment="Center" Foreground="{DynamicResource AppMutedTextBrush}"/>
-                            <TextBox Width="120" Padding="4,1" Text="{Binding FromTimestamp, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0" ToolTip="ISO-8601, yyyy-MM-dd HH:mm[:ss[.fff]], or HH:mm[:ss[.fff]]"/>
+                            <controls:TimestampPicker x:Name="FromPicker" AutomationProperties.Name="From timestamp" IncludeDate="{Binding IncludeDate}"
+                                                      Text="{Binding FromTimestamp, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,2" Visibility="{Binding IsCustomTimeRange, Converter={StaticResource BoolToVis}}">
                             <TextBlock Text="To" Margin="0,0,4,0" VerticalAlignment="Center" Foreground="{DynamicResource AppMutedTextBrush}"/>
-                            <TextBox Width="120" Padding="4,1" Text="{Binding ToTimestamp, UpdateSourceTrigger=PropertyChanged}" ToolTip="ISO-8601, yyyy-MM-dd HH:mm[:ss[.fff]], or HH:mm[:ss[.fff]]"/>
+                            <controls:TimestampPicker x:Name="ToPicker" AutomationProperties.Name="To timestamp" IncludeDate="{Binding IncludeDate}"
+                                                      Text="{Binding ToTimestamp, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
                         </StackPanel>
                     </WrapPanel>
                     <ProgressBar IsIndeterminate="True" Height="3" Visibility="{Binding IsApplying, Converter={StaticResource BoolToVis}}"/>

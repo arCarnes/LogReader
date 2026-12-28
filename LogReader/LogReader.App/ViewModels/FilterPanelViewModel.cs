@@ -119,6 +119,25 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
 
     public bool IsCustomTimeRange => TimeRange == FilterTimeRange.Custom;
 
+    private bool _includeDate = true;
+    private (string? From, string? To) _datedInputs;
+
+    public bool IncludeDate
+    {
+        get => _includeDate;
+        set
+        {
+            if (!SetProperty(ref _includeDate, value))
+                return;
+
+            if (!value)
+                _datedInputs = (FromTimestamp, ToTimestamp);
+            var today = _clock.GetLocalNow().Date;
+            FromTimestamp = TimestampText.ChangeDateMode(FromTimestamp, value, today, _datedInputs.From);
+            ToTimestamp = TimestampText.ChangeDateMode(ToTimestamp, value, today, _datedInputs.To);
+        }
+    }
+
     public string AppliedTimeRangeText =>
         _visibleOutputExecutionState?.Bounds is { } bounds && bounds.Range == TimeRange &&
         !_visibleOutputIsStale && !HasVisibleOutputForDifferentTargetMode()
@@ -133,6 +152,10 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     {
         if (TimeRange == FilterTimeRange.AllTime && !string.IsNullOrWhiteSpace(value))
             TimeRange = FilterTimeRange.Custom;
+
+        // Typed input chooses the picker mode without rewriting the other field during an edit.
+        if (TimestampParser.TryParseInput(value, out var parsed))
+            SetProperty(ref _includeDate, !parsed.IsTimeOnly, nameof(IncludeDate));
         ClearTransientStatusPreference();
     }
 
@@ -1426,6 +1449,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             CaseSensitive = CaseSensitive,
             ExcludeMatches = ExcludeMatches,
             TimeRange = TimeRange,
+            IncludeDate = IncludeDate,
+            DatedInputs = _datedInputs,
             FromTimestamp = FromTimestamp,
             ToTimestamp = ToTimestamp,
             TargetMode = TargetMode,
@@ -1497,6 +1522,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         FromTimestamp = state.FromTimestamp;
         ToTimestamp = state.ToTimestamp;
         TimeRange = state.TimeRange;
+        SetProperty(ref _includeDate, state.IncludeDate, nameof(IncludeDate));
+        _datedInputs = state.DatedInputs;
         TargetMode = state.TargetMode;
 
         _baseStatusText = state.BaseStatusText;
@@ -2049,6 +2076,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             CaseSensitive = state.CaseSensitive,
             ExcludeMatches = state.ExcludeMatches,
             TimeRange = state.TimeRange,
+            IncludeDate = state.IncludeDate,
+            DatedInputs = state.DatedInputs,
             FromTimestamp = state.FromTimestamp,
             ToTimestamp = state.ToTimestamp,
             TargetMode = state.TargetMode,
@@ -2122,6 +2151,10 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         public bool ExcludeMatches { get; init; }
 
         public FilterTimeRange TimeRange { get; init; }
+
+        public bool IncludeDate { get; init; } = true;
+
+        public (string? From, string? To) DatedInputs { get; init; }
 
         public string FromTimestamp { get; init; } = string.Empty;
 

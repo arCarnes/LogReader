@@ -246,7 +246,11 @@ Notes:
 
 Choose `Last 5 minutes`, `Last 15 minutes`, `Last 30 minutes`, `Last hour`, `Last 4 hours`, or `Today`. Apply captures the computer's current time once for all targeted tabs. Today starts at local midnight. The interval shown beside the preset stays fixed as new lines arrive. Apply again to refresh it.
 
-For example, applying `Last 15 minutes` at 10:00 selects 09:45 through 10:00. Switching to `Custom…` copies those exact endpoints for editing, even if several minutes have passed. Presets require dated log entries. For logs with only times, use Custom and enter times without dates.
+For example, applying `Last 15 minutes` at 10:00 selects 09:45 through 10:00. Switching to `Custom…` copies those exact endpoints for editing, even if several minutes have passed. Presets require dated log entries.
+
+In `Custom…`, type or paste a timestamp, or open the picker beside either field with the button or `Alt+Down`. Choose the date and time, then select `Set` to update the field. `Cancel` discards picker edits. Leave either field empty for a one-sided range. Select `Apply` to filter the log.
+
+For logs with only times, turn off `Include date`. This compares clock times on any day, including entries without a date. To filter across midnight, use dated endpoints.
 
 ## Live Tailing and Rotation
 

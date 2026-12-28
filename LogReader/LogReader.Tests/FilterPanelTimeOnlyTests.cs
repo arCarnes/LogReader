@@ -172,6 +172,40 @@ public class FilterPanelTimeOnlyTests : IDisposable
     }
 
     [Fact]
+    public Task FailedPresetKeepsPreviousBoundsAndAllTimeClearsTheActiveRange()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            const string path = @"C:\test\preset.log";
+            var search = new RecordingSearchService
+            {
+                NextResult = new SearchResult { FilePath = path, HasParseableTimestamps = true }
+            };
+            using var vm = CreateViewModel(search);
+            await vm.InitializeAsync();
+            await vm.OpenFilePathAsync(path);
+            var panel = vm.FilterPanel;
+            panel.TimeRange = FilterTimeRange.LastHour;
+            await panel.ApplyFilterCommand.ExecuteAsync(null);
+            var applied = panel.AppliedTimeRangeText;
+            Assert.NotEmpty(applied);
+
+            search.NextResult = new SearchResult { FilePath = path, Error = "Read failed" };
+            panel.TimeRange = FilterTimeRange.Today;
+            await panel.ApplyFilterCommand.ExecuteAsync(null);
+            Assert.Contains("Read failed", panel.StatusText);
+            Assert.Empty(panel.AppliedTimeRangeText);
+            panel.TimeRange = FilterTimeRange.LastHour;
+            Assert.Equal(applied, panel.AppliedTimeRangeText);
+
+            panel.TimeRange = FilterTimeRange.AllTime;
+            await panel.ApplyFilterCommand.ExecuteAsync(null);
+            Assert.False(vm.SelectedTab!.IsFilterActive);
+            Assert.Equal(2, search.SearchFileCallCount);
+            panel.TimeRange = FilterTimeRange.LastHour;
+            Assert.Empty(panel.AppliedTimeRangeText);
+        });
+
+    [Fact]
     public Task Preset_AllOpenTabsSharesAndRestoresOneAppliedInterval()
         => WpfTestHost.RunAsync(async () =>
         {
