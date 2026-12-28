@@ -40,6 +40,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     private const string InvalidatedFilterStatusText = "Filter cleared because the file contents or encoding changed. Reapply filter to refresh.";
 
     private readonly ISearchService _searchService;
+    private readonly TimeProvider _clock;
     private readonly ILogWorkspaceContext _mainVm;
     private readonly SearchFilterSharedOptions _sharedOptions;
     private readonly WorkspaceScopedStateStore<ScopeOwnedFilterState> _scopeStateStore;
@@ -91,9 +92,49 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
 
     partial void OnExcludeMatchesChanged(bool value) => ClearTransientStatusPreference();
 
-    partial void OnFromTimestampChanged(string value) => ClearTransientStatusPreference();
+    private FilterTimeRange _timeRange;
 
-    partial void OnToTimestampChanged(string value) => ClearTransientStatusPreference();
+    public FilterTimeRange TimeRange
+    {
+        get => _timeRange;
+        set
+        {
+            if (_timeRange == value)
+                return;
+
+            var previous = _timeRange;
+            SetProperty(ref _timeRange, value);
+            if (value == FilterTimeRange.Custom && _visibleOutputExecutionState?.Bounds is { } applied &&
+                applied.Range == previous && applied.Display.Length > 0)
+            {
+                FromTimestamp = applied.From;
+                ToTimestamp = applied.To;
+            }
+
+            OnPropertyChanged(nameof(IsCustomTimeRange));
+            OnPropertyChanged(nameof(AppliedTimeRangeText));
+            ClearTransientStatusPreference();
+        }
+    }
+
+    public bool IsCustomTimeRange => TimeRange == FilterTimeRange.Custom;
+
+    public string AppliedTimeRangeText =>
+        _visibleOutputExecutionState?.Bounds is { } bounds && bounds.Range == TimeRange &&
+        !_visibleOutputIsStale && !HasVisibleOutputForDifferentTargetMode()
+            ? bounds.Display
+            : string.Empty;
+
+    partial void OnFromTimestampChanged(string value) => OnTimestampEdited(value);
+
+    partial void OnToTimestampChanged(string value) => OnTimestampEdited(value);
+
+    private void OnTimestampEdited(string value)
+    {
+        if (TimeRange == FilterTimeRange.AllTime && !string.IsNullOrWhiteSpace(value))
+            TimeRange = FilterTimeRange.Custom;
+        ClearTransientStatusPreference();
+    }
 
     public SearchFilterTargetMode TargetMode
     {
@@ -181,9 +222,11 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     internal FilterPanelViewModel(
         ISearchService searchService,
         ILogWorkspaceContext mainVm,
-        SearchFilterSharedOptions? sharedOptions = null)
+        SearchFilterSharedOptions? sharedOptions = null,
+        TimeProvider? clock = null)
     {
         _searchService = searchService;
+        _clock = clock ?? TimeProvider.System;
         _mainVm = mainVm;
         _sharedOptions = sharedOptions ?? new SearchFilterSharedOptions();
         Warnings.CollectionChanged += Warnings_CollectionChanged;
@@ -203,15 +246,23 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         if (!AreExecutionControlsEnabled)
             return;
 
+        var bounds = FilterTimeBounds.Resolve(TimeRange, FromTimestamp, ToTimestamp, _clock);
         if (string.IsNullOrWhiteSpace(Query) &&
-            string.IsNullOrWhiteSpace(FromTimestamp) &&
-            string.IsNullOrWhiteSpace(ToTimestamp))
+            string.IsNullOrWhiteSpace(bounds.From) &&
+            string.IsNullOrWhiteSpace(bounds.To))
         {
+            if (TimeRange == FilterTimeRange.AllTime && _visibleOutputExecutionState != null &&
+                !HasVisibleOutputForDifferentTargetMode())
+            {
+                await ClearFilter();
+                return;
+            }
+
             SetBaseStatusText("Enter filter text or time range.");
             return;
         }
 
-        if (!TimestampParser.TryBuildRange(FromTimestamp, ToTimestamp, out _, out var rangeError))
+        if (!TimestampParser.TryBuildRange(bounds.From, bounds.To, out _, out var rangeError))
         {
             SetBaseStatusText(rangeError ?? "Invalid timestamp range.");
             return;
@@ -250,6 +301,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             if (TargetMode == SearchFilterTargetMode.AllOpenTabs)
             {
                 await ApplyAllOpenTabsFilterAsync(
+                    bounds,
                     previousState,
                     _mainVm.ActiveScopeDashboardId,
                     _activeScopeSnapshot,
@@ -260,6 +312,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             else
             {
                 await ApplyCurrentTabFilterAsync(
+                    bounds,
                     previousState,
                     _mainVm.ActiveScopeDashboardId,
                     selectedTab!,
@@ -622,6 +675,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     }
 
     private async Task ApplyCurrentTabFilterAsync(
+        FilterTimeBounds bounds,
         ScopeOwnedFilterState previousState,
         string? scopeDashboardId,
         LogTabViewModel selectedTab,
@@ -631,7 +685,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     {
         var target = FilterEvaluationTarget.Capture(selectedTab);
         ObserveFilterInvalidation(selectedTab);
-        var request = CreateFilterSearchRequest(new[] { selectedTab.FilePath });
+        var request = CreateFilterSearchRequest(new[] { selectedTab.FilePath }, bounds);
         request.UseByteLocations = selectedTab.UsesByteNavigation;
         request.ByteFilterExcludeMatches = ExcludeMatches;
         var result = await _searchService.FilterFileAsync(selectedTab.FilePath, request, target.Encoding, ct);
@@ -728,7 +782,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
                     ClearCommittedOutputState();
                     _baseStatusText = statusText;
                     _preferBaseStatusText = false;
-                    _visibleOutputExecutionState = new CurrentTabExecutionState(selectedTab.TabInstanceId, selectedTab.FilePath);
+                    _visibleOutputExecutionState = new CurrentTabExecutionState(selectedTab.TabInstanceId, selectedTab.FilePath) { Bounds = bounds };
                     applicationPublished = true;
                     _inFlightRollbackScopeState = null;
                     RaiseFilterApplicabilityChanged();
@@ -748,6 +802,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     }
 
     private async Task ApplyAllOpenTabsFilterAsync(
+        FilterTimeBounds bounds,
         ScopeOwnedFilterState previousState,
         string? scopeDashboardId,
         WorkspaceScopeSnapshot scopeSnapshot,
@@ -823,7 +878,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             target => target.Encoding,
             StringComparer.OrdinalIgnoreCase);
 
-        var request = CreateFilterSearchRequest(evaluationPaths);
+        var request = CreateFilterSearchRequest(evaluationPaths, bounds);
         request.UseByteLocations = evaluationTargets.Count > 0 && evaluationTargets.All(target => target.Tab.UsesByteNavigation);
         request.ByteFilterExcludeMatches = ExcludeMatches;
         var plan = AdaptiveParallelismPolicy.CreatePlan(
@@ -1040,7 +1095,10 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
                         ? $"No readable open tabs to filter. {warnings.Count:N0} warning(s)."
                         : BuildScopeSummary(appliedSnapshots.Count, appliedSnapshots.Values.Sum(GetSnapshotDisplayCount), warnings.Count);
                     _preferBaseStatusText = false;
-                    _visibleOutputExecutionState = new AllOpenTabsExecutionState(targetPaths);
+                    _visibleOutputExecutionState = new AllOpenTabsExecutionState(targetPaths)
+                    {
+                        Bounds = appliedSnapshots.Count > 0 ? bounds : null
+                    };
                     applicationPublished = true;
                     _inFlightRollbackScopeState = null;
                     RaiseFilterApplicabilityChanged();
@@ -1275,10 +1333,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         return subset;
     }
 
-    private SearchRequest CreateFilterSearchRequest(IReadOnlyList<string> filePaths)
-        => CreateSearchRequest(filePaths);
-
-    private SearchRequest CreateSearchRequest(IReadOnlyList<string> filePaths)
+    private SearchRequest CreateFilterSearchRequest(IReadOnlyList<string> filePaths, FilterTimeBounds bounds)
     {
         return SearchRequest.Create(
             Query,
@@ -1287,8 +1342,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             filePaths,
             SearchRequestSourceMode.SnapshotAndTail,
             SearchRequestUsage.FilterApply,
-            FromTimestamp,
-            ToTimestamp);
+            bounds.From,
+            bounds.To);
     }
 
     private static string BuildPerFileStatusText(SearchRequest request, FilterResult result, int matchingLineCount, int totalLines, bool excludeMatches)
@@ -1370,6 +1425,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             IsRegex = IsRegex,
             CaseSensitive = CaseSensitive,
             ExcludeMatches = ExcludeMatches,
+            TimeRange = TimeRange,
             FromTimestamp = FromTimestamp,
             ToTimestamp = ToTimestamp,
             TargetMode = TargetMode,
@@ -1437,11 +1493,12 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         IsRegex = state.IsRegex;
         CaseSensitive = state.CaseSensitive;
         ExcludeMatches = state.ExcludeMatches;
+        ClearCommittedOutputState();
         FromTimestamp = state.FromTimestamp;
         ToTimestamp = state.ToTimestamp;
+        TimeRange = state.TimeRange;
         TargetMode = state.TargetMode;
 
-        ClearCommittedOutputState();
         _baseStatusText = state.BaseStatusText;
         _preferBaseStatusText = false;
         _applyingStatusText = state.ApplyingStatusText;
@@ -1502,6 +1559,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     {
         UpdateVisibleOutputStaleState();
         StatusText = GetVisibleStatusText();
+        OnPropertyChanged(nameof(AppliedTimeRangeText));
     }
 
     private string GetVisibleStatusText()
@@ -1670,10 +1728,12 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            _visibleOutputExecutionState = new AllOpenTabsExecutionState(
-                allOpenTabsExecutionState.OrderedFilePaths
+            _visibleOutputExecutionState = allOpenTabsExecutionState with
+            {
+                OrderedFilePaths = allOpenTabsExecutionState.OrderedFilePaths
                     .Where(path => !string.Equals(path, tab.FilePath, StringComparison.OrdinalIgnoreCase))
-                    .ToList());
+                    .ToList()
+            };
             for (var index = Warnings.Count - 1; index >= 0; index--)
             {
                 if (string.Equals(Warnings[index].FilePath, tab.FilePath, StringComparison.OrdinalIgnoreCase))
@@ -1988,6 +2048,7 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
             IsRegex = state.IsRegex,
             CaseSensitive = state.CaseSensitive,
             ExcludeMatches = state.ExcludeMatches,
+            TimeRange = state.TimeRange,
             FromTimestamp = state.FromTimestamp,
             ToTimestamp = state.ToTimestamp,
             TargetMode = state.TargetMode,
@@ -2010,13 +2071,16 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
     {
         return executionState switch
         {
-            CurrentTabExecutionState currentTab => new CurrentTabExecutionState(currentTab.TabInstanceId, currentTab.FilePath),
-            AllOpenTabsExecutionState allOpenTabs => new AllOpenTabsExecutionState(allOpenTabs.OrderedFilePaths.ToList()),
+            CurrentTabExecutionState currentTab => currentTab,
+            AllOpenTabsExecutionState allOpenTabs => allOpenTabs with { OrderedFilePaths = allOpenTabs.OrderedFilePaths.ToList() },
             _ => null
         };
     }
 
-    private abstract record FilterExecutionState;
+    private abstract record FilterExecutionState
+    {
+        public FilterTimeBounds? Bounds { get; init; }
+    }
 
     private sealed record CurrentTabExecutionState(string TabInstanceId, string FilePath) : FilterExecutionState;
 
@@ -2056,6 +2120,8 @@ public partial class FilterPanelViewModel : ObservableObject, IDisposable
         public bool CaseSensitive { get; init; }
 
         public bool ExcludeMatches { get; init; }
+
+        public FilterTimeRange TimeRange { get; init; }
 
         public string FromTimestamp { get; init; } = string.Empty;
 

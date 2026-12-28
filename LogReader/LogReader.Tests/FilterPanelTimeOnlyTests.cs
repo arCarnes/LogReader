@@ -171,6 +171,45 @@ public class FilterPanelTimeOnlyTests : IDisposable
         Assert.Contains("1 warning", vm.FilterPanel.StatusText, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public Task Preset_AllOpenTabsSharesAndRestoresOneAppliedInterval()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var search = new RecordingSearchService();
+            using var vm = CreateViewModel(search);
+            await vm.InitializeAsync();
+            await vm.OpenFilePathAsync(@"C:\test\a.log");
+            await vm.OpenFilePathAsync(@"C:\test\b.log");
+            await vm.CreateGroupCommand.ExecuteAsync(null);
+            var dashboard = Assert.Single(vm.Groups);
+            search.NextResults = vm.Tabs.Select(tab => new SearchResult
+            {
+                FilePath = tab.FilePath,
+                HasParseableTimestamps = true,
+                Hits = [new SearchHit { LineNumber = 2 }]
+            }).ToArray();
+            var panel = vm.FilterPanel;
+            panel.IsAllOpenTabsTarget = true;
+            panel.TimeRange = FilterTimeRange.LastHour;
+            await panel.ApplyFilterCommand.ExecuteAsync(null);
+            var intervals = vm.Tabs.Select(tab => tab.CaptureActiveFilterSnapshot()!.FilterRequest!)
+                .Select(request => (request.FromTimestamp, request.ToTimestamp)).ToArray();
+            Assert.Equal(2, intervals.Length);
+            var bounds = Assert.Single(intervals.Distinct());
+            var display = panel.AppliedTimeRangeText;
+            Assert.NotEmpty(display);
+
+            vm.ToggleGroupSelection(dashboard);
+            Assert.Equal(FilterTimeRange.AllTime, panel.TimeRange);
+            Assert.Empty(panel.AppliedTimeRangeText);
+            vm.ToggleGroupSelection(dashboard);
+            Assert.Equal(FilterTimeRange.LastHour, panel.TimeRange);
+            Assert.Equal(display, panel.AppliedTimeRangeText);
+            panel.TimeRange = FilterTimeRange.Custom;
+            Assert.Equal(bounds.FromTimestamp, panel.FromTimestamp);
+            Assert.Equal(bounds.ToTimestamp, panel.ToTimestamp);
+        });
+
     private static MainViewModel CreateViewModel(ISearchService searchService)
     {
         return TestMainViewModelFactory.Create(

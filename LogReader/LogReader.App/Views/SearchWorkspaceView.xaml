@@ -349,9 +349,25 @@
                                 <Button Content="{Binding ClearFilterLabel}" Command="{Binding ClearFilterCommand}" IsEnabled="{Binding AreExecutionControlsEnabled}" Padding="10,2" MinWidth="120"/>
                         </StackPanel>
                     </WrapPanel>
-                    <WrapPanel Margin="0,2,0,0" VerticalAlignment="Center" ItemHeight="22">
+                    <WrapPanel Margin="0,4,0,0" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" Margin="0,0,8,0" VerticalAlignment="Center">
-                            <TextBlock Text="Time:" Margin="0,0,4,0" VerticalAlignment="Center" Foreground="{DynamicResource AppTextBrush}" FontWeight="SemiBold"/>
+                            <TextBlock Text="Time Range:" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="{DynamicResource AppTextBrush}" FontWeight="SemiBold"/>
+                            <ComboBox x:Name="FilterTimeRangeBox" Width="156" AutomationProperties.Name="Time Range"
+                                      SelectedValuePath="Tag" SelectedValue="{Binding TimeRange, Mode=TwoWay}"
+                                      ToolTip="Presets use dated entries at Apply time. Use Custom for time-only logs.">
+                                <ComboBoxItem Content="All time" Tag="{x:Static vm:FilterTimeRange.AllTime}"/>
+                                <ComboBoxItem Content="Last 5 minutes" Tag="{x:Static vm:FilterTimeRange.LastFiveMinutes}"/>
+                                <ComboBoxItem Content="Last 15 minutes" Tag="{x:Static vm:FilterTimeRange.LastFifteenMinutes}"/>
+                                <ComboBoxItem Content="Last 30 minutes" Tag="{x:Static vm:FilterTimeRange.LastThirtyMinutes}"/>
+                                <ComboBoxItem Content="Last hour" Tag="{x:Static vm:FilterTimeRange.LastHour}"/>
+                                <ComboBoxItem Content="Last 4 hours" Tag="{x:Static vm:FilterTimeRange.LastFourHours}"/>
+                                <ComboBoxItem Content="Today" Tag="{x:Static vm:FilterTimeRange.Today}"/>
+                                <ComboBoxItem Content="Custom…" Tag="{x:Static vm:FilterTimeRange.Custom}"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <TextBlock Text="{Binding AppliedTimeRangeText}" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource AppMutedTextBrush}" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" Visibility="{Binding IsCustomTimeRange, Converter={StaticResource BoolToVis}}">
                             <TextBlock Text="From" Margin="0,0,4,0" VerticalAlignment="Center" Foreground="{DynamicResource AppMutedTextBrush}"/>
                             <TextBox Width="120" Padding="4,1" Text="{Binding FromTimestamp, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0" ToolTip="ISO-8601, yyyy-MM-dd HH:mm[:ss[.fff]], or HH:mm[:ss[.fff]]"/>
                             <TextBlock Text="To" Margin="0,0,4,0" VerticalAlignment="Center" Foreground="{DynamicResource AppMutedTextBrush}"/>

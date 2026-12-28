@@ -240,6 +240,14 @@ Notes:
 - Current-scope filtering can surface per-file warnings when some files cannot fully participate in the requested filter.
 - If a time range is set and the selected file has no parseable timestamps, the filter status explains that instead of silently showing no matches.
 
+### Time Range
+
+`All time` is the default. Select it and apply to remove the time restriction while keeping your text filter.
+
+Choose `Last 5 minutes`, `Last 15 minutes`, `Last 30 minutes`, `Last hour`, `Last 4 hours`, or `Today`. Apply captures the computer's current time once for all targeted tabs. Today starts at local midnight. The interval shown beside the preset stays fixed as new lines arrive. Apply again to refresh it.
+
+For example, applying `Last 15 minutes` at 10:00 selects 09:45 through 10:00. Switching to `Custom…` copies those exact endpoints for editing, even if several minutes have passed. Presets require dated log entries. For logs with only times, use Custom and enter times without dates.
+
 ## Live Tailing and Rotation
 
 Open tabs are monitored for file growth and rotation:
