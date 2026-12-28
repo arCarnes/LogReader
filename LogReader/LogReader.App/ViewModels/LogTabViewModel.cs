@@ -63,6 +63,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DisplayStatusText))]
+    [NotifyPropertyChangedFor(nameof(StatusFilePath))]
     private string _statusText = "Ready";
 
     [ObservableProperty]
@@ -236,6 +237,10 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
     public string DisplayStatusText => IsAutomaticReloadPaused
         ? _session.AutomaticReloadStatusText ?? StatusText
         : StatusText;
+
+    public string StatusFilePath => DisplayStatusText.Contains(FilePath, StringComparison.OrdinalIgnoreCase)
+        ? string.Empty
+        : FilePath;
 
     public string? AutomaticReloadFailureDetail => _session.AutomaticReloadFailureDetail;
 
@@ -1606,9 +1611,11 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             case nameof(FileSession.IsAutomaticReloadPaused):
                 OnPropertyChanged(nameof(IsAutomaticReloadPaused));
                 OnPropertyChanged(nameof(DisplayStatusText));
+                OnPropertyChanged(nameof(StatusFilePath));
                 break;
             case nameof(FileSession.AutomaticReloadStatusText):
                 OnPropertyChanged(nameof(DisplayStatusText));
+                OnPropertyChanged(nameof(StatusFilePath));
                 if (UsesByteNavigation && _session.AutomaticReloadStatusText == null)
                     NotifyByteViewportChanged();
                 break;
@@ -1662,6 +1669,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         OnPropertyChanged(nameof(IsSuspended));
         OnPropertyChanged(nameof(IsAutomaticReloadPaused));
         OnPropertyChanged(nameof(DisplayStatusText));
+        OnPropertyChanged(nameof(StatusFilePath));
         OnPropertyChanged(nameof(AutomaticReloadFailureDetail));
         OnPropertyChanged(nameof(IsFileMissing));
         OnPropertyChanged(nameof(SearchContentVersion));

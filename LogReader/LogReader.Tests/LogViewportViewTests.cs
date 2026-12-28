@@ -431,6 +431,45 @@ public class LogViewportViewTests
     }
 
     [Fact]
+    public Task LoadError_ShowsLongPathOnceWithFullMessageInToolTip()
+        => WpfTestHost.RunAsync(async ct =>
+        {
+            using var vm = TestMainViewModelFactory.Create(new StubLogFileRepository(), new StubLogGroupRepository(),
+                new StubSettingsRepository(), new StubLogReaderService(), new StubSearchService(),
+                new StubFileTailService(), new StubEncodingDetectionService(), enableLifecycleTimer: false);
+            var tab = CreateTab(new string('x', 140));
+            vm.Tabs.Add(tab);
+            vm.SelectedTab = tab;
+            var view = new LogViewportView { DataContext = vm };
+            var window = new Window { Content = view, Width = 640, Height = 320, ShowInTaskbar = false };
+            try
+            {
+                WpfTestHost.ShowHidden(window);
+                await WpfTestHost.FlushAsync();
+                var path = Assert.IsType<TextBlock>(FindDescendant<TextBlock>(view, "StatusFilePathText"));
+                Assert.Equal(tab.FilePath, path.Text);
+                Assert.Equal(tab.FilePath, path.ToolTip);
+
+                await tab.SetDashboardLoadFailureAsync($"Could not find '{tab.FilePath}'.", ct);
+                await WpfTestHost.FlushAsync();
+                var status = Assert.IsType<TextBlock>(FindDescendant<TextBlock>(view, "StatusMessageText"));
+                Assert.Equal($"Error: Could not find '{tab.FilePath}'.", status.Text);
+                Assert.Equal(status.Text, status.ToolTip);
+                Assert.Equal(TextTrimming.CharacterEllipsis, status.TextTrimming);
+                Assert.InRange(status.ActualWidth, 1, view.ActualWidth);
+                Assert.Empty(path.Text);
+
+                await tab.SetDashboardLoadFailureAsync("Access denied.", ct);
+                await WpfTestHost.FlushAsync();
+                Assert.Equal(tab.FilePath, path.Text);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+
+    [Fact]
     public async Task EmptyWorkspace_HidesTabContentUntilATabIsSelected()
     {
         await WpfTestHost.RunAsync(async () =>

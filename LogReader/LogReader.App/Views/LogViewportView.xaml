@@ -359,7 +359,14 @@
                                 BorderThickness="0,1,0,0"
                                 BorderBrush="{DynamicResource AppBorderBrush}"
                                 Padding="4,2">
-                            <StackPanel Orientation="Horizontal">
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right"
+                                        Content="Retry tailing"
+                                        Command="{Binding RetryAutomaticTailingCommand}"
+                                        Style="{StaticResource ToolBarButton}"
+                                        Padding="6,1"
+                                        Margin="16,0,0,0"
+                                        Visibility="{Binding IsAutomaticReloadPaused, Converter={StaticResource BoolToVis}}"/>
                                 <TextBlock x:Name="FileMissingWarningText"
                                            Text="File missing — waiting for it to return"
                                            Margin="0,0,16,0"
@@ -367,17 +374,27 @@
                                            FontWeight="SemiBold"
                                            AutomationProperties.LiveSetting="Polite"
                                            Visibility="{Binding IsFileMissing, Converter={StaticResource BoolToVis}}"/>
-                                <TextBlock Text="{Binding DisplayStatusText}" ToolTip="{Binding AutomaticReloadFailureDetail}" Margin="0,0,16,0"/>
-                                <Button Content="Retry tailing"
-                                        Command="{Binding RetryAutomaticTailingCommand}"
-                                        Style="{StaticResource ToolBarButton}"
-                                        Padding="6,1"
-                                        Margin="0,0,16,0"
-                                        Visibility="{Binding IsAutomaticReloadPaused, Converter={StaticResource BoolToVis}}"/>
-                                <TextBlock Text="{Binding FilePath}"
+                                <TextBlock x:Name="StatusMessageText"
+                                           Text="{Binding DisplayStatusText}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,0,16,0">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="ToolTip" Value="{Binding AutomaticReloadFailureDetail}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding AutomaticReloadFailureDetail}" Value="{x:Null}">
+                                                    <Setter Property="ToolTip" Value="{Binding DisplayStatusText}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <TextBlock x:Name="StatusFilePathText"
+                                           Text="{Binding StatusFilePath}"
+                                           ToolTip="{Binding StatusFilePath}"
                                            Foreground="{DynamicResource AppMutedTextBrush}"
                                            TextTrimming="CharacterEllipsis"/>
-                            </StackPanel>
+                            </DockPanel>
                         </Border>
                     </Grid>
                 </DataTemplate>

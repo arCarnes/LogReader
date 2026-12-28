@@ -634,7 +634,7 @@ internal sealed class TabWorkspaceService
                 if (tab.IsShutdownOrDisposed)
                     return;
                 if (tab.HasLoadError)
-                    await tab.SetDashboardLoadFailureAsync(tab.ActiveSession.LastErrorMessage ?? tab.DisplayStatusText, ct);
+                    tab.SetDashboardContentRestoring(false);
                 else
                     await CompleteDeferredFileOpenAsync(placeholder, ct);
             }

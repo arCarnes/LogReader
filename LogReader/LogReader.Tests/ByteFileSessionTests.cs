@@ -556,6 +556,9 @@ public sealed partial class ByteFileSessionTests
                 {
                     var failed = Assert.Single(vm.Tabs, member => member.FilePath == files[2]);
                     Assert.True(failed.HasLoadError);
+                    var message = Assert.IsType<string>(failed.ActiveSession.LastErrorMessage);
+                    Assert.DoesNotContain("Error: ", message);
+                    Assert.Equal($"Error: {message}", failed.DisplayStatusText);
                     Assert.Empty(failed.VisibleLines);
                 }
                 Assert.Same(tab, vm.SelectedTab);

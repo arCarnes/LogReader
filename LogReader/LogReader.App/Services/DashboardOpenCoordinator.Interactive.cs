@@ -474,9 +474,12 @@ internal sealed partial class DashboardOpenCoordinator
                 MarkWorkStarted();
                 await tab.AwaitDashboardLoadAsync(prepared.LoadAsync(), memberCt, supersededByRollover);
                 memberCt.ThrowIfCancellationRequested();
+                if (tab.IsShutdownOrDisposed)
+                    return;
                 if (tab.HasLoadError)
-                    throw new IOException(tab.DisplayStatusText);
-                await _host.CompleteDashboardPlaceholderAsync(prepared, memberCt);
+                    tab.SetDashboardContentRestoring(false);
+                else
+                    await _host.CompleteDashboardPlaceholderAsync(prepared, memberCt);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
