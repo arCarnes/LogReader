@@ -50,6 +50,58 @@ public sealed class StorageModeRoutingTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("Portable", "ExeDirectory")]
+    [InlineData("Portable", "LocalAppData")]
+    [InlineData("Msi", "Absolute")]
+    [InlineData("Msi", "PerUserChoice")]
+#if DEBUG
+    [InlineData("Dev", "Absolute")]
+#endif
+    public async Task SavedQueriesFollowInstallationMode(string installMode, string storageMode)
+    {
+        var selected = Path.Combine(_root, "selected");
+        WriteConfig(installMode, storageMode, selected);
+        File.WriteAllText(SelectionPath, JsonSerializer.Serialize(new { storageRootPath = selected }));
+        using var scope = BeginScope();
+        var repository = new JsonSavedQueryRepository();
+        SavedQuery[] entries = [new("timeout")];
+        await repository.SaveAsync(entries);
+
+        var directory = storageMode == "ExeDirectory" ? Path.Combine(AppDirectory, "Data") :
+            installMode == "Dev" ? Path.Combine(selected, "Data") : LocalRoot;
+        Assert.Equal(Path.Combine(directory, "saved-queries.json"), Assert.Single(
+            Directory.GetFiles(_root, "saved-queries.json", SearchOption.AllDirectories)));
+        Assert.Equal(entries, await new JsonSavedQueryRepository().LoadAsync());
+        if (directory != LocalRoot)
+            Assert.False(Directory.Exists(LocalRoot));
+    }
+
+    [Fact]
+    public async Task CopiedPortableLibraryTravelsWithFolderAndEditsStayIndependent()
+    {
+        WriteConfig("Portable", "ExeDirectory");
+        using var scope = BeginScope();
+        var original = new JsonSavedQueryRepository();
+        SavedQuery[] entries = [new("original")];
+        await original.SaveAsync(entries);
+        var copied = Path.Combine(_root, "copied");
+        Directory.CreateDirectory(Path.Combine(copied, "Data"));
+        File.Copy(AppPaths.GetInstallConfigPath(), Path.Combine(copied, AppPaths.InstallConfigFileName));
+        File.Copy(AppPaths.SavedQueriesPath, Path.Combine(copied, "Data", "saved-queries.json"));
+
+        using (AppPaths.BeginTestScope(baseDirectory: copied, allowDebugFallback: false,
+            localAppDataStorageRoot: LocalRoot, useConfiguredCacheDirectory: true))
+        {
+            var copy = new JsonSavedQueryRepository();
+            Assert.Equal(entries, await copy.LoadAsync());
+            await copy.SaveAsync([new("changed")]);
+        }
+
+        Assert.Equal(entries, await original.LoadAsync());
+        Assert.False(Directory.Exists(LocalRoot));
+    }
+
     [Fact]
     public async Task AppDataUsesExistingUserCatalogAndSettingsWithoutWritingToPackage()
     {

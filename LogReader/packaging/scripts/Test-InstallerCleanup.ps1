@@ -64,17 +64,25 @@ function New-CleanupFixture {
     $currentCache = Join-Path $fixtureRoot 'Local\WeezTail\Cache'
     [IO.Directory]::CreateDirectory($currentCache) | Out-Null
     [IO.File]::WriteAllText((Join-Path $currentCache 'current-cache.txt'), 'current cache')
+    [IO.File]::WriteAllText($library, 'queries')
+    [IO.File]::WriteAllText("$library.tmp", 'pending')
     [IO.File]::WriteAllText((Join-Path $path 'unrelated.txt'), 'preserve')
     [IO.File]::WriteAllText((Join-Path $path 'WeezTail.install.json'),
         (@{ installMode = 'Msi'; storageMode = 'Absolute'; storageRootPath = $path } | ConvertTo-Json))
     return $path
 }
 
+$library = Join-Path $fixtureRoot 'Local\WeezTail\saved-queries.json'
 try {
+    $portable = Join-Path $fixtureRoot 'Portable\Data\saved-queries.json'
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($portable)) | Out-Null
+    [IO.File]::WriteAllText($portable, 'portable')
     Invoke-FixtureAction -ActionArguments @('guard', [IO.Path]::GetPathRoot($fixtureRoot)) -ExpectedExitCode 77
     $retained = New-CleanupFixture 'WeezTail-retained'
     Invoke-FixtureAction -ActionArguments @('0', $retained, '', $retained, '')
     if (-not (Test-Path -LiteralPath (Join-Path $retained 'Data\sentinel.txt'))) { throw 'Default retention failed.' }
+
+    if ([IO.File]::ReadAllText($library) -ne 'queries') { throw 'Default retention lost saved queries.' }
 
     $valid = New-CleanupFixture 'WeezTail-valid'
     Invoke-FixtureAction -ActionArguments @('1', $valid, '', $valid, '')
@@ -82,6 +90,9 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $valid 'unrelated.txt'))) { throw 'Supported cleanup deleted sibling data.' }
     if (Test-Path -LiteralPath (Join-Path $fixtureRoot 'Local\WeezTail\Cache')) { throw 'Current-user cache was not removed.' }
     if (-not (Test-Path -LiteralPath (Join-Path $valid 'Cache\sentinel.txt'))) { throw 'Historical cache with uncertain ownership was deleted.' }
+
+    if ((Test-Path -LiteralPath $library) -or (Test-Path -LiteralPath "$library.tmp")) { throw 'Saved queries survived explicit cleanup.' }
+    if ([IO.File]::ReadAllText($portable) -ne 'portable') { throw 'Cleanup modified the portable library.' }
 
     $rollback = New-CleanupFixture 'WeezTail-rollback'
     Invoke-FixtureAction -ActionArguments @('cleanup-rollback', $rollback, '', $rollback, '')
@@ -92,9 +103,14 @@ try {
     Invoke-FixtureAction -ActionArguments @('cleanup-fail-rollback', $partialRollback, '', $partialRollback, '')
     if (-not (Test-Path -LiteralPath (Join-Path $partialRollback 'Data\sentinel.txt'))) { throw 'Injected failure rollback did not restore a partially staged target.' }
 
+    $queryRollback = New-CleanupFixture 'WeezTail-query-rollback'
+    Invoke-FixtureAction -ActionArguments @('cleanup-query-rollback', $queryRollback, '', $queryRollback, '')
+    if ([IO.File]::ReadAllText($library) -ne 'queries') { throw 'Rollback did not restore the staged library.' }
+
     $interrupted = New-CleanupFixture 'WeezTail-interrupted'
     Invoke-FixtureAction -ActionArguments @('cleanup-stage-only', $interrupted, '', $interrupted, '')
     if (Test-Path -LiteralPath (Join-Path $interrupted 'Data')) { throw 'Stage-only fixture left the original data path.' }
+    if ((Test-Path -LiteralPath $library) -or (Test-Path -LiteralPath "$library.tmp")) { throw 'Staging missed saved queries.' }
     $stagedData = @(Get-ChildItem -LiteralPath $interrupted -Directory -Filter 'Data.weeztail-cleanup-*')
     $stagedManifests = @(Get-ChildItem -LiteralPath $interrupted -File -Filter 'Data.weeztail-cleanup-*.manifest')
     if ($stagedData.Count -ne 1 -or $stagedManifests.Count -ne 1) { throw 'Stage-only fixture did not leave exact recovery evidence.' }
@@ -102,6 +118,10 @@ try {
     Invoke-FixtureAction -ActionArguments @('cleanup-recover-only', $interrupted, '', $interrupted, '')
     if (-not (Test-Path -LiteralPath (Join-Path $interrupted 'Data\sentinel.txt'))) { throw 'Interrupted cleanup recovery did not restore data.' }
     if ((@(Get-ChildItem -LiteralPath $interrupted -Filter '*.weeztail-cleanup-*')).Count) { throw 'Interrupted cleanup recovery left staging evidence.' }
+
+    if ([IO.File]::ReadAllText($library) -ne 'queries' -or [IO.File]::ReadAllText("$library.tmp") -ne 'pending') {
+        throw 'Interrupted cleanup did not restore the library and its temporary file.'
+    }
 
     $locked = New-CleanupFixture 'WeezTail-locked'
     Invoke-FixtureAction -ActionArguments @('cleanup-locked', $locked, '', $locked, '')
@@ -144,13 +164,14 @@ try {
 
     $upgrade = New-CleanupFixture 'WeezTail-upgrade'
     Invoke-FixtureAction -ActionArguments @('1', $upgrade, '', $upgrade, '{FIXTURE-UPGRADE}')
-    $upgradeRetained = Test-Path -LiteralPath (Join-Path $upgrade 'Data\sentinel.txt')
+    $upgradeRetained = (Test-Path -LiteralPath (Join-Path $upgrade 'Data\sentinel.txt')) -and (Test-Path -LiteralPath $library)
     foreach ($consent in @('yes', 'no')) {
         foreach ($uiLevel in @('2', '3', '5')) {
             $prompted = New-CleanupFixture "WeezTail-prompt-$consent-$uiLevel"
             Invoke-FixtureAction -ActionArguments @('prompt', '', '', $prompted, '', 'ALL', $uiLevel, $consent)
             $removed = -not (Test-Path -LiteralPath (Join-Path $prompted 'Data\sentinel.txt'))
             if ($removed -ne ($consent -eq 'yes' -and $uiLevel -eq '5')) { throw 'UI consent matrix failed.' }
+            if ($removed -eq (Test-Path -LiteralPath $library)) { throw 'Saved query removal ignored consent.' }
         }
     }
 
@@ -187,8 +208,10 @@ try {
         (Join-Path $deferredEnvironment 'WeezTail.install.json'),
         '{"installMode":"Msi","storageMode":"PerUserChoice"}')
     $replacementCache = Join-Path $fixtureRoot 'DeferredLocal\WeezTail\Cache'
+    $replacementLibrary = Join-Path $fixtureRoot 'DeferredLocal\WeezTail\saved-queries.json'
     [IO.Directory]::CreateDirectory($replacementCache) | Out-Null
     [IO.File]::WriteAllText((Join-Path $replacementCache 'preserve.txt'), 'replacement profile')
+    [IO.File]::WriteAllText($replacementLibrary, 'other user')
     Invoke-FixtureAction -ActionArguments @(
         'cleanup-deferred-environment', $deferredEnvironment, $selection, $deferredEnvironment, '')
     if (Test-Path -LiteralPath (Join-Path $deferredEnvironment 'Data')) {
@@ -203,6 +226,36 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $replacementCache 'preserve.txt'))) {
         throw 'Deferred-environment cleanup modified the replacement process profile.'
     }
+
+    if ((Test-Path -LiteralPath $library) -or [IO.File]::ReadAllText($replacementLibrary) -ne 'other user') {
+        throw 'Deferred cleanup used the wrong saved query library.'
+    }
+
+    $unsafeQuery = New-CleanupFixture 'WeezTail-unsafe-query'
+    $lockedLibrary = [IO.File]::Open($library, 'Open', 'ReadWrite', 'None')
+    try {
+        Invoke-FixtureAction -ActionArguments @('1', $unsafeQuery, '', $unsafeQuery, '')
+    }
+    finally { $lockedLibrary.Dispose() }
+    if ([IO.File]::ReadAllText($library) -ne 'queries' -or -not (Test-Path -LiteralPath (Join-Path $unsafeQuery 'Data'))) {
+        throw 'Locked library caused partial cleanup.'
+    }
+
+    [IO.File]::Delete($library)
+    [IO.Directory]::CreateDirectory($library) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $library 'unrelated.txt'), 'preserve')
+    Invoke-FixtureAction -ActionArguments @('1', $unsafeQuery, '', $unsafeQuery, '')
+    if (-not (Test-Path -LiteralPath (Join-Path $library 'unrelated.txt')) -or -not (Test-Path -LiteralPath (Join-Path $unsafeQuery 'Data'))) {
+        throw 'A directory at the saved query path was accepted.'
+    }
+    [IO.File]::Delete((Join-Path $library 'unrelated.txt'))
+    [IO.Directory]::Delete($library)
+    New-Item -ItemType HardLink -Path $library -Target $portable | Out-Null
+    Invoke-FixtureAction -ActionArguments @('1', $unsafeQuery, '', $unsafeQuery, '')
+    if (-not (Test-Path -LiteralPath $library) -or -not (Test-Path -LiteralPath (Join-Path $unsafeQuery 'Data'))) {
+        throw 'A linked library was accepted.'
+    }
+    [IO.File]::Delete($library)
 
     $redirected = New-CleanupFixture 'WeezTail-redirected'
     $destination = New-CleanupFixture 'WeezTail-link-destination'
@@ -228,6 +281,17 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $destination 'Data\sentinel.txt'))) { throw 'Redirected root was followed.' }
     }
     finally { [IO.Directory]::Delete($ancestorLink) }
+
+    $queryConflict = New-CleanupFixture 'WeezTail-query-conflict'
+    Invoke-FixtureAction -ActionArguments @('cleanup-stage-only', $queryConflict, '', $queryConflict, '')
+    [IO.File]::WriteAllText($library, 'replacement')
+    Invoke-FixtureAction -ActionArguments @('cleanup-recover-only', $queryConflict, '', $queryConflict, '')
+    $stagedQueries = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($library)) -File -Filter 'saved-queries.json.weeztail-cleanup-*' |
+        Where-Object { $_.Extension -ne '.manifest' })
+    if ([IO.File]::ReadAllText($library) -ne 'replacement' -or $stagedQueries.Count -ne 1 -or
+        [IO.File]::ReadAllText($stagedQueries[0].FullName) -ne 'queries') {
+        throw 'Recovery failed to preserve both versions of the library.'
+    }
 
     $currentSelectionDirectory = Join-Path $fixtureRoot 'Local\WeezTailSetup'
     $currentSelection = Join-Path $currentSelectionDirectory 'WeezTail.msi-user.json'
@@ -321,6 +385,7 @@ try {
         ReparseTargetPreserved = 'Passed'
         UiConsentMatrix = 'Passed'
         CurrentUserCacheCleanup = 'Passed'
+        SavedQueryCleanup = 'Passed'
         HistoricalCachePreserved = 'Passed'
         MigrationMatrix = 'Passed'
         MigrationRollback = 'Passed'

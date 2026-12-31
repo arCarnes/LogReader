@@ -246,6 +246,19 @@ public static class AppPaths
         return Path.Combine(cacheRoot, CacheFolderName);
     }
 
+    internal static string SavedQueriesPath
+    {
+        get
+        {
+            var configuration = LoadStorageConfiguration();
+            var directory = configuration.InstallMode == AppInstallMode.Dev ||
+                configuration.StorageMode == StorageMode.ExeDirectory
+                ? Path.Combine(TestRootPath.Value ?? configuration.ResolveStorageRoot(GetBaseDirectory()), DataFolderName)
+                : GetLocalAppDataDefaultStorageRoot();
+            return Path.Combine(directory, "saved-queries.json");
+        }
+    }
+
     internal static string GetLocalAppDataDefaultStorageRoot() =>
         TestLocalAppDataStorageRoot.Value ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

@@ -1,0 +1,42 @@
+<Window x:Class="LogReader.App.Views.SavedQueriesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:services="clr-namespace:LogReader.App.Services"
+        services:WindowTitleBarTheme.Theme="{DynamicResource AppThemeResource}"
+        services:WindowTitleBarTheme.IsEnabled="True"
+        Icon="{DynamicResource AppWindowIconResource}"
+        Background="{DynamicResource AppBackgroundBrush}"
+        Foreground="{DynamicResource AppTextBrush}"
+        Title="Manage saved queries" Width="560" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False">
+    <StackPanel x:Name="Editor" Margin="16">
+        <ListBox x:Name="Entries" MaxHeight="180" Margin="0,0,0,12"
+                 AutomationProperties.Name="Saved queries" SelectionChanged="EntryChanged">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="Duplicate" Foreground="{DynamicResource AppErrorBrush}"
+                                   Margin="8,0,0,0" Visibility="{Binding HasConflict, Converter={StaticResource BoolToVis}}"/>
+                        <TextBlock Text="{Binding Label}" ToolTip="{Binding Text}" TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+        <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{DynamicResource AppMutedTextBrush}"/>
+        <TextBlock Text="Name (optional)" FontWeight="SemiBold" Margin="0,6,0,4"/>
+        <TextBox x:Name="NameBox" AutomationProperties.Name="Name (optional)"/>
+        <TextBlock Text="Query" FontWeight="SemiBold" Margin="0,12,0,4"/>
+        <TextBox x:Name="QueryBox" AutomationProperties.Name="Query" MinHeight="52" MaxHeight="120"
+                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+        <TextBlock x:Name="ErrorText" TextWrapping="Wrap" Foreground="{DynamicResource AppErrorBrush}"/>
+        <DockPanel Margin="0,14,0,0">
+            <Button x:Name="DeleteButton" DockPanel.Dock="Left" Content="Delete" Width="80" Click="Delete_Click"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="KeepEditingButton" Content="Keep editing" Width="100" Margin="0,0,8,0"
+                        Visibility="Collapsed" Click="KeepEditing_Click"/>
+                <Button x:Name="SaveButton" Content="Save" Width="80" Margin="0,0,8,0" IsDefault="True" Click="Save_Click"/>
+                <Button Content="Cancel" Width="80" IsCancel="True"/>
+            </StackPanel>
+        </DockPanel>
+    </StackPanel>
+</Window>

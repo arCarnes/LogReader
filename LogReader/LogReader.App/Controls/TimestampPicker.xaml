@@ -29,7 +29,8 @@
                     BorderThickness="1" CornerRadius="5" Padding="12" KeyDown="Popup_KeyDown"
                     KeyboardNavigation.TabNavigation="Cycle">
                 <StackPanel>
-                    <DatePicker x:Name="Date" AutomationProperties.Name="Date" Margin="0,0,0,10"/>
+                    <DatePicker x:Name="Date" AutomationProperties.Name="Date" Margin="0,0,0,10"
+                                Foreground="{DynamicResource AppTextBrush}"/>
                     <StackPanel Orientation="Horizontal">
                         <StackPanel>
                             <TextBlock Text="Hour" Foreground="{DynamicResource AppMutedTextBrush}" Margin="0,0,0,3"/>

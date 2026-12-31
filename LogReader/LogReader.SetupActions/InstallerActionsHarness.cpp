@@ -240,12 +240,13 @@ int wmain(int argumentCount, wchar_t** arguments)
             FILE_ATTRIBUTE_NORMAL,
             nullptr);
     }
-    if (mode == L"cleanup-fail-rollback")
+    const bool injectFailure = mode == L"cleanup-fail-rollback" || mode == L"cleanup-query-rollback";
+    if (injectFailure)
     {
-        session.SetProperty(L"HARNESSFAILAFTERSTAGES", L"1");
+        session.SetProperty(L"HARNESSFAILAFTERSTAGES", mode == L"cleanup-query-rollback" ? L"3" : L"1");
     }
     result = invoke(L"StageDataCleanup", WeezTail::Setup::StageDataCleanup);
-    if (mode == L"cleanup-fail-rollback")
+    if (injectFailure)
     {
         if (result != WeezTail::Setup::ActionResult::Failure)
         {

@@ -33,6 +33,8 @@ namespace
         L"{FE07166C-F174-4245-A4A8-BD7EED904D05}";
     constexpr wchar_t DataDirectoryName[] = L"Data";
     constexpr wchar_t CacheDirectoryName[] = L"Cache";
+    constexpr wchar_t SavedQueriesFileName[] = L"saved-queries.json";
+    constexpr wchar_t SavedQueriesTempFileName[] = L"saved-queries.json.tmp";
 
     bool EqualsIgnoreCase(std::wstring_view left, std::wstring_view right)
     {
@@ -906,7 +908,7 @@ namespace
         return !fixture || WeezTail::Setup::IsAllowedFixtureMutation(*fixture, target);
     }
 
-    bool DeleteApprovedSelection(
+    bool DeleteApprovedFile(
         InstallerSession& session,
         const std::wstring& path,
         const std::wstring& expectedPath)
@@ -917,7 +919,7 @@ namespace
             || !IsFixtureMutationAllowed(session, *normalized)
             || !IsSafeExecutionTree(*normalized))
         {
-            session.Log(L"DeleteFile refused an ineligible selection file.");
+            session.Log(L"DeleteFile refused an ineligible file.");
             return false;
         }
         if (!FileExists(*normalized))
@@ -1264,8 +1266,54 @@ namespace
     {
         Data = L'D',
         Cache = L'C',
-        Selection = L'S'
+        Selection = L'S',
+        SavedQueries = L'Q',
+        SavedQueriesTemp = L'T'
     };
+
+    constexpr int MaxCleanupTargets = 5;
+
+    bool IsDirectoryTarget(CleanupTargetKind kind)
+    {
+        return kind == CleanupTargetKind::Data || kind == CleanupTargetKind::Cache;
+    }
+
+    bool IsQueryTarget(CleanupTargetKind kind)
+    {
+        return kind == CleanupTargetKind::SavedQueries || kind == CleanupTargetKind::SavedQueriesTemp;
+    }
+
+    bool IsSingleLinkFile(HANDLE file)
+    {
+        BY_HANDLE_FILE_INFORMATION info{};
+        return GetFileInformationByHandle(file, &info) != FALSE
+            && info.nNumberOfLinks == 1
+            && (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+    }
+
+    bool IsSafeQueryFile(const std::wstring& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES)
+        {
+            const DWORD error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        }
+        if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+        {
+            return false;
+        }
+        const HANDLE file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+        const bool safe = IsSingleLinkFile(file);
+        CloseHandle(file);
+        return safe;
+    }
 
     struct CleanupTarget
     {
@@ -1371,6 +1419,8 @@ namespace
             case static_cast<wchar_t>(CleanupTargetKind::Data): return CleanupTargetKind::Data;
             case static_cast<wchar_t>(CleanupTargetKind::Cache): return CleanupTargetKind::Cache;
             case static_cast<wchar_t>(CleanupTargetKind::Selection): return CleanupTargetKind::Selection;
+            case static_cast<wchar_t>(CleanupTargetKind::SavedQueries): return CleanupTargetKind::SavedQueries;
+            case static_cast<wchar_t>(CleanupTargetKind::SavedQueriesTemp): return CleanupTargetKind::SavedQueriesTemp;
             default: return std::nullopt;
         }
     }
@@ -1389,7 +1439,7 @@ namespace
             return std::nullopt;
         }
         const int count = _wtoi(countField->c_str());
-        if (count < 1 || count > 3 || *countField != std::to_wstring(count))
+        if (count < 1 || count > MaxCleanupTargets || *countField != std::to_wstring(count))
         {
             return std::nullopt;
         }
@@ -1493,6 +1543,9 @@ namespace
         }
         switch (target.Kind)
         {
+            case CleanupTargetKind::SavedQueries:
+            case CleanupTargetKind::SavedQueriesTemp:
+                return mode == CleanupValidationMode::Execution || IsSafeQueryFile(*normalized);
             case CleanupTargetKind::Data:
                 return HasPathLeaf(*normalized, DataDirectoryName);
             case CleanupTargetKind::Cache:
@@ -1531,14 +1584,15 @@ namespace
     {
         if (!IsValidTransactionToken(plan.Token)
             || plan.Targets.empty()
-            || plan.Targets.size() > 3)
+            || plan.Targets.size() > MaxCleanupTargets)
         {
             session.Log(L"rejected malformed cleanup action data.");
             return false;
         }
+        const CleanupTarget* cache = nullptr;
+        const CleanupTarget* queries = nullptr;
+        const CleanupTarget* temporary = nullptr;
         bool hasData = false;
-        bool hasCache = false;
-        bool hasSelection = false;
         for (size_t index = 0; index < plan.Targets.size(); ++index)
         {
             const auto& target = plan.Targets[index];
@@ -1548,17 +1602,20 @@ namespace
                 session.Log(L"rejected unsafe cleanup target.");
                 return false;
             }
-            bool* seen = target.Kind == CleanupTargetKind::Data ? &hasData
-                : target.Kind == CleanupTargetKind::Cache ? &hasCache : &hasSelection;
-            if (*seen)
+            switch (target.Kind)
             {
-                return false;
+                case CleanupTargetKind::Data: hasData = true; break;
+                case CleanupTargetKind::Cache: cache = &target; break;
+                case CleanupTargetKind::SavedQueries: queries = &target; break;
+                case CleanupTargetKind::SavedQueriesTemp: temporary = &target; break;
+                case CleanupTargetKind::Selection: break;
             }
-            *seen = true;
             for (size_t other = 0; other < index; ++other)
             {
-                const auto& otherPath = plan.Targets[other].OriginalPath;
-                if (IsSameOrDescendant(target.OriginalPath, otherPath)
+                const auto& previous = plan.Targets[other];
+                const auto& otherPath = previous.OriginalPath;
+                if (target.Kind == previous.Kind
+                    || IsSameOrDescendant(target.OriginalPath, otherPath)
                     || IsSameOrDescendant(otherPath, target.OriginalPath))
                 {
                     session.Log(L"rejected overlapping cleanup targets.");
@@ -1566,7 +1623,14 @@ namespace
                 }
             }
         }
-        return hasData && hasCache;
+        // Deferred actions must use the profile selected by the immediate planner.
+        if (!hasData || !cache || !queries || !temporary)
+        {
+            return false;
+        }
+        const auto parent = ParentPath(cache->OriginalPath);
+        return EqualsIgnoreCase(queries->OriginalPath, JoinPath(parent, SavedQueriesFileName))
+            && EqualsIgnoreCase(temporary->OriginalPath, JoinPath(parent, SavedQueriesTempFileName));
     }
 
     std::optional<CleanupPlan> ReadCleanupActionData(InstallerSession& session)
@@ -1641,6 +1705,7 @@ namespace
 
     bool RenameValidatedPath(
         InstallerSession& session,
+        CleanupTargetKind kind,
         const std::wstring& source,
         const std::wstring& destination)
     {
@@ -1673,6 +1738,8 @@ namespace
             &tag,
             sizeof(tag)) != FALSE
             && (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            && ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == IsDirectoryTarget(kind)
+            && (!IsQueryTarget(kind) || IsSingleLinkFile(handle))
             && actualPath
             && EqualsIgnoreCase(*actualPath, source);
         bool renamed = false;
@@ -1743,7 +1810,7 @@ namespace
             return false;
         }
         if (stagedExists
-            && !RenameValidatedPath(session, manifest->StagedPath, manifest->OriginalPath))
+            && !RenameValidatedPath(session, target.Kind, manifest->StagedPath, manifest->OriginalPath))
         {
             session.Log(L"could not restore staged cleanup data=" + manifest->StagedPath);
             return false;
@@ -1792,7 +1859,7 @@ namespace
         {
             return false;
         }
-        if (!RenameValidatedPath(session, target.OriginalPath, staged))
+        if (!RenameValidatedPath(session, target.Kind, target.OriginalPath, staged))
         {
             RemoveManifest(session, manifestPath);
             return false;
@@ -1834,10 +1901,11 @@ namespace
         if (Exists(staged))
         {
             const DWORD attributes = GetFileAttributesW(staged.c_str());
+            const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             const bool deleted = attributes != INVALID_FILE_ATTRIBUTES
-                && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-                ? DeleteTree(staged)
-                : DeleteApprovedSelection(session, staged, staged);
+                && directory == IsDirectoryTarget(target.Kind)
+                && (!IsQueryTarget(target.Kind) || IsSafeQueryFile(staged))
+                && (directory ? DeleteTree(staged) : DeleteApprovedFile(session, staged, staged));
             if (!deleted)
             {
                 session.Log(L"could not finalize staged cleanup data; recovery metadata remains=" + staged);
@@ -2098,7 +2166,9 @@ namespace WeezTail::Setup
         const std::wstring message = L"Remove WeezTail data and cache for the current Windows user?\r\nData: "
             + JoinPath(storageRoot, DataDirectoryName)
             + L"\r\nCache: "
-            + CurrentCachePath();
+            + CurrentCachePath()
+            + L"\r\nSaved queries: " + JoinPath(ParentPath(CurrentCachePath()), SavedQueriesFileName)
+            + L"\r\nThis also removes queries shared with AppData and shared ZIP installations.";
         if (!session.PromptYesNo(message, L"WeezTail Setup"))
         {
             return ActionResult::Success;
@@ -2184,7 +2254,9 @@ namespace WeezTail::Setup
         plan.Token = *token;
         plan.Targets = {
             CleanupTarget{CleanupTargetKind::Data, *dataPath},
-            CleanupTarget{CleanupTargetKind::Cache, *cachePath}
+            CleanupTarget{CleanupTargetKind::Cache, *cachePath},
+            CleanupTarget{CleanupTargetKind::SavedQueries, JoinPath(ParentPath(*cachePath), SavedQueriesFileName)},
+            CleanupTarget{CleanupTargetKind::SavedQueriesTemp, JoinPath(ParentPath(*cachePath), SavedQueriesTempFileName)}
         };
 
         const std::wstring selectionProperty = session.GetProperty(L"LOGREADERUSERSELECTIONPATH");
@@ -2261,6 +2333,15 @@ namespace WeezTail::Setup
             if (!RecoverInterruptedTarget(session, target))
             {
                 session.Log(L"retained all cleanup targets because prior recovery needs attention.");
+                return ActionResult::Success;
+            }
+        }
+
+        for (const auto& target : plan->Targets)
+        {
+            if (IsQueryTarget(target.Kind) && !IsSafeQueryFile(target.OriginalPath))
+            {
+                session.Log(L"retained cleanup targets because a saved query file is unsafe.");
                 return ActionResult::Success;
             }
         }

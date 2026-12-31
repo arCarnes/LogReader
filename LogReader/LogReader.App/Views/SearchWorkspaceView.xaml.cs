@@ -7,11 +7,15 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
 using LogReader.App.ViewModels;
+using LogReader.Infrastructure.Repositories;
 
 public partial class SearchWorkspaceView : UserControl
 {
-    public SearchWorkspaceView()
+    public SearchWorkspaceView() : this(new JsonSavedQueryRepository()) { }
+
+    internal SearchWorkspaceView(JsonSavedQueryRepository repository)
     {
+        _savedQueries = repository;
         InitializeComponent();
     }
 

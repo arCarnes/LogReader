@@ -21,7 +21,7 @@ Portable\
 
 Portable storage rules:
 
-- `Data` lives beside `WeezTail.exe`
+- `Data` lives beside `WeezTail.exe` and includes `saved-queries.json` after you save a query. Anyone with access to the folder can read the query text.
 - Runtime cache lives in `Cache` beside `WeezTail.exe`, including when using `WeezTail.Mcp.exe`
 - Moving the portable folder moves the app state with it; configured log paths must still be accessible on the destination machine
 - The folder must be writable; storage failures do not switch to AppData
@@ -48,6 +48,7 @@ Both executables automatically use the executing Windows user's storage:
   Cache\
 ```
 
+- Saved queries use `%LOCALAPPDATA%\WeezTail\saved-queries.json`, shared with MSI and shared releases for the same Windows user.
 - No storage setup prompt is shown, and no application data or cache is written beside the executables.
 - Multiple users on different machines can run the same shared executables. Each MCP client starts its own local stdio process; no shared service or port is created.
 - Run the desktop app and MCP client under the same Windows account to read the same saved dashboards and settings.
@@ -241,7 +242,8 @@ MSI behavior:
 - The app creates `Data` inside the chosen root and creates the cache separately under `%LOCALAPPDATA%\WeezTail\Cache`
 - Upgrades from LogReader adopt the existing per-user selection, legacy absolute install configuration, or `%LOCALAPPDATA%\LogReader` root; the legacy files are left in place
 - Existing MSI installs with an absolute `storageRootPath` continue to work without re-prompting
-- Uninstall retains user data by default. Explicit cleanup validates the selected root’s `Data` and the current user’s `%LOCALAPPDATA%\WeezTail\Cache`, stages them on their existing volumes, and deletes the staged data only after Windows Installer commits the uninstall
+- Uninstall retains user data by default. Explicit cleanup validates and stages the selected root’s `Data`, the current user’s `%LOCALAPPDATA%\WeezTail\Cache`, and the local `saved-queries.json` and `saved-queries.json.tmp` files. Windows Installer deletes staged data only after it commits the uninstall.
+- Removing the local library also removes queries used by AppData and shared ZIP installations for the current user. Fully portable installations keep their own libraries.
 - If uninstall rolls back, staged data is restored. A later explicit cleanup recovers valid staging left by interruption; conflicts or unrecognized recovery metadata are preserved and logged for manual review
 - Supplied cleanup paths must match the resolved application locations. Unsafe or redirected paths are retained and logged; upgrades never opt into user-data removal
 - Cleanup requested from a LocalSystem context is retained because setup cannot identify an authoritative current user
