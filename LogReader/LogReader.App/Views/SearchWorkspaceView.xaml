@@ -131,6 +131,12 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <Grid Grid.Column="0" Margin="0,0,5,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="SearchSavedButton" Grid.Column="1" Content="Saved ▾" Margin="4,0,0,0"
+                                AutomationProperties.Name="Saved queries for Search" Click="SavedQueries_Click"/>
                         <Border CornerRadius="6" Background="{DynamicResource AppElevatedSurfaceBrush}" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
                             <Border.Style>
                                 <Style TargetType="Border">
@@ -261,6 +267,12 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <Grid Grid.Column="0" Margin="0,0,5,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="FilterSavedButton" Grid.Column="1" Content="Saved ▾" Margin="4,0,0,0"
+                                    AutomationProperties.Name="Saved queries for Filter" Click="SavedQueries_Click"/>
                             <Border CornerRadius="6" Background="{DynamicResource AppElevatedSurfaceBrush}" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
                                 <Border.Style>
                                     <Style TargetType="Border">

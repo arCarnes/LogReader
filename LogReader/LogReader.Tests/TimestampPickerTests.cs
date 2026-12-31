@@ -98,6 +98,11 @@ public class TimestampPickerTests
                     Assert.InRange(right.X, 0, width);
                 }
                 Assert.Equal(Application.Current.Resources["AppTextBrush"], view.FromPicker.Editor.Foreground);
+                var date = view.FromPicker.Date;
+                date.ApplyTemplate();
+                var dateEditor = Assert.IsAssignableFrom<TextBox>(date.Template.FindName("PART_TextBox", date));
+                Assert.Equal(Application.Current.Resources["AppTextBrush"], dateEditor.Foreground);
+                Assert.Equal(Application.Current.Resources["AppControlSurfaceBrush"], dateEditor.Background);
                 view.IncludeDateBox.SetCurrentValue(CheckBox.IsCheckedProperty, false);
                 Assert.Equal("09:45:00.1234567", view.FromPicker.Editor.Text);
                 Assert.Equal("10:00:00.1234567", view.ToPicker.Editor.Text);

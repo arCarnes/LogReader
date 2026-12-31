@@ -165,6 +165,18 @@ Shortcuts:
 - `Enter` on a selected search result: navigate to that hit
 - `Enter` in the filter query box: apply the current filter
 
+### Saved queries
+
+Use `Saved` beside either query box to save the current text with an optional name. Saving the same text again offers to rename the existing entry.
+
+In `Manage saved queries…`, you can switch entries while editing. `Save` applies all edits and deletions together. `Cancel` discards them.
+
+Both menus use the same library across dashboards. Selecting an entry fills that box only. Review the current options, including `Regex` and `Case`, then press `Enter` to search or apply the filter.
+
+The fully portable ZIP stores the library in `Data\saved-queries.json` beside the executable. MSI, AppData and shared installations use `%LOCALAPPDATA%\WeezTail\saved-queries.json`. Anyone with access to the file can read the plain text. Dashboard and settings exports exclude it.
+
+If you edit the library in two Windows sessions, the last successful save replaces the entire library.
+
 ### Search
 
 Search and Filter share the top-row controls. `Target` applies to both search and filter; `Source` controls search mode.
