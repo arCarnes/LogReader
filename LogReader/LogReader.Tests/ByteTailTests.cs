@@ -131,6 +131,49 @@ public sealed class ByteTailTests
             }
         });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ReaderBehindMonitor_RecoversQuietFileWithoutAnotherWrite(bool sharedMonitor)
+        => WpfTestHost.RunAsync(async ct =>
+        {
+            var directory = Directory.CreateTempSubdirectory("WeezTail-byte-tail-lag-");
+            var path = Path.Combine(directory.FullName, "fixture.log");
+            var observedLength = 10L;
+            using var tail = new FileTailService(_ => new(true, Volatile.Read(ref observedLength), null));
+            var reader = new StubLogReaderService();
+            var detector = new FileEncodingDetectionService();
+            var registry = new FileSessionRegistry(reader, tail, detector, useByteNavigation: true);
+            try
+            {
+                await File.WriteAllTextAsync(path, "first\npart", ct);
+                using var tab = OpenTab(path, reader, tail, detector, registry);
+                await tab.LoadAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                if (sharedMonitor)
+                    tail.StartTailing(path, FileEncoding.Utf8);
+
+                Volatile.Write(ref observedLength, 20);
+                await WaitForStateAsync(tab, () => tab.IsAutomaticReloadPaused, ct);
+                Assert.Equal(10, tab.FileSizeBytes);
+                await AppendAsync(path, "ial\nthird\n"u8.ToArray(), ct);
+                await WaitForStateAsync(tab, () => !tab.IsAutomaticReloadPaused && tab.ShowViewportContent, ct);
+                Assert.Equal(20, tab.FileSizeBytes);
+                Assert.Equal(new[] { "first", "partial", "third" }, tab.VisibleLines.Select(row => row.Text));
+
+                await AppendAsync(path, "fourth\n"u8.ToArray(), ct);
+                Volatile.Write(ref observedLength, 27);
+                await WaitForStateAsync(tab, () => tab.VisibleLines.LastOrDefault()?.Text == "fourth", ct);
+                Assert.Equal(27, tab.FileSizeBytes);
+            }
+            finally
+            {
+                tail.StopAll();
+                registry.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(registry.ShutdownTask);
+                directory.Delete(recursive: true);
+            }
+        });
+
     [Fact]
     public Task RecoveryRetriesUnpublishedGrowthAndIncludesWritesDuringDelivery()
         => WpfTestHost.RunAsync(async ct =>

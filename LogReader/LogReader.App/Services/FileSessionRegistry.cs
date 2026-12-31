@@ -60,8 +60,8 @@ internal sealed class FileSessionRegistry
         }
     }
 
-    public FileSessionLease Acquire(string filePath, FileEncoding requestedEncoding)
-        => Acquire(new FileSessionKey(filePath, requestedEncoding));
+    public FileSessionLease Acquire(string filePath, FileEncoding requestedEncoding, string? scopeDashboardId = null)
+        => Acquire(new FileSessionKey(filePath, requestedEncoding, scopeDashboardId));
 
     public FileSessionLease Acquire(FileSessionKey key)
     {
@@ -86,12 +86,13 @@ internal sealed class FileSessionRegistry
         }
     }
 
-    internal void Release(FileSessionKey key)
+    internal void Release(FileSession session)
     {
         FileSession? sessionToDispose = null;
         lock (_gate)
         {
-            if (!_entries.TryGetValue(key, out var entry))
+            // A lease from a retired scope can outlive its replacement.
+            if (!_entries.TryGetValue(session.Key, out var entry) || !ReferenceEquals(entry.Session, session))
                 return;
 
             entry.RefCount--;
@@ -100,8 +101,8 @@ internal sealed class FileSessionRegistry
 
             if (WarmRetentionDuration <= TimeSpan.Zero)
             {
-                _entries.Remove(key);
-                sessionToDispose = entry.Session;
+                _entries.Remove(session.Key);
+                sessionToDispose = session;
             }
             else
             {
@@ -114,6 +115,29 @@ internal sealed class FileSessionRegistry
             sessionToDispose.Dispose();
             TrackShutdown([sessionToDispose]);
         }
+    }
+
+    internal Task DiscardScopeSessionsAsync(string? scopeDashboardId)
+    {
+        var retired = new List<FileSession>();
+        lock (_gate)
+        {
+            foreach (var (key, entry) in _entries.ToArray())
+            {
+                if (key.ScopeDashboardId != (scopeDashboardId ?? string.Empty))
+                    continue;
+
+                _entries.Remove(key);
+                retired.Add(entry.Session);
+            }
+        }
+
+        if (retired.Count == 0)
+            return Task.CompletedTask;
+
+        foreach (var session in retired)
+            session.Dispose();
+        return TrackShutdown(retired);
     }
 
     internal int SweepExpiredSessions()
@@ -170,10 +194,12 @@ internal sealed class FileSessionRegistry
         TrackShutdown(sessionsToDispose);
     }
 
-    private void TrackShutdown(IEnumerable<FileSession> sessions)
+    private Task TrackShutdown(IEnumerable<FileSession> sessions)
     {
+        var drain = Task.WhenAll(sessions.Select(session => session.ShutdownTask));
         lock (_gate)
-            ShutdownTask = Task.WhenAll(new[] { ShutdownTask }.Concat(sessions.Select(session => session.ShutdownTask)));
+            ShutdownTask = Task.WhenAll(ShutdownTask, drain);
+        return drain;
     }
 
     private sealed class RegistryEntry

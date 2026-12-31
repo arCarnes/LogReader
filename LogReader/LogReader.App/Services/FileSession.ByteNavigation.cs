@@ -61,7 +61,7 @@ internal sealed partial class FileSession
         return await Task.Run(() => read(source, ct), ct).ConfigureAwait(false);
     }
 
-    internal async Task<ByteSnapshotAdvance?> AdvanceByteSourceAsync(FileChangeHint hint, CancellationToken ct)
+    internal async Task<ByteSnapshotAdvance?> AdvanceByteSourceAsync(FileChangeHint hint, CancellationToken ct, bool reopen = false)
     {
         var diagnostics = BaselineIoDiagnostics.Current;
         using var work = diagnostics?.StartWork("byteTailUpdate");
@@ -79,7 +79,7 @@ internal sealed partial class FileSession
                 using var admission = _loadScheduler == null ? null :
                     await _loadScheduler.AcquireAsync(FilePath, GetLoadScopes, preview: false, ct).ConfigureAwait(false);
                 (pending, reset) = await Task.Run(() => previous.RefreshAsync(RequestedEncoding,
-                    Interlocked.Increment(ref _sourceRevision), hint, ct), ct).ConfigureAwait(false);
+                    Interlocked.Increment(ref _sourceRevision), hint, ct, reopen: reopen), ct).ConfigureAwait(false);
                 if (pending == null)
                     return null;
                 lastModified = await Task.Run(() => _lastModifiedLocalProvider(FilePath), ct).ConfigureAwait(false);

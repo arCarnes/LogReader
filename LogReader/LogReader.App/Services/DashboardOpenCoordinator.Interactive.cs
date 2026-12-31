@@ -127,9 +127,9 @@ internal sealed partial class DashboardOpenCoordinator
         if (group.LoadProgress.Phase is DashboardLoadPhase.Ready or DashboardLoadPhase.ReadyWithErrors or DashboardLoadPhase.Failed)
         {
             var paths = group.MemberFiles.Select(member => member.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            var indexed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && tab.IsOpenReady)
+            var indexed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && IsReady(tab))
                 .Select(tab => tab.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var failed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && tab.HasLoadError)
+            var failed = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && IsFailed(tab))
                 .Select(tab => tab.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (paths.Length == group.LoadProgress.Total && paths.All(path => indexed.Contains(path) || failed.Contains(path)) &&
                 paths.Count(indexed.Contains) == group.LoadProgress.Ready && paths.Count(failed.Contains) == group.LoadProgress.Failed)
@@ -363,7 +363,7 @@ internal sealed partial class DashboardOpenCoordinator
             var existing = _host.FindTabInScope(target.FilePath, cycle.Group.Id);
             if (existing != null)
             {
-                SettleFile(path, existing.IsOpenReady, existing.HasLoadError);
+                SettleFile(path, IsReady(existing), IsFailed(existing));
                 return false;
             }
             var prepared = await _host.CreateDashboardPlaceholderAsync(target, cycle.Group.Id, ct);
@@ -419,7 +419,7 @@ internal sealed partial class DashboardOpenCoordinator
             {
                 await memberOpen.WaitAsync(ct);
                 ct.ThrowIfCancellationRequested();
-                succeeded = _host.FindTabInScope(filePath, cycle.Group.Id)?.IsOpenReady == true;
+                succeeded = _host.FindTabInScope(filePath, cycle.Group.Id) is { } tab && IsReady(tab);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -511,8 +511,33 @@ internal sealed partial class DashboardOpenCoordinator
         UpdateAggregateLoadingState();
     }
 
+    private static bool IsReady(LogTabViewModel tab)
+        => tab.IsOpenReady && !tab.IsAutomaticReloadPaused;
+
+    private static bool IsFailed(LogTabViewModel tab)
+        => tab.HasLoadError || tab.IsAutomaticReloadPaused;
+
     internal void RefreshSettledLoadProgress(LogGroupViewModel group)
     {
+        if (_interactiveLoads.TryGetValue(group.Id, out var cycle))
+        {
+            // A member can recover while a different member is still opening.
+            var changed = false;
+            foreach (var tab in _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id))
+            {
+                if (!cycle.SettledPaths.TryGetValue(tab.FilePath, out var wasReady) || wasReady == IsReady(tab))
+                    continue;
+
+                cycle.SettledPaths[tab.FilePath] = !wasReady;
+                cycle.ReadyCount += wasReady ? -1 : 1;
+                cycle.FailedCount += wasReady ? 1 : -1;
+                changed = true;
+            }
+            if (changed)
+                PublishCycle(cycle, force: true);
+            return;
+        }
+
         var progress = group.LoadProgress;
         if (progress.Phase is not (DashboardLoadPhase.Ready or DashboardLoadPhase.ReadyWithErrors or DashboardLoadPhase.Failed))
             return;
@@ -520,8 +545,8 @@ internal sealed partial class DashboardOpenCoordinator
         var paths = group.MemberFiles.Where(member => !member.HasPathResolutionError)
             .Select(member => member.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var tabs = _host.Tabs.Where(tab => tab.ScopeDashboardId == group.Id && paths.Contains(tab.FilePath)).ToArray();
-        var ready = tabs.Count(tab => tab.IsOpenReady);
-        var failed = tabs.Count(tab => tab.HasLoadError);
+        var ready = tabs.Count(IsReady);
+        var failed = tabs.Count(IsFailed);
         PublishProgress(group, new DashboardLoadProgress(progress.Revision, GetTerminalPhase(ready, failed),
             paths.Count, ready, ready + failed, failed));
     }

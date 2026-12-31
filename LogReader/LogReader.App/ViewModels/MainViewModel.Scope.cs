@@ -201,6 +201,10 @@ public partial class MainViewModel
         if (sender is not LogTabViewModel tab)
             return;
 
+        if (e.PropertyName == nameof(LogTabViewModel.IsAutomaticReloadPaused) &&
+            tab.ScopeDashboardId is { } dashboardId && Groups.FirstOrDefault(group => group.Id == dashboardId) is { } dashboard)
+            _dashboardActivation.RefreshSettledLoadProgress(dashboard);
+
         if (e.PropertyName == nameof(LogTabViewModel.IsAwaitingByteFilter))
             SearchPanel.RefreshLoadFreezeState();
 

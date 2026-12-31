@@ -332,6 +332,33 @@ public class RotationDetectionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TailService_SustainedProbeFailureReportsUnavailableThenResumes()
+    {
+        const string path = "unavailable.log";
+        var unavailable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var available = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var appended = new TaskCompletionSource<TailEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fail = 1;
+        using var tail = new FileTailService(_ => Volatile.Read(ref fail) == 1
+            ? throw new IOException("Simulated metadata failure")
+            : new(true, 20, "same-file"), TimeSpan.FromMilliseconds(100));
+        tail.FileAvailabilityChanged += (_, e) =>
+        {
+            if (e.IsAvailable) available.TrySetResult();
+            else unavailable.TrySetResult();
+        };
+        tail.LinesAppended += (_, e) => appended.TrySetResult(e);
+        ((IFileTailBaselineService)tail).StartTailing(path, FileEncoding.Utf8, new(10, default), 100);
+        _tailWorkers.Add(GetTailTask(tail, path));
+        await unavailable.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(available.Task.IsCompleted);
+        Volatile.Write(ref fail, 0);
+        await available.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var growth = await appended.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(20, growth.ObservedLength);
+    }
+
+    [Fact]
     public async Task TailService_IgnoresUnchangedSizeAndIdentity()
     {
         var path = Path.Combine(_testDir, "tail-unchanged-size.log");

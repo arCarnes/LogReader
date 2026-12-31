@@ -9,6 +9,49 @@ using LogReader.Infrastructure.Repositories;
 
 public sealed partial class DashboardLoadingResponsivenessTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DashboardTransition_WaitsForSourceDisposalBeforeCompletingOrReopening(bool reload)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(sharedFile: true);
+            fixture.Reader.Release();
+            var vm = fixture.ViewModel;
+            var timeout = TimeSpan.FromSeconds(5);
+            var group = vm.Groups[0];
+            await vm.HandleDashboardGroupInvokedAsync(group).WaitAsync(timeout);
+            var old = Assert.Single(vm.Tabs);
+            var session = old.ActiveSession;
+            var gate = session.DebugLineIndexLock;
+            var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            vm.Tabs.CollectionChanged += (_, _) => { if (!vm.Tabs.Contains(old)) retired.TrySetResult(); };
+
+            Assert.True(await gate.WaitAsync(timeout));
+            Task transition = Task.CompletedTask;
+            try
+            {
+                transition = reload ? vm.ReloadDashboardAsync(group) : vm.UnloadDashboardAsync(group);
+                await retired.Task.WaitAsync(timeout);
+                Assert.False(transition.IsCompleted);
+                Assert.False(session.ShutdownTask.IsCompleted);
+                Assert.Empty(vm.Tabs);
+                await vm.HandleDashboardGroupInvokedAsync(vm.Groups[1]).WaitAsync(timeout);
+                Assert.True(Assert.Single(vm.Tabs).IsIndexReady);
+                Assert.False(transition.IsCompleted);
+            }
+            finally
+            {
+                gate.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(transition);
+            }
+
+            Assert.True(session.ShutdownTask.IsCompletedSuccessfully);
+            Assert.Null(session.DebugLineIndex);
+            Assert.Equal(reload ? 1 : 0, vm.Tabs.Count(tab => tab.ScopeDashboardId == group.Id));
+            Assert.Equal(vm.Groups[1].Id, vm.ActiveDashboardId);
+        });
+
     [Fact]
     public async Task ReloadDashboard_MaterializesNewPersistedAncestorsAndPreservesTheActiveScope()
     {

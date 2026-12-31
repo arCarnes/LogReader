@@ -29,6 +29,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
     private int _tailRequestPollingIntervalMs;
     private long _latestAvailabilitySequence;
     private bool _appendPending;
+    private long? _pendingObservedLength;
     private bool _tailUpdateDrainActive;
     private FileChangeHint _pendingChangeHint;
     private FileChangeHint _pausedChangeHint;
@@ -299,7 +300,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
         if (_owner.IsShutdownOrDisposed || !string.Equals(e.FilePath, _owner.FilePath, StringComparison.OrdinalIgnoreCase))
             return;
 
-        QueueTailUpdate(FileChangeHint.None);
+        QueueTailUpdate(FileChangeHint.None, e.ObservedLength);
     }
 
     private void OnFileRotated(object? sender, FileRotatedEventArgs e)
@@ -307,10 +308,10 @@ internal sealed partial class LogTailCoordinator : IDisposable
         if (_owner.IsShutdownOrDisposed || !string.Equals(e.FilePath, _owner.FilePath, StringComparison.OrdinalIgnoreCase))
             return;
 
-        QueueTailUpdate(e.ChangeHint);
+        QueueTailUpdate(e.ChangeHint, e.ObservedLength);
     }
 
-    private void QueueTailUpdate(FileChangeHint changeHint)
+    private void QueueTailUpdate(FileChangeHint changeHint, long? observedLength)
     {
         var startDrain = false;
         lock (_pendingUpdateGate)
@@ -327,6 +328,9 @@ internal sealed partial class LogTailCoordinator : IDisposable
                     _pausedChangeHint = changeHint;
                 return;
             }
+
+            if (changeHint != FileChangeHint.None || observedLength > _pendingObservedLength.GetValueOrDefault())
+                _pendingObservedLength = observedLength;
 
             if (changeHint == FileChangeHint.None)
             {
@@ -353,7 +357,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
     {
         try
         {
-            while (TryTakePendingTailUpdate(out var changeHint))
+            while (TryTakePendingTailUpdate(out var changeHint, out var observedLength))
             {
                 await _tailUpdateGate.WaitAsync().ConfigureAwait(false);
                 try
@@ -362,7 +366,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
                         return;
                     if (_owner.IsAutomaticReloadPaused)
                     {
-                        QueueTailUpdate(changeHint);
+                        QueueTailUpdate(changeHint, observedLength);
                         return;
                     }
 
@@ -375,6 +379,9 @@ internal sealed partial class LogTailCoordinator : IDisposable
                     if (_owner.UsesByteNavigation)
                     {
                         await UpdateByteTailAsync(changeHint, _recoveryLifetime.Token).ConfigureAwait(false);
+                        // The poll and reader use separate handles. A stable file may never generate another event.
+                        if (_owner.ReadableSnapshot is { } snapshot && snapshot.RawLength < observedLength)
+                            throw new AutomaticReloadBlockedException("The reader is behind the observed file size.");
                         continue;
                     }
 
@@ -423,10 +430,12 @@ internal sealed partial class LogTailCoordinator : IDisposable
         }
     }
 
-    private bool TryTakePendingTailUpdate(out FileChangeHint changeHint)
+    private bool TryTakePendingTailUpdate(out FileChangeHint changeHint, out long? observedLength)
     {
         lock (_pendingUpdateGate)
         {
+            observedLength = _pendingObservedLength;
+            _pendingObservedLength = null;
             if (_owner.IsShutdownOrDisposed || _owner.IsAutomaticReloadPaused)
             {
                 changeHint = FileChangeHint.None;
@@ -477,6 +486,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
         lock (_pendingUpdateGate)
         {
             _appendPending = false;
+            _pendingObservedLength = null;
             _pendingChangeHint = FileChangeHint.None;
             _pendingIndexNotification = null;
             _pendingByteNotification = null;
@@ -566,7 +576,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
             {
                 if (isManual && !_owner.UsesByteNavigation && pendingNotification == null)
                     await _owner.ResetAutomaticReloadDelayAsync().ConfigureAwait(false);
-                await UpdateRecoveryContentAsync().ConfigureAwait(false);
+                await UpdateRecoveryContentAsync(reopen: isManual).ConfigureAwait(false);
             }
 
             if (_owner.IsShutdownOrDisposed)
@@ -640,7 +650,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
         }
     }
 
-    private async Task UpdateRecoveryContentAsync()
+    private async Task UpdateRecoveryContentAsync(bool reopen = false)
     {
         FileChangeHint hint;
         bool appendPending;
@@ -655,7 +665,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
         {
             if (_owner.UsesByteNavigation)
             {
-                RecordCommittedByteUpdate(await _owner.AdvanceByteSourceAsync(hint, _recoveryLifetime.Token).ConfigureAwait(false));
+                RecordCommittedByteUpdate(await _owner.AdvanceByteSourceAsync(hint, _recoveryLifetime.Token, reopen).ConfigureAwait(false));
                 return;
             }
             var previousTotal = await ReadPublishedTotalLinesAsync().ConfigureAwait(false);

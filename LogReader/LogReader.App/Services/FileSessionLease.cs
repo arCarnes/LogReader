@@ -21,6 +21,6 @@ internal sealed class FileSessionLease : IDisposable
         if (registry == null)
             return;
 
-        registry.Release(Key);
+        registry.Release(Session);
     }
 }

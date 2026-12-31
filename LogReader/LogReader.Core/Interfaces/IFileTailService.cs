@@ -32,11 +32,13 @@ public interface IFileTailService : IDisposable
 public class TailEventArgs : EventArgs
 {
     public string FilePath { get; init; } = string.Empty;
+    internal long? ObservedLength { get; init; }
 }
 
 public class FileRotatedEventArgs : EventArgs
 {
     public string FilePath { get; init; } = string.Empty;
+    internal long? ObservedLength { get; init; }
     public FileChangeHint ChangeHint { get; init; } = FileChangeHint.UnspecifiedReplacement;
 }
 

@@ -271,34 +271,48 @@ public class SessionThreadingLifetimeTests
     }
 
     [Fact]
-    public async Task TailEventBurst_CoalescesToActiveUpdateAndOneFollowUp()
-    {
-        var reader = new MutableLogReaderService(new[] { "Line 1" });
-        var tailService = new StubFileTailService();
-        using var tab = CreateTab(reader, tailService: tailService);
-        await tab.LoadAsync();
-        var updatesBeforeBurst = reader.UpdateIndexCallCount;
-        reader.BlockNextUpdate();
-
-        reader.AppendLine("Line 2");
-        tailService.RaiseLinesAppended(tab.FilePath);
-        await reader.UpdateStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-        for (var i = 0; i < 10_000; i++)
+    public Task TailEventBurst_CoalescesToActiveUpdateAndOneFollowUp()
+        => WpfTestHost.RunAsync(async () =>
         {
-            if (i % 10 == 0)
-                tailService.RaiseFileRotated(tab.FilePath);
-            else
+            var reader = new MutableLogReaderService(new[] { "Line 1" });
+            using var tailService = new StubFileTailService();
+            using var tab = CreateTab(reader, tailService: tailService);
+            try
+            {
+                await tab.LoadAsync();
+                var rotated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                tab.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(LogTabViewModel.SearchContentVersion))
+                        rotated.TrySetResult();
+                };
+                var updatesBeforeBurst = reader.UpdateIndexCallCount;
+                reader.BlockNextUpdate();
+                reader.AppendLine("Line 2");
                 tailService.RaiseLinesAppended(tab.FilePath);
-        }
+                await reader.UpdateStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        reader.ReleaseBlockedUpdate();
-        await WaitForAsync(() => reader.UpdateIndexCallCount >= updatesBeforeBurst + 2);
-        await Task.Delay(150);
+                for (var i = 0; i < 10_000; i++)
+                {
+                    if (i % 10 == 0)
+                        tailService.RaiseFileRotated(tab.FilePath);
+                    else
+                        tailService.RaiseLinesAppended(tab.FilePath);
+                }
 
-        Assert.Equal(updatesBeforeBurst + 2, reader.UpdateIndexCallCount);
-        Assert.Equal(FileChangeHint.UnspecifiedReplacement, reader.LastUpdateChangeHint);
-    }
+                reader.ReleaseBlockedUpdate();
+                await rotated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await tab.ActiveSession.ResumeTailingWithCatchUpAsync(250).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(updatesBeforeBurst + 2, reader.UpdateIndexCallCount);
+                Assert.Equal(FileChangeHint.UnspecifiedReplacement, reader.LastUpdateChangeHint);
+            }
+            finally
+            {
+                reader.ReleaseBlockedUpdate();
+                tab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(tab.ActiveSession.ShutdownTask);
+            }
+        });
 
     [Fact]
     public async Task AutomaticReloadPause_SurvivesVisibilityChanges_AndExplicitRetryResumes()
@@ -670,48 +684,68 @@ public class SessionThreadingLifetimeTests
     }
 
     [Fact]
-    public async Task TimedOutRegexFilter_CloseAndReopen_PreservesPausedTailState()
-    {
-        var reader = new MutableLogReaderService(new[]
+    public Task TimedOutRegexFilter_CloseAndReopen_PreservesPausedTailState()
+        => WpfTestHost.RunAsync(async () =>
         {
-            "initial match",
-            "ordinary line"
-        });
-        var tailService = new StubFileTailService();
-        RecentTabState recentState;
-        using (var originalTab = CreateTab(reader, tailService: tailService))
-        {
-            await originalTab.LoadAsync();
-            await originalTab.ApplyFilterAsync(
-                matchingLineNumbers: new[] { 1 },
-                statusText: "Filter active: 1 matching lines.",
-                filterRequest: new SearchRequest
+            var reader = new MutableLogReaderService(new[] { "initial match", "ordinary line" });
+            using var tailService = new StubFileTailService();
+            RecentTabState recentState;
+            using (var originalTab = CreateTab(reader, tailService: tailService))
+            {
+                try
                 {
-                    Query = @"(a+)+$",
-                    IsRegex = true,
-                    CaseSensitive = true,
-                    FilePaths = new List<string> { originalTab.FilePath },
-                    SourceMode = SearchRequestSourceMode.SnapshotAndTail
-                });
+                    await originalTab.LoadAsync();
+                    await originalTab.ApplyFilterAsync(
+                        matchingLineNumbers: new[] { 1 },
+                        statusText: "Filter active: 1 matching lines.",
+                        filterRequest: new SearchRequest
+                        {
+                            Query = @"(a+)+$",
+                            IsRegex = true,
+                            CaseSensitive = true,
+                            FilePaths = new List<string> { originalTab.FilePath },
+                            SourceMode = SearchRequestSourceMode.SnapshotAndTail
+                        });
 
-            reader.AppendLine(new string('a', 30) + "!");
-            tailService.RaiseLinesAppended(originalTab.FilePath);
-            await WaitForAsync(() => originalTab.StatusText == LogFilterSession.TailRegexTimeoutStatusText);
-            recentState = originalTab.CaptureRecentState();
-        }
+                    var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    originalTab.PropertyChanged += (_, e) =>
+                    {
+                        if (e.PropertyName == nameof(LogTabViewModel.StatusText) &&
+                            originalTab.StatusText == LogFilterSession.TailRegexTimeoutStatusText)
+                            paused.TrySetResult();
+                    };
+                    reader.AppendLine(new string('a', 30) + "!");
+                    tailService.RaiseLinesAppended(originalTab.FilePath);
+                    await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    recentState = originalTab.CaptureRecentState();
+                }
+                finally
+                {
+                    originalTab.Dispose();
+                    await WpfTestHost.DrainOwnedWorkAsync(originalTab.ActiveSession.ShutdownTask);
+                }
+            }
 
-        using var reopenedTab = CreateTab(reader, tailService: tailService);
-        await reopenedTab.LoadAsync();
-        await reopenedTab.RestoreRecentStateAsync(recentState);
+            using var reopenedTab = CreateTab(reader, tailService: tailService);
+            try
+            {
+                await reopenedTab.LoadAsync();
+                await reopenedTab.RestoreRecentStateAsync(recentState);
+                reader.AppendLine("aaaa");
+                tailService.RaiseLinesAppended(reopenedTab.FilePath);
+                await reopenedTab.ActiveSession.ResumeTailingWithCatchUpAsync(250).WaitAsync(TimeSpan.FromSeconds(5));
 
-        reader.AppendLine("aaaa");
-        tailService.RaiseLinesAppended(reopenedTab.FilePath);
-        await WaitForAsync(() => reopenedTab.TotalLines == 4);
-
-        Assert.True(reopenedTab.IsFilterActive);
-        Assert.Equal(1, reopenedTab.FilteredLineCount);
-        Assert.Equal(LogFilterSession.TailRegexTimeoutStatusText, reopenedTab.StatusText);
-    }
+                Assert.Equal(4, reopenedTab.TotalLines);
+                Assert.True(reopenedTab.IsFilterActive);
+                Assert.Equal(1, reopenedTab.FilteredLineCount);
+                Assert.Equal(LogFilterSession.TailRegexTimeoutStatusText, reopenedTab.StatusText);
+            }
+            finally
+            {
+                reopenedTab.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(reopenedTab.ActiveSession.ShutdownTask);
+            }
+        });
 
     [Fact]
     public async Task LoadAsync_AppendedLineDuringTailRegistrationIsCaughtUpOnce()
@@ -830,11 +864,15 @@ public class SessionThreadingLifetimeTests
 
         public bool ReturnExistingIndexOnUpdate { get; init; }
 
-        public int BuildIndexCallCount { get; private set; }
+        private int _buildIndexCallCount;
+        private int _updateIndexCallCount;
+        private volatile FileChangeHint _lastUpdateChangeHint;
 
-        public int UpdateIndexCallCount { get; private set; }
+        public int BuildIndexCallCount => Volatile.Read(ref _buildIndexCallCount);
 
-        public FileChangeHint LastUpdateChangeHint { get; private set; }
+        public int UpdateIndexCallCount => Volatile.Read(ref _updateIndexCallCount);
+
+        public FileChangeHint LastUpdateChangeHint => _lastUpdateChangeHint;
 
         public TaskCompletionSource<bool> UpdateStarted { get; private set; } = CreateSignal();
 
@@ -876,7 +914,7 @@ public class SessionThreadingLifetimeTests
 
         public Task<LineIndex> BuildIndexAsync(string filePath, FileEncoding encoding, CancellationToken ct = default)
         {
-            BuildIndexCallCount++;
+            Interlocked.Increment(ref _buildIndexCallCount);
             return Task.FromResult(CreateIndex(filePath));
         }
 
@@ -895,8 +933,8 @@ public class SessionThreadingLifetimeTests
             FileChangeHint changeHint,
             CancellationToken ct = default)
         {
-            UpdateIndexCallCount++;
-            LastUpdateChangeHint = changeHint;
+            _lastUpdateChangeHint = changeHint;
+            Interlocked.Increment(ref _updateIndexCallCount);
             var automaticReloadFailure = _nextAutomaticReloadFailure;
             if (automaticReloadFailure != null)
             {

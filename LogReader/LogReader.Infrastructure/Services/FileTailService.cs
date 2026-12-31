@@ -49,7 +49,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
             var normalizedInterval = Math.Max(100, pollingIntervalMs);
             if (_tailedFiles.TryGetValue(filePath, out var existing))
             {
-                existing.AddReference(normalizedInterval);
+                existing.AddReference(normalizedInterval, baseline);
                 return;
             }
 
@@ -121,8 +121,10 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
     {
         using var work = BaselineIoDiagnostics.Current?.StartWork("tailPollWorker");
         long lastSize = 0;
+        long catchUpBaseline = long.MaxValue;
         string? lastCreationTimeId = null;
         long? missingSinceTimestamp = null;
+        long? probeFailureSinceTimestamp = null;
         var missingPublished = false;
         var recoveryConfirmationPending = false;
         TailObservationCandidate? pendingCandidate = null;
@@ -130,14 +132,28 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
 
         void PublishMissingIfGraceElapsed()
         {
-            if (missingPublished || missingSinceTimestamp == null)
+            var unavailableSince = missingSinceTimestamp ?? probeFailureSinceTimestamp;
+            if (missingPublished || unavailableSince == null)
                 return;
 
-            if (Stopwatch.GetElapsedTime(missingSinceTimestamp.Value) < _missingGracePeriod)
+            if (Stopwatch.GetElapsedTime(unavailableSince.Value) < _missingGracePeriod)
                 return;
 
             missingPublished = true;
             RaiseFileAvailabilityChanged(state.FilePath, isAvailable: false);
+        }
+
+        bool Probe(out TailFileSnapshot snapshot)
+        {
+            if (TryProbeFile(state.FilePath, out snapshot))
+            {
+                probeFailureSinceTimestamp = null;
+                return true;
+            }
+
+            probeFailureSinceTimestamp ??= Stopwatch.GetTimestamp();
+            PublishMissingIfGraceElapsed();
+            return false;
         }
 
         void ClearPendingCandidate()
@@ -154,7 +170,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
                 var token = baseline.GenerationToken;
                 lastCreationTimeId = token.IsKnown ? $"{token.VolumeId:X16}:{token.FileId:X16}" : null;
             }
-            else if (TryProbeFile(state.FilePath, out var initialSnapshot))
+            else if (Probe(out var initialSnapshot))
             {
                 lastSize = initialSnapshot.Exists ? initialSnapshot.Length : 0;
                 lastCreationTimeId = initialSnapshot.Identity;
@@ -166,7 +182,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
             {
                 await state.WaitForNextPollAsync(ct);
 
-                if (!TryProbeFile(state.FilePath, out var snapshot))
+                if (!Probe(out var snapshot))
                 {
                     ClearPendingCandidate();
                     await Task.Delay(500, ct);
@@ -182,7 +198,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
 
                     // Preserve the existing short rollover grace probe before declaring a new generation.
                     await Task.Delay(500, ct);
-                    if (!TryProbeFile(state.FilePath, out snapshot))
+                    if (!Probe(out snapshot))
                     {
                         ClearPendingCandidate();
                         continue;
@@ -196,18 +212,16 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
                     }
                 }
 
-                if (missingSinceTimestamp != null)
+                if (missingPublished)
                 {
-                    missingSinceTimestamp = null;
-                    if (missingPublished)
-                    {
-                        missingPublished = false;
-                        recoveryConfirmationPending = true;
-                        RaiseFileAvailabilityChanged(state.FilePath, isAvailable: true);
-                    }
+                    missingPublished = false;
+                    recoveryConfirmationPending = missingSinceTimestamp != null;
+                    RaiseFileAvailabilityChanged(state.FilePath, isAvailable: true);
                 }
+                missingSinceTimestamp = null;
 
                 var currentSize = snapshot.Length;
+                catchUpBaseline = Math.Min(catchUpBaseline, state.TakeCatchUpBaseline());
                 var currentIdentity = snapshot.Identity;
                 TailObservationCandidate? candidate = null;
                 if (recoveryConfirmationPending)
@@ -230,7 +244,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
                         TailObservationKind.Truncated,
                         Identity: null);
                 }
-                else if (currentSize > lastSize)
+                else if (currentSize > lastSize || currentSize > catchUpBaseline)
                 {
                     candidate = new TailObservationCandidate(
                         TailObservationKind.Grew,
@@ -239,6 +253,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
 
                 if (candidate == null)
                 {
+                    catchUpBaseline = long.MaxValue;
                     ClearPendingCandidate();
                     if (lastCreationTimeId == null && currentIdentity != null)
                         lastCreationTimeId = currentIdentity;
@@ -257,9 +272,10 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
                     continue;
 
                 ClearPendingCandidate();
+                catchUpBaseline = long.MaxValue;
                 if (candidate.Value.Kind == TailObservationKind.Grew)
                 {
-                    RaiseLinesAppended(state.FilePath);
+                    RaiseLinesAppended(state.FilePath, currentSize);
                     lastSize = currentSize;
                     if (lastCreationTimeId == null && currentIdentity != null)
                         lastCreationTimeId = currentIdentity;
@@ -273,7 +289,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
                     TailObservationKind.RecreatedAfterMissing => FileChangeHint.RecreatedAfterMissing,
                     _ => FileChangeHint.UnspecifiedReplacement
                 };
-                RaiseFileRotated(state.FilePath, changeHint);
+                RaiseFileRotated(state.FilePath, changeHint, currentSize);
                 recoveryConfirmationPending = false;
                 lastSize = currentSize;
                 lastCreationTimeId = currentIdentity;
@@ -296,22 +312,24 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
         }
     }
 
-    private void RaiseLinesAppended(string filePath)
+    private void RaiseLinesAppended(string filePath, long observedLength)
         => RaiseObserverEvent(
             LinesAppended,
             new TailEventArgs
             {
-                FilePath = filePath
+                FilePath = filePath,
+                ObservedLength = observedLength
             },
             filePath);
 
-    private void RaiseFileRotated(string filePath, FileChangeHint changeHint)
+    private void RaiseFileRotated(string filePath, FileChangeHint changeHint, long observedLength)
         => RaiseObserverEvent(
             FileRotated,
             new FileRotatedEventArgs
             {
                 FilePath = filePath,
-                ChangeHint = changeHint
+                ChangeHint = changeHint,
+                ObservedLength = observedLength
             },
             filePath);
 
@@ -461,6 +479,7 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
         private readonly Dictionary<int, int> _pollingReferences = new();
         private readonly SemaphoreSlim _pollingChanged = new(0, 1);
         private int _pollingIntervalMs;
+        private long _catchUpBaseline = long.MaxValue;
 
         public string FilePath { get; init; } = string.Empty;
         public FileEncoding Encoding { get; init; }
@@ -477,8 +496,14 @@ public class FileTailService : IFileTailService, IFileTailBaselineService, IFile
         public CancellationTokenSource Cts { get; init; } = null!;
         public Task Task { get; set; } = Task.CompletedTask;
 
-        public void AddReference(int pollingIntervalMs)
+        public long TakeCatchUpBaseline() => Interlocked.Exchange(ref _catchUpBaseline, long.MaxValue);
+
+        public void AddReference(int pollingIntervalMs, FileTailBaseline? baseline)
         {
+            // A recovering reader can rejoin a shared monitor that already published its growth.
+            if (baseline is { } committed && committed.FileSize < Volatile.Read(ref _catchUpBaseline))
+                Interlocked.Exchange(ref _catchUpBaseline, committed.FileSize);
+
             _pollingReferences.TryGetValue(pollingIntervalMs, out var count);
             _pollingReferences[pollingIntervalMs] = count + 1;
             if (pollingIntervalMs < PollingIntervalMs)

@@ -403,68 +403,25 @@ internal sealed class TabWorkspaceService
         await Task.CompletedTask;
     }
 
-    internal IReadOnlyDictionary<string, RecentTabState> CaptureScopeTabStates(
-        string? scopeDashboardId,
-        bool preserveFilterSnapshots)
-    {
-        var capturedStates = new Dictionary<string, RecentTabState>(StringComparer.OrdinalIgnoreCase);
-        foreach (var tab in _host.Tabs.Where(tab => MatchesScope(tab, scopeDashboardId)))
-        {
-            capturedStates[tab.FilePath] = CloneRecentTabState(
-                tab.CaptureRecentState(),
-                preserveFilterSnapshots);
-        }
-
-        return capturedStates;
-    }
-
     internal Task FlushScopeTabsAsync(string? scopeDashboardId)
     {
-        foreach (var tab in _host.Tabs.Where(tab => MatchesScope(tab, scopeDashboardId)).ToList())
+        var tabs = _host.Tabs.Where(tab => MatchesScope(tab, scopeDashboardId)).ToArray();
+        foreach (var tab in tabs)
         {
             if (_host.SelectedTab == tab)
                 _host.SelectedTab = null;
 
-            CacheRecentTabState(tab);
             tab.Dispose();
             RemoveTabOrdering(tab);
             _host.Tabs.Remove(tab);
         }
 
         ClearRecentTabStateForScope(scopeDashboardId);
+        var drain = _fileSessionRegistry.DiscardScopeSessionsAsync(scopeDashboardId);
         if (_host.SelectedTab != null && !_host.Tabs.Contains(_host.SelectedTab))
             _host.SelectedTab = _host.GetFilteredTabsSnapshot().FirstOrDefault();
 
-        return Task.CompletedTask;
-    }
-
-    internal void SeedRecentTabStatesForScope(
-        string? scopeDashboardId,
-        IReadOnlyDictionary<string, RecentTabState> recentStates,
-        IEnumerable<string> allowedFilePaths)
-    {
-        ClearRecentTabStateForScope(scopeDashboardId);
-        if (recentStates.Count == 0)
-            return;
-
-        var allowedPaths = allowedFilePaths
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(Path.GetFullPath)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (allowedPaths.Count == 0)
-            return;
-
-        var capturedAtUtc = DateTime.UtcNow;
-        foreach (var (filePath, state) in recentStates)
-        {
-            var normalizedPath = Path.GetFullPath(filePath);
-            if (!allowedPaths.Contains(normalizedPath))
-                continue;
-
-            _recentClosedTabs[new RecentTabStateKey(normalizedPath, scopeDashboardId)] = new RecentTabStateEntry(
-                CloneRecentTabState(state, preserveFilterSnapshots: false),
-                capturedAtUtc);
-        }
+        return drain;
     }
 
     public void TogglePinTab(LogTabViewModel tab)
@@ -914,21 +871,6 @@ internal sealed class TabWorkspaceService
         _recentClosedTabs[key] = new RecentTabStateEntry(
             tab.CaptureRecentState(),
             DateTime.UtcNow);
-    }
-
-    private static RecentTabState CloneRecentTabState(RecentTabState state, bool preserveFilterSnapshots)
-    {
-        return new RecentTabState
-        {
-            RequestedEncoding = state.RequestedEncoding,
-            IsPinned = state.IsPinned,
-            ViewportStartLine = state.ViewportStartLine,
-            ByteAnchor = state.ByteAnchor,
-            NavigateToLineNumber = state.NavigateToLineNumber,
-            FilterSnapshot = preserveFilterSnapshots && state.FilterSnapshot != null
-                ? LogFilterSession.CloneSnapshot(state.FilterSnapshot)
-                : null
-        };
     }
 
     private RecentTabState? GetRecentTabState(string filePath, string? scopeDashboardId)

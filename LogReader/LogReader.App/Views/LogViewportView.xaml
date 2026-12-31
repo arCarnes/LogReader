@@ -368,7 +368,7 @@
                                         Margin="16,0,0,0"
                                         Visibility="{Binding IsAutomaticReloadPaused, Converter={StaticResource BoolToVis}}"/>
                                 <TextBlock x:Name="FileMissingWarningText"
-                                           Text="File missing — waiting for it to return"
+                                           Text="File unavailable — waiting for access"
                                            Margin="0,0,16,0"
                                            Foreground="{DynamicResource AppWarningTextBrush}"
                                            FontWeight="SemiBold"

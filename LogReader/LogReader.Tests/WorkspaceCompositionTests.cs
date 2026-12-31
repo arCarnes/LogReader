@@ -247,7 +247,7 @@ public sealed class WorkspaceCompositionTests
     }
 
     [Fact]
-    public async Task IndependentShells_ShareSessionsOnlyWithinTheirOwnGraph()
+    public async Task IndependentShells_IsolateSessionsByWorkspaceAndDashboard()
     {
         await WpfTestHost.RunAsync(async () =>
         {
@@ -264,7 +264,7 @@ public sealed class WorkspaceCompositionTests
                 var a = (await WithoutContext(() => first.CreateDashboardPlaceholderAsync(@"C:\logs\same.log", "A", default)))!.Tab;
                 var b = (await WithoutContext(() => first.CreateDashboardPlaceholderAsync(@"C:\logs\same.log", "B", default)))!.Tab;
                 var c = (await WithoutContext(() => second.CreateDashboardPlaceholderAsync(@"C:\logs\same.log", "A", default)))!.Tab;
-                Assert.Same(a.ActiveSession, b.ActiveSession);
+                Assert.NotSame(a.ActiveSession, b.ActiveSession);
                 Assert.NotSame(a.ActiveSession, c.ActiveSession);
                 Assert.NotSame(first.WorkspaceServices.Catalog, second.WorkspaceServices.Catalog);
                 Assert.NotSame(first.WorkspaceServices.Activation, second.WorkspaceServices.Activation);

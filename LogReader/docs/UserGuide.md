@@ -128,11 +128,11 @@ The selected file shows a window of log rows as soon as it can be read. The scro
 
 Search and filter scan the requested content when you run them. Opening, scrolling, and following the end use bounded reads.
 
-WeezTail expects log writers to append data, truncate the file, or replace it during rotation. A same-size edit inside existing content can escape the reader's change checks.
+WeezTail expects log writers to append data, truncate the file, or replace it during rotation. A same-size edit inside existing content can escape the reader's change checks. Use `Reload Dashboard` to read the file again from disk.
 
 You can switch dashboards during loading. The visible dashboard takes priority, and earlier work continues in a bounded background queue. A small spinner beside a dashboard name shows pending work. A background dashboard receives one gentle highlight fade when all its files finish and at least one is readable, even if other files failed. Completion keeps your current selection and row order. Windows animation preferences also apply to these cues.
 
-While a saved filter is being restored, the tab waits for the matching rows. Valid manual positions are retained, and auto-scroll follows the end. Unloading a dashboard clears its search, filter, and recent-tab state.
+While a saved filter is being restored, the tab waits for the matching rows. Valid manual positions are retained, and auto-scroll follows the end. `Unload Dashboard` closes its tabs, releases its file sessions, and clears its search, filter, and recent-tab state. `Reload Dashboard` refreshes the membership and opens the files again with fresh sessions. Other dashboards keep their own sessions.
 
 ### Search the Tree
 
@@ -175,7 +175,7 @@ Both menus use the same library across dashboards. Selecting an entry fills that
 
 The fully portable ZIP stores the library in `Data\saved-queries.json` beside the executable. MSI, AppData and shared installations use `%LOCALAPPDATA%\WeezTail\saved-queries.json`. Anyone with access to the file can read the plain text. Dashboard and settings exports exclude it.
 
-If you edit the library in two Windows sessions, the last successful save replaces the entire library.
+Each save replaces the entire library. If you edit it in two Windows sessions, one save can overwrite the other. Overlapping saves can also fail or save edits from the other session.
 
 ### Search
 

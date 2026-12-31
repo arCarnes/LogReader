@@ -7299,7 +7299,7 @@ public class MainViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task ReloadDashboardAsync_PreservesRecentScopeStateBeforeReopenWithoutFilterState()
+    public async Task ReloadDashboardAsync_DiscardsRecentScopeStateBeforeReopen()
     {
         var reader = new StubLogReaderService();
         var vm = CreateViewModel(logReader: reader);
@@ -7343,12 +7343,11 @@ public class MainViewModelTests : IDisposable
 
             var reopenedTab = FindScopedTab(vm, filePath, dashboard.Id);
             Assert.NotSame(originalTab, reopenedTab);
-            Assert.Equal(FileEncoding.Utf16, reopenedTab.Encoding);
-            Assert.Equal(FileEncoding.Utf16, reopenedTab.EffectiveEncoding);
-            Assert.True(reopenedTab.IsPinned);
+            Assert.Equal(FileEncoding.Auto, reopenedTab.Encoding);
+            Assert.False(reopenedTab.IsPinned);
             Assert.False(reopenedTab.IsFilterActive);
-            Assert.Equal(11, reopenedTab.VisibleLines.First().LineNumber);
-            Assert.Equal(42, reopenedTab.NavigateToLineNumber);
+            Assert.Equal(-1, reopenedTab.NavigateToLineNumber);
+            Assert.Equal(reopenedTab.MaxScrollPosition, reopenedTab.ViewportStartLine);
         }
         finally
         {

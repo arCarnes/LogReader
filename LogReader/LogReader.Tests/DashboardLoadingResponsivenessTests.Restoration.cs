@@ -69,10 +69,10 @@ public sealed partial class DashboardLoadingResponsivenessTests
             var index = replacement.ActiveSession.DebugLineIndex!;
             var expectedStart = anchor is { } offset
                 ? Enumerable.Range(0, index.LineCount).Single(line => index.LineOffsets[line] == offset)
-                : autoScroll ? replacement.MaxScrollPosition : savedStart;
+                : autoScroll || reload ? replacement.MaxScrollPosition : savedStart;
             Assert.Equal(expectedStart, replacement.ViewportStartLine);
             Assert.Equal(expectedStart, replacement.ScrollPosition);
-            Assert.Equal(navigateTarget, replacement.NavigateToLineNumber);
+            Assert.Equal(reload ? -1 : navigateTarget, replacement.NavigateToLineNumber);
             await vm.HandleDashboardGroupInvokedAsync(group).WaitAsync(TimeSpan.FromSeconds(5));
             await WaitForVisibleLinesAsync(replacement);
             Assert.Equal(expectedStart, replacement.ViewportStartLine);
