@@ -637,7 +637,7 @@ public sealed partial class ByteFileSessionTests
                     await WpfTestHost.DrainOwnedWorkAsync(panel.ShutdownTask);
                 }
                 await VerifyByteFiltersAsync(vm, sibling, tail, ct);
-                await VerifySharedByteSessionAsync(vm, tab, ct);
+                await VerifyIndependentByteSessionsAsync(vm, tab, ct);
                 await VerifyLiveByteSearchAsync(vm, tab, tail, ct);
                 await VerifyByteMonitorHandoffAsync(vm, tab, tail, ct);
                 Assert.Equal(0, reader.BuildIndexCallCount);
@@ -653,7 +653,7 @@ public sealed partial class ByteFileSessionTests
             }
         });
 
-    private static async Task VerifySharedByteSessionAsync(MainViewModel vm, LogTabViewModel dashboardTab, CancellationToken ct)
+    private static async Task VerifyIndependentByteSessionsAsync(MainViewModel vm, LogTabViewModel dashboardTab, CancellationToken ct)
     {
         vm.SelectedTab = dashboardTab;
         await WaitForStateAsync(dashboardTab, () => dashboardTab.ShowViewportContent, ct);
@@ -679,7 +679,7 @@ public sealed partial class ByteFileSessionTests
         await vm.OpenFilePathInScopeAsync(dashboardTab.FilePath, scopeDashboardId: null, ct: ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
         var adHoc = Assert.IsType<LogTabViewModel>(vm.SelectedTab);
         Assert.NotSame(dashboardTab, adHoc);
-        Assert.Same(dashboardTab.ActiveSession, adHoc.ActiveSession);
+        Assert.NotSame(dashboardTab.ActiveSession, adHoc.ActiveSession);
         await WaitForStateAsync(adHoc, () => adHoc.ShowViewportContent, ct);
         Assert.False(adHoc.HasCopyableSelection);
         Assert.True(adHoc.SelectByteRow(adHoc.VisibleLines[0], extend: false, toggle: false));

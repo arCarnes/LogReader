@@ -423,7 +423,7 @@ internal sealed class TabWorkspaceService
         }
 
         ClearRecentTabStateForScope(scopeDashboardId);
-        _fileSessionRegistry.DiscardScopeSessions(paths);
+        _fileSessionRegistry.DiscardScopeSessions(scopeDashboardId, paths);
         if (_host.SelectedTab != null && !_host.Tabs.Contains(_host.SelectedTab))
             _host.SelectedTab = _host.GetFilteredTabsSnapshot().FirstOrDefault();
 

@@ -60,8 +60,8 @@ internal sealed class FileSessionRegistry
         }
     }
 
-    public FileSessionLease Acquire(string filePath, FileEncoding requestedEncoding)
-        => Acquire(new FileSessionKey(filePath, requestedEncoding));
+    public FileSessionLease Acquire(string filePath, FileEncoding requestedEncoding, string? scopeDashboardId = null)
+        => Acquire(new FileSessionKey(filePath, requestedEncoding, scopeDashboardId));
 
     public FileSessionLease Acquire(FileSessionKey key)
     {
@@ -116,14 +116,14 @@ internal sealed class FileSessionRegistry
         }
     }
 
-    internal void DiscardScopeSessions(IReadOnlySet<string> paths)
+    internal void DiscardScopeSessions(string? scopeDashboardId, IReadOnlySet<string> paths)
     {
         var retired = new List<FileSession>();
         lock (_gate)
         {
             foreach (var (key, entry) in _entries.ToArray())
             {
-                if (!paths.Contains(key.FilePath))
+                if (key.ScopeDashboardId != (scopeDashboardId ?? string.Empty) || !paths.Contains(key.FilePath))
                     continue;
 
                 if (entry.RefCount > 0)

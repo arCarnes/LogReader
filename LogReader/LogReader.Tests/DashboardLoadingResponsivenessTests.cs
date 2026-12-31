@@ -520,16 +520,27 @@ public sealed partial class DashboardLoadingResponsivenessTests : IDisposable
             await using var fixture = await CreateAsync(sharedFile: true);
             var vm = fixture.ViewModel;
             var first = vm.HandleDashboardGroupInvokedAsync(vm.Groups[0]);
-            await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            var second = vm.HandleDashboardGroupInvokedAsync(vm.Groups[1]);
-            Assert.Equal(vm.Groups[1].Id, vm.ActiveDashboardId);
-            await vm.UnloadDashboardAsync(vm.Groups[0]).WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.False(fixture.Reader.BlockedBuildDisposed.Task.IsCompleted);
-            fixture.Reader.Release();
-            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(1, fixture.Reader.BuildCounts[fixture.LargePath]);
-            Assert.True(vm.SelectedTab!.IsIndexReady);
-            Assert.Single(vm.Tabs);
+            Task second = Task.CompletedTask;
+            try
+            {
+                await fixture.Reader.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var firstTab = Assert.Single(vm.Tabs);
+                second = vm.HandleDashboardGroupInvokedAsync(vm.Groups[1]);
+                var secondTab = await WaitForTabAsync(vm, tab => tab.ScopeDashboardId == vm.Groups[1].Id);
+                Assert.NotSame(firstTab.ActiveSession, secondTab.ActiveSession);
+                await vm.UnloadDashboardAsync(vm.Groups[0]).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Same(secondTab, Assert.Single(vm.Tabs));
+                Assert.False(secondTab.ActiveSession.IsShutdownOrDisposed);
+                fixture.Reader.Release();
+                await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(2, fixture.Reader.BuildCounts[fixture.LargePath]);
+                Assert.True(secondTab.IsIndexReady);
+            }
+            finally
+            {
+                fixture.Reader.Release();
+                await WpfTestHost.DrainOwnedWorkAsync(Task.WhenAll(first, second));
+            }
         });
     }
 

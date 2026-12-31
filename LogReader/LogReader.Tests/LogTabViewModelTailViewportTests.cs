@@ -449,7 +449,7 @@ public class LogTabViewModelTailViewportTests
     [InlineData(true, 60, true)]
     [InlineData(false, 60, true)]
     public async Task BackgroundDashboard_RotationThenAppend_ActivationReadsOnlyReplacementLines(
-        bool autoScroll, int replacementLineCount, bool sharedSession)
+        bool autoScroll, int replacementLineCount, bool withForeground)
     {
         await WpfTestHost.RunAsync(async () =>
         {
@@ -462,7 +462,7 @@ public class LogTabViewModelTailViewportTests
                 using var tab = new LogTabViewModel("background-rotation", @"C:\test\rotation.log", reader, tail,
                     detection, new AppSettings(), false, registry, FileEncoding.Utf8, "background",
                     TestUiDispatcher.Current);
-                using var foreground = sharedSession
+                using var foreground = withForeground
                     ? new LogTabViewModel("foreground-rotation", tab.FilePath, reader, tail,
                         detection, new AppSettings(), false, registry, FileEncoding.Utf8, "foreground",
                         TestUiDispatcher.Current)
@@ -471,7 +471,7 @@ public class LogTabViewModelTailViewportTests
                 if (foreground != null)
                 {
                     await foreground.LoadAsync();
-                    Assert.Same(tab.ActiveSession, foreground.ActiveSession);
+                    Assert.NotSame(tab.ActiveSession, foreground.ActiveSession);
                 }
                 tab.AutoScrollEnabled = autoScroll;
                 if (!autoScroll)
@@ -485,14 +485,22 @@ public class LogTabViewModelTailViewportTests
                 reader.ReplaceLines(Enumerable.Range(1, replacementLineCount).Select(i => $"Replacement {i}"));
                 tail.RaiseFileRotated(tab.FilePath);
                 await tab.ActiveSession.ResumeTailingWithCatchUpAsync(30000);
+                if (foreground != null)
+                    await foreground.ActiveSession.ResumeTailingWithCatchUpAsync(250);
                 reader.AppendLine($"Replacement {replacementLineCount + 1}");
                 tail.RaiseLinesAppended(tab.FilePath);
                 await tab.ActiveSession.ResumeTailingWithCatchUpAsync(30000);
 
                 Assert.Equal(replacementLineCount + 1, tab.TotalLines);
                 Assert.Equal(viewportBefore, tab.VisibleLines.ToArray());
-                if (!sharedSession)
+                if (foreground == null)
                     Assert.Equal(readsBefore, reader.ReadLinesRequests.Count);
+                else
+                {
+                    await foreground.ActiveSession.ResumeTailingWithCatchUpAsync(250);
+                    Assert.Equal(replacementLineCount + 1, foreground.TotalLines);
+                    Assert.Equal($"Replacement {replacementLineCount + 1}", foreground.VisibleLines.Last().Text);
+                }
 
                 var activated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 tab.VisibleLines.CollectionChanged += (_, _) => activated.TrySetResult();
@@ -512,6 +520,7 @@ public class LogTabViewModelTailViewportTests
             finally
             {
                 registry.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(registry.ShutdownTask);
             }
         });
     }

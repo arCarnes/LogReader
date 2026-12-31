@@ -161,7 +161,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
             new EncodingOptionItem { Value = FileEncoding.Ansi, Label = "ANSI" }
         };
 
-        _sessionLease = _sessionRegistry.Acquire(FilePath, initialEncoding);
+        _sessionLease = _sessionRegistry.Acquire(FilePath, initialEncoding, ScopeDashboardId);
         _session = _sessionLease.Session;
         AttachToSession(_session, skipInitialEncodingResolution, raiseSessionSnapshot: true);
     }
@@ -1514,7 +1514,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         }
         DetachFromSession(previousSession);
 
-        _sessionLease = _sessionRegistry.Acquire(FilePath, requestedEncoding);
+        _sessionLease = _sessionRegistry.Acquire(FilePath, requestedEncoding, ScopeDashboardId);
         _session = _sessionLease.Session;
         if (pendingAutoEncodingDecision is { } pendingDecision)
             _session.SeedPendingEncodingDisplay(pendingDecision);

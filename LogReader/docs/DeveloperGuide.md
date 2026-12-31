@@ -143,7 +143,7 @@ Parallel test execution note:
 
 ## Dashboard loading
 
-Dashboard loads publish stable tab placeholders while shared file sessions open and verify a captured extent. The selected tab reads a viewport of at most 1 MiB plus encoding and continuity probes. Each session retains at most 1 MiB of raw pages, with an 8 MiB cache ceiling across the registry. Selected tabs can navigate as soon as the source is readable. The scrollbar maps to byte positions and wheel input steps across row boundaries. An explicit physical-line lookup may count forward on demand.
+Dashboard loads publish stable tab placeholders while dashboard-scoped file sessions open and verify a captured extent. The selected tab reads a viewport of at most 1 MiB plus encoding and continuity probes. Each session retains at most 1 MiB of raw pages, with an 8 MiB cache ceiling across the registry. Selected tabs can navigate as soon as the source is readable. The scrollbar maps to byte positions and wheel input steps across row boundaries. An explicit physical-line lookup may count forward on demand.
 
 The shared session scheduler prioritizes visible window requests and foreground opens. Dashboard admission allows at most 24 operations globally, four per UNC host and share, two per local root and one for unknown paths. Background work can admit one item at a time. Each multi-file search/filter batch uses the same topology bounds with a global cap of 32. Mapped drives use their reported path topology. Work holds admission until the underlying file operation completes, including when its caller cancels a blocked OS operation.
 
@@ -390,7 +390,7 @@ Encoding notes:
 - `EncodingHelper` maps `FileEncoding` to .NET encodings.
 - ANSI uses Windows-1252 via `CodePagesEncodingProvider`.
 - `LogTabViewModel` currently exposes `Auto`, `UTF-8`, `UTF-16`, `UTF-16 BE`, and `ANSI` in the toolbar, while auto-detection can still resolve BOM-backed UTF-8.
-- `FileSessionKey` normalizes `filePath + requestedEncoding`, so `Auto` and manual `UTF-8` intentionally do not share a session.
+- `FileSessionKey` combines the dashboard ID, normalized path and requested encoding. Ad hoc tabs use an empty dashboard ID.
 - Changing a tab's encoding rebinds that tab to a different `FileSession` when the session key changes.
 
 Search and filter notes:
@@ -443,8 +443,8 @@ Settings notes:
 ### FileSession / FileSessionRegistry
 
 - `TabWorkspaceService` owns the workspace-wide `FileSessionRegistry`.
-- `FileSessionRegistry` keys sessions by normalized file path plus requested encoding and hands tabs `FileSessionLease` instances.
-- `FileSession` owns the shared readable snapshot, encoding, byte pages, load state, generation changes and tail coordination.
+- `FileSessionRegistry` hands tabs `FileSessionLease` instances. Each dashboard has its own sessions, even for files open in another dashboard. The tail service shares polling by path.
+- `FileSession` owns the readable snapshot, encoding, byte pages, load state, generation changes and tail coordination.
 - `LogTabViewModel` keeps tab-local state: viewport, filter session, navigation, pinning, visibility timestamps, and local status text.
 - Released `FileSession` instances now stay warm briefly for same-key reopen and are swept during lifecycle maintenance.
 - `TabWorkspaceService` also keeps a short-lived in-memory reopen cache per `scope + filePath` so recent same-scope closes can restore requested encoding, pin state, viewport, and filter state without touching durable storage.

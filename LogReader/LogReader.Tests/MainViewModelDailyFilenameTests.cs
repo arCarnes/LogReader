@@ -709,10 +709,6 @@ public sealed class MainViewModelDailyFilenameTests
             File.WriteAllText(next, "first\npart");
             workspace.AdvanceDate();
             await vm.DrainDailyFilenameRefreshAsync().WaitAsync(WaitLimit);
-            if (shared)
-                await vm.OpenFilePathInScopeAsync(next, vm.Groups.Single(item => item != group).Id,
-                    activateTab: false).WaitAsync(WaitLimit);
-
             var old = vm.FindTabInScope(next, group.Id)!;
             var session = old.ActiveSession;
             var paused = NewSignal();
@@ -726,6 +722,17 @@ public sealed class MainViewModelDailyFilenameTests
             Assert.Equal("10 bytes", Assert.Single(group.MemberFiles).FileSizeText);
             Assert.Equal("part", old.VisibleLines.Last().Text);
 
+            LogTabViewModel? other = null;
+            if (shared)
+            {
+                var otherId = vm.Groups.Single(item => item != group).Id;
+                await vm.OpenFilePathInScopeAsync(next, otherId, activateTab: false).WaitAsync(WaitLimit);
+                other = Assert.IsType<LogTabViewModel>(vm.FindTabInScope(next, otherId));
+                Assert.NotSame(session, other.ActiveSession);
+                Assert.False(other.IsAutomaticReloadPaused);
+                Assert.Equal(20, other.FileSizeBytes);
+            }
+
             if (unload)
             {
                 await vm.UnloadDashboardAsync(group).WaitAsync(WaitLimit);
@@ -737,7 +744,9 @@ public sealed class MainViewModelDailyFilenameTests
             await vm.DrainDashboardMemberRefreshAsync().WaitAsync(WaitLimit);
             var tab = vm.FindTabInScope(next, group.Id)!;
             Assert.NotSame(old, tab);
-            Assert.Equal(shared, ReferenceEquals(session, tab.ActiveSession));
+            Assert.NotSame(session, tab.ActiveSession);
+            if (other != null)
+                Assert.NotSame(other.ActiveSession, tab.ActiveSession);
             Assert.False(tab.IsAutomaticReloadPaused);
             Assert.Equal(DashboardLoadPhase.Ready, group.LoadProgress.Phase);
             Assert.Equal(20, tab.FileSizeBytes);
@@ -750,9 +759,14 @@ public sealed class MainViewModelDailyFilenameTests
                 if (tab.FileSizeBytes == 27 && tab.ShowViewportContent)
                     advanced.TrySetResult();
             };
+            var otherAdvanced = NewSignal();
+            if (other != null)
+                other.PropertyChanged += (_, _) => { if (other.FileSizeBytes == 27) otherAdvanced.TrySetResult(); };
             File.AppendAllText(next, "fourth\n");
             tail.RaiseLinesAppended(next);
             await advanced.Task.WaitAsync(WaitLimit);
+            if (other != null)
+                await otherAdvanced.Task.WaitAsync(WaitLimit);
             Assert.Equal("fourth", tab.VisibleLines.Last().Text);
             Assert.All(vm.Tabs, item => Assert.Equal(27, item.FileSizeBytes));
         });
