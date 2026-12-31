@@ -680,6 +680,61 @@ public sealed class MainViewModelDailyFilenameTests
         });
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ReopenDashboard_ReadsSameLengthEditWithoutReplacingOtherDashboardSession(bool unload)
+        => WpfTestHost.RunAsync(async ct =>
+        {
+            await using var workspace = new DailyWorkspace();
+            var file = Follow(workspace.WriteLog("file.20261202.log"));
+            var prefix = new string('a', 80) + "\n";
+            var suffix = "\n" + new string('z', 80) + "\n";
+            await File.WriteAllTextAsync(file.FilePath, prefix + "old" + suffix, ct);
+            var files = new StubLogFileRepository();
+            await files.AddAsync(file);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("First", file));
+            await groups.AddAsync(Dashboard("Other", file));
+            var vm = workspace.Create(files, groups, useByteNavigation: true);
+            await vm.InitializeAsync().WaitAsync(WaitLimit, ct);
+            var first = vm.Groups.Single(group => group.Name == "First");
+            var other = vm.Groups.Single(group => group.Name == "Other");
+            await vm.HandleDashboardGroupInvokedAsync(other).WaitAsync(WaitLimit, ct);
+            var otherTab = Assert.IsType<LogTabViewModel>(vm.SelectedTab);
+            var otherSession = otherTab.ActiveSession;
+            await vm.HandleDashboardGroupInvokedAsync(first).WaitAsync(WaitLimit, ct);
+            var original = Assert.IsType<LogTabViewModel>(vm.SelectedTab);
+            await ByteFileSessionTests.WaitForStateAsync(original, () => original.ShowViewportContent, ct);
+            Assert.Equal("old", original.VisibleLines[1].Text);
+            var originalSession = original.ActiveSession;
+
+            await using (var stream = new FileStream(file.FilePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+            {
+                stream.Position = prefix.Length;
+                await stream.WriteAsync("new"u8.ToArray(), ct);
+            }
+
+            if (unload)
+            {
+                await vm.UnloadDashboardAsync(first).WaitAsync(WaitLimit, ct);
+                Assert.True(originalSession.ShutdownTask.IsCompletedSuccessfully);
+                Assert.Null(originalSession.ReadableSnapshot);
+                await vm.HandleDashboardGroupInvokedAsync(first).WaitAsync(WaitLimit, ct);
+            }
+            else
+                await vm.ReloadDashboardAsync(first).WaitAsync(WaitLimit, ct);
+
+            var replacement = Assert.IsType<LogTabViewModel>(vm.SelectedTab);
+            await ByteFileSessionTests.WaitForStateAsync(replacement, () => replacement.ShowViewportContent, ct);
+            Assert.NotSame(originalSession, replacement.ActiveSession);
+            Assert.True(originalSession.IsShutdownOrDisposed);
+            Assert.Equal("new", replacement.VisibleLines[1].Text);
+            Assert.Same(otherTab, vm.FindTabInScope(file.FilePath, other.Id));
+            Assert.Same(otherSession, otherTab.ActiveSession);
+            Assert.False(otherSession.IsShutdownOrDisposed);
+        });
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]

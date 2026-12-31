@@ -406,12 +406,6 @@ internal sealed class TabWorkspaceService
     internal Task FlushScopeTabsAsync(string? scopeDashboardId)
     {
         var tabs = _host.Tabs.Where(tab => MatchesScope(tab, scopeDashboardId)).ToArray();
-        var paths = _recentClosedTabs.Keys
-            .Where(key => string.Equals(key.ScopeDashboardId, scopeDashboardId ?? string.Empty, StringComparison.Ordinal))
-            .Select(key => key.FilePath)
-            .Concat(tabs.Select(tab => tab.FilePath))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
         foreach (var tab in tabs)
         {
             if (_host.SelectedTab == tab)
@@ -423,11 +417,11 @@ internal sealed class TabWorkspaceService
         }
 
         ClearRecentTabStateForScope(scopeDashboardId);
-        _fileSessionRegistry.DiscardScopeSessions(scopeDashboardId, paths);
+        var drain = _fileSessionRegistry.DiscardScopeSessionsAsync(scopeDashboardId);
         if (_host.SelectedTab != null && !_host.Tabs.Contains(_host.SelectedTab))
             _host.SelectedTab = _host.GetFilteredTabsSnapshot().FirstOrDefault();
 
-        return Task.CompletedTask;
+        return drain;
     }
 
     public void TogglePinTab(LogTabViewModel tab)

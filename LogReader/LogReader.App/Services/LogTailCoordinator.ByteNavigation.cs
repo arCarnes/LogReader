@@ -6,13 +6,13 @@ internal sealed partial class LogTailCoordinator
 {
     private ByteSnapshotAdvance? _pendingByteNotification;
 
-    private async Task ResumeByteTailAsync(int pollingIntervalMs, bool reopen)
+    private async Task ResumeByteTailAsync(int pollingIntervalMs)
     {
         try
         {
             StopTailRequest();
             await StartTailRequestAsync(pollingIntervalMs).ConfigureAwait(false);
-            await UpdateByteTailAsync(FileChangeHint.None, _recoveryLifetime.Token, reopen).ConfigureAwait(false);
+            await UpdateByteTailAsync(FileChangeHint.None, _recoveryLifetime.Token).ConfigureAwait(false);
             await PublishSuspendedStateAsync(false).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
@@ -23,9 +23,9 @@ internal sealed partial class LogTailCoordinator
         }
     }
 
-    private async Task UpdateByteTailAsync(FileChangeHint hint, CancellationToken ct, bool reopen = false)
+    private async Task UpdateByteTailAsync(FileChangeHint hint, CancellationToken ct)
     {
-        RecordCommittedByteUpdate(await _owner.AdvanceByteSourceAsync(hint, ct, reopen).ConfigureAwait(false));
+        RecordCommittedByteUpdate(await _owner.AdvanceByteSourceAsync(hint, ct).ConfigureAwait(false));
         await NotifyPendingByteTailAsync(ct).ConfigureAwait(false);
     }
 

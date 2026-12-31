@@ -446,7 +446,7 @@ Settings notes:
 - `FileSessionRegistry` hands tabs `FileSessionLease` instances. Each dashboard has its own sessions, even for files open in another dashboard. The tail service shares polling by path.
 - `FileSession` owns the readable snapshot, encoding, byte pages, load state, generation changes and tail coordination.
 - `LogTabViewModel` keeps tab-local state: viewport, filter session, navigation, pinning, visibility timestamps, and local status text.
-- Released `FileSession` instances now stay warm briefly for same-key reopen and are swept during lifecycle maintenance.
+- Closing a tab keeps its session warm for up to two minutes. Unloading a dashboard retires all its sessions, including warm ones, and waits for disposal. Reload prepares the new membership before unloading and opens fresh sessions after disposal.
 - `TabWorkspaceService` also keeps a short-lived in-memory reopen cache per `scope + filePath` so recent same-scope closes can restore requested encoding, pin state, viewport, and filter state without touching durable storage.
 
 ## Persistence and Storage

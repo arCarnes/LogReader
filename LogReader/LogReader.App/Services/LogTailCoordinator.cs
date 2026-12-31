@@ -155,26 +155,7 @@ internal sealed partial class LogTailCoordinator : IDisposable
         }
     }
 
-    internal async Task RefreshForOpenAsync(int pollingIntervalMs)
-    {
-        await _tailUpdateGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            if (!_owner.IsAutomaticReloadPaused)
-            {
-                await ResumeTailingWithCatchUpCoreAsync(pollingIntervalMs, refresh: true).ConfigureAwait(false);
-                return;
-            }
-        }
-        finally
-        {
-            _tailUpdateGate.Release();
-        }
-
-        await RetryAutomaticTailingAsync().ConfigureAwait(false);
-    }
-
-    private async Task ResumeTailingWithCatchUpCoreAsync(int pollingIntervalMs, bool refresh = false)
+    private async Task ResumeTailingWithCatchUpCoreAsync(int pollingIntervalMs)
     {
         if (_owner.IsShutdownOrDisposed || _owner.IsAutomaticReloadPaused)
         {
@@ -197,12 +178,12 @@ internal sealed partial class LogTailCoordinator : IDisposable
         pollingIntervalMs = Math.Max(100, _owner.GetClientTailPollingIntervalMs() ?? pollingIntervalMs);
         var wasSuspended = _owner.IsSuspended;
         var needsRestart = wasSuspended || !IsTailRequestActive;
-        if (!refresh && !needsRestart && _tailPollingIntervalMs == pollingIntervalMs)
+        if (!needsRestart && _tailPollingIntervalMs == pollingIntervalMs)
             return;
 
         if (_owner.UsesByteNavigation)
         {
-            await ResumeByteTailAsync(pollingIntervalMs, refresh).ConfigureAwait(false);
+            await ResumeByteTailAsync(pollingIntervalMs).ConfigureAwait(false);
             return;
         }
 

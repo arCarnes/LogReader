@@ -564,6 +564,38 @@ public class FileSessionRegistryTests
         }
     });
 
+    [Fact]
+    public Task DiscardScope_RetiresWarmSessionsAndIgnoresLateLeaseReleases()
+        => WpfTestHost.RunAsync(async () =>
+        {
+            var registry = CreateRegistry();
+            try
+            {
+                const string path = @"C:\test\shared.log";
+                using var old = registry.Acquire(path, FileEncoding.Utf8, "A");
+                using var warm = registry.Acquire(@"C:\test\closed.log", FileEncoding.Auto, "A");
+                using var other = registry.Acquire(path, FileEncoding.Utf8, "B");
+                warm.Dispose();
+
+                await registry.DiscardScopeSessionsAsync("A").WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(old.Session.IsShutdownOrDisposed);
+                Assert.True(warm.Session.IsShutdownOrDisposed);
+                Assert.False(other.Session.IsShutdownOrDisposed);
+                Assert.Equal(0, registry.RetainedSessionCount);
+
+                using var replacement = registry.Acquire(path, FileEncoding.Utf8, "A");
+                old.Dispose();
+                Assert.NotSame(old.Session, replacement.Session);
+                Assert.Equal(2, registry.ActiveSessionCount);
+                Assert.False(replacement.Session.IsShutdownOrDisposed);
+            }
+            finally
+            {
+                registry.Dispose();
+                await WpfTestHost.DrainOwnedWorkAsync(registry.ShutdownTask);
+            }
+        });
+
     private static FileSessionRegistry CreateRegistry()
         => new(new StubLogReaderService(), new StubFileTailService(), new StubEncodingDetectionService());
 

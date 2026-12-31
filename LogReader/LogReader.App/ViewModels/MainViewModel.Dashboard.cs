@@ -332,13 +332,14 @@ public partial class MainViewModel
         if (previousDashboardScopeIds.Count == 0)
             return;
 
+        var drains = new List<Task>();
         BeginTabCollectionNotificationSuppression();
         try
         {
             foreach (var dashboardId in previousDashboardScopeIds)
             {
                 var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
-                await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
+                drains.Add(_tabWorkspace.FlushScopeTabsAsync(dashboardId));
                 SearchPanel.ResetScopeState(scopeKey);
                 FilterPanel.ResetScopeState(scopeKey);
             }
@@ -347,7 +348,8 @@ public partial class MainViewModel
         }
         finally
         {
-            await EndTabCollectionNotificationSuppressionAsync();
+            drains.Add(EndTabCollectionNotificationSuppressionAsync());
+            await Task.WhenAll(drains);
         }
     }
 
@@ -907,10 +909,11 @@ public partial class MainViewModel
     {
         var dashboardId = group.Id;
         var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
+        var drain = Task.CompletedTask;
         BeginTabCollectionNotificationSuppression();
         try
         {
-            await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
+            drain = _tabWorkspace.FlushScopeTabsAsync(dashboardId);
             group.SetLoadProgress(new DashboardLoadProgress(group.LoadProgress.Revision, DashboardLoadPhase.Idle, 0, 0, 0, 0));
             if (ActiveDashboardId == dashboardId)
                 ClearDashboardMemberBatchSelection();
@@ -920,7 +923,7 @@ public partial class MainViewModel
         }
         finally
         {
-            await EndTabCollectionNotificationSuppressionAsync();
+            await Task.WhenAll(EndTabCollectionNotificationSuppressionAsync(), drain);
         }
 
         if (leaveScope && ActiveDashboardId == dashboardId)
