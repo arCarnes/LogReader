@@ -35,6 +35,8 @@ public class SavedQueryTests
 
             Assert.True(view.SearchSavedButton.ActualWidth > 0);
             Assert.True(view.FilterSavedButton.ActualWidth > 0);
+            Assert.True(view.SearchSavedButton.Padding.Left > view.SearchSavedButton.Padding.Right);
+            Assert.Equal(view.SearchSavedButton.Padding, view.FilterSavedButton.Padding);
             Assert.True(view.SearchBox.ActualWidth > 0);
             Assert.True(view.FilterQueryBox.ActualWidth > 0);
             SavedQuery[] entries = [new("error|timeout", "Errors"), new("warning")];
@@ -69,10 +71,14 @@ public class SavedQueryTests
     public Task Manage_PreservesDraftsAndFlagsDuplicateText()
         => WpfTestHost.RunAsync(async () =>
         {
-            var repository = new JsonSavedQueryRepository(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "queries.json"));
-            var editor = new SavedQueriesWindow(repository, [new("one"), new("two")], null);
+            var root = Directory.CreateTempSubdirectory("WeezTail-queries-");
+            var path = Path.Combine(root.FullName, "queries.json");
+            var repository = new JsonSavedQueryRepository(path);
+            SavedQuery[] entries = [new("one"), new("two")];
+            var editor = new SavedQueriesWindow(repository, entries, null);
             try
             {
+                await repository.SaveAsync(entries);
                 editor.NameBox.Text = "First";
                 editor.QueryBox.Text = "  changed  ";
                 editor.Entries.SelectedIndex = 1;
@@ -86,13 +92,23 @@ public class SavedQueryTests
                 editor.Entries.SelectedIndex = 1;
                 Assert.Equal("Second", editor.NameBox.Text);
                 Assert.Equal("  changed  ", editor.QueryBox.Text);
-                editor.DeleteSelected();
+                using (File.Create(path + ".tmp"))
+                {
+                    await editor.DeleteSelectedAsync();
+                    Assert.Contains("Could not save", editor.ErrorText.Text);
+                    Assert.Equal(1, editor.Entries.SelectedIndex);
+                    Assert.Equal(entries, await repository.LoadAsync());
+                }
+                await editor.DeleteSelectedAsync();
+                Assert.Equal(entries[0], Assert.Single(await repository.LoadAsync()));
                 Assert.Equal("First", editor.NameBox.Text);
+                Assert.Equal("  changed  ", editor.QueryBox.Text);
                 Assert.False(Assert.IsType<SavedQueriesWindow.Draft>(editor.Entries.SelectedItem).HasConflict);
             }
             finally
             {
                 editor.Close();
+                root.Delete(recursive: true);
             }
         });
 
@@ -120,6 +136,18 @@ public class SavedQueryTests
                     editor.NameBox.Text = "Database";
                     return editor.SaveAsync();
                 });
+                foreach (var button in new[] { view.SearchSavedButton, view.FilterSavedButton })
+                {
+                    await view.ShowSavedMenuAsync(button);
+                    var openMenu = Assert.IsType<ContextMenu>(button.ContextMenu);
+                    Assert.True(openMenu.IsOpen);
+                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    openMenu.Closed += (_, _) => closed.TrySetResult();
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.False(openMenu.IsOpen);
+                    Assert.Null(button.ContextMenu);
+                }
                 await view.ShowSavedMenuAsync(view.FilterSavedButton);
                 var menu = view.FilterSavedButton.ContextMenu;
                 Assert.True(menu.IsOpen);
@@ -155,11 +183,13 @@ public class SavedQueryTests
                 Assert.Equal("timeout", vm.SearchPanel.Query);
                 Assert.Equal("timeout", vm.FilterPanel.Query);
                 await ExerciseDraftsAsync(view, repository, root);
-                await EditAsync(view, view.FilterSavedButton, 4, editor =>
+                await EditAsync(view, view.FilterSavedButton, 4, async editor =>
                 {
-                    editor.DeleteSelected();
+                    await editor.DeleteSelectedAsync();
                     Assert.Empty(editor.Entries.Items);
-                    return editor.SaveAsync();
+                    Assert.False(editor.SaveButton.IsEnabled);
+                    Assert.Empty(await repository.LoadAsync());
+                    editor.Close();
                 });
                 Assert.Empty(await repository.LoadAsync());
                 await view.ShowSavedMenuAsync(view.SearchSavedButton);
@@ -202,7 +232,6 @@ public class SavedQueryTests
         {
             editor.NameBox.Text = "Canceled";
             editor.Entries.SelectedIndex = 1;
-            editor.DeleteSelected();
             editor.Close();
             return Task.CompletedTask;
         });
@@ -224,12 +253,14 @@ public class SavedQueryTests
         });
         Assert.Equal(new[] { renamed with { Name = "First" }, other with { Text = "  second  " } },
             await repository.LoadAsync());
-        await EditAsync(view, view.FilterSavedButton, 5, editor =>
+        await EditAsync(view, view.FilterSavedButton, 5, async editor =>
         {
-            editor.Entries.SelectedIndex = 1;
-            editor.DeleteSelected();
             editor.NameBox.Text = "Updated";
-            return editor.SaveAsync();
+            editor.Entries.SelectedIndex = 1;
+            await editor.DeleteSelectedAsync();
+            Assert.Equal(renamed with { Name = "First" }, Assert.Single(await repository.LoadAsync()));
+            Assert.Equal("Updated", editor.NameBox.Text);
+            await editor.SaveAsync();
         });
         Assert.Equal(renamed with { Name = "Updated" }, Assert.Single(await repository.LoadAsync()));
     }

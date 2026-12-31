@@ -135,8 +135,8 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Button x:Name="SearchSavedButton" Grid.Column="1" Content="Saved ▾" Margin="4,0,0,0"
-                                AutomationProperties.Name="Saved queries for Search" Click="SavedQueries_Click"/>
+                        <Button x:Name="SearchSavedButton" Grid.Column="1" Content="Saved ▾" Padding="8,2,4,2" Margin="4,0,0,0"
+                                AutomationProperties.Name="Saved queries for Search" PreviewMouseLeftButtonDown="SavedQueries_PreviewMouseLeftButtonDown" Click="SavedQueries_Click"/>
                         <Border CornerRadius="6" Background="{DynamicResource AppElevatedSurfaceBrush}" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
                             <Border.Style>
                                 <Style TargetType="Border">
@@ -271,8 +271,8 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <Button x:Name="FilterSavedButton" Grid.Column="1" Content="Saved ▾" Margin="4,0,0,0"
-                                    AutomationProperties.Name="Saved queries for Filter" Click="SavedQueries_Click"/>
+                            <Button x:Name="FilterSavedButton" Grid.Column="1" Content="Saved ▾" Padding="8,2,4,2" Margin="4,0,0,0"
+                                    AutomationProperties.Name="Saved queries for Filter" PreviewMouseLeftButtonDown="SavedQueries_PreviewMouseLeftButtonDown" Click="SavedQueries_Click"/>
                             <Border CornerRadius="6" Background="{DynamicResource AppElevatedSurfaceBrush}" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
                                 <Border.Style>
                                     <Style TargetType="Border">

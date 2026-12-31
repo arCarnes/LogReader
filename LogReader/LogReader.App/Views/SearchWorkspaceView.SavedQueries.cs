@@ -4,6 +4,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using LogReader.Core;
 using LogReader.Infrastructure.Repositories;
 
@@ -11,12 +12,27 @@ public partial class SearchWorkspaceView
 {
     private readonly JsonSavedQueryRepository _savedQueries;
     private bool _openingSavedMenu;
+    private int? _dismissedAt;
+
+    private void SavedQueries_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        // WPF dismisses the captured menu before routing the same press to its button.
+        if (_dismissedAt == e.Timestamp)
+            e.Handled = true;
+        _dismissedAt = null;
+    }
 
     private async void SavedQueries_Click(object sender, RoutedEventArgs e)
         => await ShowSavedMenuAsync((Button)sender);
 
     internal async Task ShowSavedMenuAsync(Button button)
     {
+        if (button.ContextMenu is { IsOpen: true } openMenu)
+        {
+            openMenu.IsOpen = false;
+            return;
+        }
+
         if (_openingSavedMenu)
             return;
 
@@ -29,7 +45,16 @@ public partial class SearchWorkspaceView
 
             var menu = CreateSavedMenu(button, entries);
             button.ContextMenu = menu;
-            menu.Closed += (_, _) => button.ContextMenu = null;
+            menu.AddHandler(Mouse.PreviewMouseDownOutsideCapturedElementEvent, new MouseButtonEventHandler((_, e) =>
+            {
+                if (e.ChangedButton == MouseButton.Left && button.InputHitTest(e.GetPosition(button)) != null)
+                    _dismissedAt = e.Timestamp;
+            }));
+            menu.Closed += (_, _) =>
+            {
+                if (button.ContextMenu == menu)
+                    button.ContextMenu = null;
+            };
             menu.IsOpen = true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InstallConfigurationException)
