@@ -167,9 +167,9 @@ Shortcuts:
 
 ### Saved queries
 
-Use `Saved` beside either query box to save the current text with an optional name. Saving the same text again offers to rename the existing entry.
+Use `Saved` beside either query box to save the current text with an optional name. Saving the same text again offers to rename the existing entry. Click `Saved` again to close its menu.
 
-In `Manage saved queries…`, you can switch entries while editing. `Save` applies all edits and deletions together. `Cancel` discards them.
+In `Manage saved queries…`, you can switch entries while editing. `Delete` removes the selected query as soon as you confirm. `Save` applies edits to the remaining queries. `Cancel` discards unsaved edits and keeps confirmed deletions.
 
 Both menus use the same library across dashboards. Selecting an entry fills that box only. Review the current options, including `Regex` and `Case`, then press `Enter` to search or apply the filter.
 

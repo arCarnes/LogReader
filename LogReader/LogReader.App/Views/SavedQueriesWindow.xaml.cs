@@ -26,8 +26,9 @@ public partial class SavedQueriesWindow : Window
 
         if (_managing)
         {
-            Notice.Text = "Save applies all edits and deletions. Cancel discards them.";
+            Notice.Text = "Delete removes a query immediately after confirmation. Save applies edits. Cancel discards unsaved edits.";
             Entries.SelectedIndex = 0;
+            SaveButton.IsEnabled = _drafts.Count > 0;
             QueryBox.TextChanged += (_, _) =>
             {
                 if (Entries.SelectedItem is Draft selected && selected.Text != QueryBox.Text)
@@ -117,7 +118,7 @@ public partial class SavedQueriesWindow : Window
                 return;
             }
 
-            await PersistAsync(_drafts.Select(draft => draft.ToQuery()).ToArray());
+            await PersistAsync(_drafts.Select(draft => draft.ToQuery()).ToArray(), closeAfterSave: true);
             return;
         }
 
@@ -143,7 +144,7 @@ public partial class SavedQueriesWindow : Window
         else
             changes[_drafts.IndexOf(existing)] = updated;
 
-        await PersistAsync(changes.ToArray());
+        await PersistAsync(changes.ToArray(), closeAfterSave: true);
     }
 
     private static SavedQuery CreateQuery(string text, string name)
@@ -152,21 +153,27 @@ public partial class SavedQueriesWindow : Window
         return new SavedQuery(text, trimmed.Length == 0 ? null : trimmed);
     }
 
-    private void Delete_Click(object sender, RoutedEventArgs e)
+    private async void Delete_Click(object sender, RoutedEventArgs e)
     {
-        if (Entries.SelectedItem is Draft &&
-            MessageBox.Show(this, "Remove this query when you save?", Title,
+        if (Entries.SelectedItem is Draft selected &&
+            MessageBox.Show(this, $"Delete “{selected.Original.Label}” from saved queries now?", Title,
                 MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
-            DeleteSelected();
+            await DeleteSelectedAsync();
     }
 
-    internal void DeleteSelected()
+    internal async Task DeleteSelectedAsync()
     {
+        if (_saving || Entries.SelectedItem is not Draft selected)
+            return;
+
         var index = Entries.SelectedIndex;
-        if (index < 0)
+        // Persist only the deletion. Other drafts may contain incomplete or duplicate edits.
+        var remaining = _drafts.Where(draft => draft != selected).Select(draft => draft.Original).ToArray();
+        if (!await PersistAsync(remaining, closeAfterSave: false))
             return;
 
         _drafts.RemoveAt(index);
+        SaveButton.IsEnabled = _drafts.Count > 0;
         Entries.SelectedIndex = Math.Min(index, _drafts.Count - 1);
         RefreshConflicts();
     }
@@ -181,7 +188,7 @@ public partial class SavedQueriesWindow : Window
             draft.HasConflict = duplicates.Contains(draft);
     }
 
-    private async Task PersistAsync(SavedQuery[] changes)
+    private async Task<bool> PersistAsync(SavedQuery[] changes, bool closeAfterSave)
     {
         _saving = true;
         Editor.IsEnabled = false;
@@ -189,11 +196,14 @@ public partial class SavedQueriesWindow : Window
         {
             await _repository.SaveAsync(changes);
             _saving = false;
-            DialogResult = true;
+            if (closeAfterSave)
+                DialogResult = true;
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InstallConfigurationException)
         {
             ErrorText.Text = "Could not save the library. " + ex.Message;
+            return false;
         }
         finally
         {
@@ -212,6 +222,7 @@ public partial class SavedQueriesWindow : Window
     internal sealed class Draft(SavedQuery query) : ObservableObject
     {
         private bool _hasConflict;
+        public SavedQuery Original { get; } = query;
         public string Text { get; private set; } = query.Text;
         public string Name { get; private set; } = query.Name ?? string.Empty;
         public string Label => string.IsNullOrWhiteSpace(Name) ? Text : Name;
