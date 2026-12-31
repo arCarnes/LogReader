@@ -175,7 +175,7 @@ Both menus use the same library across dashboards. Selecting an entry fills that
 
 The fully portable ZIP stores the library in `Data\saved-queries.json` beside the executable. MSI, AppData and shared installations use `%LOCALAPPDATA%\WeezTail\saved-queries.json`. Anyone with access to the file can read the plain text. Dashboard and settings exports exclude it.
 
-If you edit the library in two Windows sessions, the last successful save replaces the entire library.
+Each save replaces the entire library. If you edit it in two Windows sessions, one save can overwrite the other. Overlapping saves can also fail or save edits from the other session.
 
 ### Search
 

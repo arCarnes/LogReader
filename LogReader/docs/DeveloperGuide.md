@@ -456,7 +456,10 @@ Repositories in `LogReader.Infrastructure/Repositories`:
 - `JsonLogFileRepository` for `logfiles.json`
 - `JsonLogGroupRepository` for `loggroups.json`
 - `JsonSettingsRepository` for `settings.json`
+- `JsonSavedQueryRepository` for `saved-queries.json`
 - `JsonStore` for shared JSON load and save helpers
+
+**Accepted tradeoff for saved queries.** Each save replaces the whole library. A process-wide semaphore serializes saves within one app instance. Separate processes share `saved-queries.json.tmp`, so overlapping saves can overwrite edits, report a failure, or publish changes from another process. We accept this risk for simultaneous edits to the same library.
 
 Storage behavior:
 
