@@ -679,15 +679,97 @@ public sealed class MainViewModelDailyFilenameTests
             }
         });
 
-    [Fact]
-    public Task Rollover_ReplacesLocalTabInSameDashboardWhileFirstUncTabIsPending()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public Task ReopenDashboard_RecoversPausedDailyFileAndContinuesTailing(bool unload, bool shared)
+        => WpfTestHost.RunAsync(async () =>
+        {
+            using var tail = new StubFileTailService();
+            await using var workspace = new DailyWorkspace();
+            var file = Follow(workspace.WriteLog("file.20261202.log"));
+            var next = Path.Combine(workspace.Root, "file.20261203.log");
+            var files = new StubLogFileRepository();
+            await files.AddAsync(file);
+            var groups = new StubLogGroupRepository();
+            await groups.AddAsync(Dashboard("Daily", file));
+            if (shared)
+                await groups.AddAsync(Dashboard("Other", file));
+
+            var fail = 0;
+            var vm = workspace.Create(files, groups, useByteNavigation: true, tailService: tail,
+                metadata: path => Interlocked.Exchange(ref fail, 0) == 1
+                    ? throw new InvalidOperationException("Simulated refresh failure")
+                    : File.GetLastWriteTime(path));
+            await vm.InitializeAsync().WaitAsync(WaitLimit);
+            var group = vm.Groups.Single(item => item.Name == "Daily");
+            await vm.HandleDashboardGroupInvokedAsync(group).WaitAsync(WaitLimit);
+            File.WriteAllText(next, "first\npart");
+            workspace.AdvanceDate();
+            await vm.DrainDailyFilenameRefreshAsync().WaitAsync(WaitLimit);
+            if (shared)
+                await vm.OpenFilePathInScopeAsync(next, vm.Groups.Single(item => item != group).Id,
+                    activateTab: false).WaitAsync(WaitLimit);
+
+            var old = vm.FindTabInScope(next, group.Id)!;
+            var session = old.ActiveSession;
+            var paused = NewSignal();
+            old.PropertyChanged += (_, _) => { if (old.IsAutomaticReloadPaused) paused.TrySetResult(); };
+            File.AppendAllText(next, "ial\nthird\n");
+            Interlocked.Exchange(ref fail, 1);
+            tail.RaiseFileRotated(next);
+            await paused.Task.WaitAsync(WaitLimit);
+            Assert.Equal(DashboardLoadPhase.Failed, group.LoadProgress.Phase);
+            Assert.Equal(10, old.FileSizeBytes);
+            Assert.Equal("10 bytes", Assert.Single(group.MemberFiles).FileSizeText);
+            Assert.Equal("part", old.VisibleLines.Last().Text);
+
+            if (unload)
+            {
+                await vm.UnloadDashboardAsync(group).WaitAsync(WaitLimit);
+                await vm.HandleDashboardGroupInvokedAsync(group).WaitAsync(WaitLimit);
+            }
+            else
+                await vm.ReloadDashboardAsync(group).WaitAsync(WaitLimit);
+
+            await vm.DrainDashboardMemberRefreshAsync().WaitAsync(WaitLimit);
+            var tab = vm.FindTabInScope(next, group.Id)!;
+            Assert.NotSame(old, tab);
+            Assert.Equal(shared, ReferenceEquals(session, tab.ActiveSession));
+            Assert.False(tab.IsAutomaticReloadPaused);
+            Assert.Equal(DashboardLoadPhase.Ready, group.LoadProgress.Phase);
+            Assert.Equal(20, tab.FileSizeBytes);
+            Assert.Equal("20 bytes", Assert.Single(group.MemberFiles).FileSizeText);
+            Assert.Equal(new[] { "first", "partial", "third" }, tab.VisibleLines.Select(line => line.Text));
+
+            var advanced = NewSignal();
+            tab.PropertyChanged += (_, _) =>
+            {
+                if (tab.FileSizeBytes == 27 && tab.ShowViewportContent)
+                    advanced.TrySetResult();
+            };
+            File.AppendAllText(next, "fourth\n");
+            tail.RaiseLinesAppended(next);
+            await advanced.Task.WaitAsync(WaitLimit);
+            Assert.Equal("fourth", tab.VisibleLines.Last().Text);
+            Assert.All(vm.Tabs, item => Assert.Equal(27, item.FileSizeBytes));
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Rollover_ReplacesLocalTabInSameDashboardWhileFirstUncTabIsPending(bool missingAtRollover)
         => WpfTestHost.RunAsync(async () =>
         {
             await using var workspace = new DailyWorkspace();
             var remote = Follow(@"\\example.invalid\logs\file.20261202.log");
             var remoteNext = @"\\example.invalid\logs\file.20261203.log";
             var local = Follow(workspace.WriteLog("file.20261202.log"));
-            var localNext = workspace.WriteLog("file.20261203.log");
+            var localNext = Path.Combine(workspace.Root, "file.20261203.log");
+            if (!missingAtRollover)
+                workspace.WriteLog("file.20261203.log");
             var files = new StubLogFileRepository();
             await files.AddAsync(remote);
             await files.AddAsync(local);
@@ -695,6 +777,8 @@ public sealed class MainViewModelDailyFilenameTests
             await groups.AddAsync(Dashboard("Mixed", remote, local));
             var reader = new GatedReader();
             var gate = reader.AddGate(remoteNext);
+            if (missingAtRollover)
+                reader.AddGate(localNext, new FileNotFoundException()).Release.SetResult();
             var vm = workspace.Create(files, groups, reader: reader, encodingService: new StubEncodingDetectionService(),
                 probeMembers: paths => Task.FromResult(paths.ToDictionary(pair => pair.Key, _ => DashboardFileProbeResult.Found)),
                 probeFile: (_, _) => Task.FromResult(DashboardFileProbeResult.Found));
@@ -722,6 +806,16 @@ public sealed class MainViewModelDailyFilenameTests
                 Assert.False(vm.DrainDailyFilenameRefreshAsync().IsCompleted);
                 Assert.False(Assert.Single(vm.FilteredTabs, tab => tab.FilePath == remoteNext).IsIndexReady);
                 var localTab = Assert.Single(vm.FilteredTabs, tab => tab.FilePath == localNext);
+                if (missingAtRollover)
+                {
+                    Assert.True(localTab.HasLoadError);
+                    var recovered = NewSignal();
+                    localTab.PropertyChanged += (_, _) => { if (localTab.IsIndexReady) recovered.TrySetResult(); };
+                    workspace.WriteLog("file.20261203.log");
+                    vm.RunTabLifecycleMaintenance();
+                    await recovered.Task.WaitAsync(WaitLimit);
+                    Assert.False(gate.Release.Task.IsCompleted);
+                }
                 Assert.True(localTab.IsIndexReady);
                 Assert.Same(localTab, vm.SelectedTab);
 
@@ -2061,15 +2155,16 @@ public sealed class MainViewModelDailyFilenameTests
             IFileDialogService? dialog = null, IPersistedStateRecoveryCoordinator? recovery = null,
             Func<IReadOnlyDictionary<string, string>, Task<Dictionary<string, DashboardFileProbeResult>>>? probeMembers = null,
             Func<string, CancellationToken, Task<DashboardFileProbeResult>>? probeFile = null,
-            IEncodingDetectionService? encodingService = null, bool useByteNavigation = false)
+            IEncodingDetectionService? encodingService = null, bool useByteNavigation = false,
+            IFileTailService? tailService = null, Func<string, DateTime?>? metadata = null)
         {
             reader ??= new StubLogReaderService();
-            var tail = new StubFileTailService();
+            var tail = tailService ?? new StubFileTailService();
             var encoding = encodingService ?? new FileEncodingDetectionService();
             var dispatcher = TestUiDispatcher.Current;
             var workspace = probeMembers == null && !useByteNavigation ? null : new WorkspaceServicesFactory(files, groups, reader, tail, encoding,
                 dispatcher, activationFactory: probeMembers == null ? null : host => new DashboardActivationService(host, files, groups, probeMembers, probeFile),
-                lastModifiedLocalProvider: ReadLastModified, useByteNavigation: useByteNavigation);
+                lastModifiedLocalProvider: metadata ?? ReadLastModified, useByteNavigation: useByteNavigation);
             _vm = TestMainViewModelFactory.Create(files, groups, settings ?? new StubSettingsRepository(), reader,
                 new StubSearchService(), tail, encoding, messageBoxService: messages, fileDialogService: dialog,
                 persistedStateRecoveryCoordinator: recovery, workspaceFactory: workspace);

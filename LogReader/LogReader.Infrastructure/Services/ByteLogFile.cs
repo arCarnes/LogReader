@@ -50,7 +50,7 @@ internal sealed class ByteLogFile : IByteLogSource, IDisposable, IAsyncDisposabl
     }
 
     internal async Task<(ByteLogFile? File, bool IsGenerationReset)> RefreshAsync(FileEncoding requestedEncoding,
-        long revision, FileChangeHint hint, CancellationToken ct, bool sequential = false)
+        long revision, FileChangeHint hint, CancellationToken ct, bool sequential = false, bool reopen = false)
     {
         ct.ThrowIfCancellationRequested();
         FileStream? pending = OpenHandle(_path, sequential);
@@ -64,7 +64,7 @@ internal sealed class ByteLogFile : IByteLogSource, IDisposable, IAsyncDisposabl
             if (!reset)
             {
                 reset = !await MatchesEvidenceAsync(pending, ct).ConfigureAwait(false);
-                if (!reset && current.Length == Snapshot.RawLength)
+                if (!reset && !reopen && current.Length == Snapshot.RawLength)
                     return (null, false);
                 // Reopening an identity-unknown path cannot prove continuity with the original handle.
                 reset |= !knownIdentity;

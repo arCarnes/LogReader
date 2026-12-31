@@ -332,7 +332,7 @@ public partial class LogTabViewModel : ObservableObject, IDisposable, IFileSessi
         var canReuseWarmSession = !HasLoadError && !IsLoading && session.HasReadableFile;
         if (canReuseWarmSession)
         {
-            await session.ResumeTailingWithCatchUpAsync(WarmSessionResumePollingMs);
+            await session.ResumeForOpenAsync(WarmSessionResumePollingMs);
         }
         else
         {

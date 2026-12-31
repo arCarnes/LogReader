@@ -360,11 +360,16 @@ public partial class MainViewModel
             if (task.IsCompleted)
                 _dailyFilenameRetries.Remove(key);
 
-        var refreshingIds = _dailyFilenameRefreshes.Where(pair => !pair.Value.Task.IsCompleted)
+        // Published paths can retry independently of other members still reading the new date.
+        var refreshingIds = _dailyFilenameRefreshes.Where(pair =>
+                !pair.Value.MemberOpensReady.Task.IsCompletedSuccessfully || !pair.Value.MemberOpensReady.Task.Result ||
+                !IsCurrentDailyFilenameRefresh(pair.Key, pair.Value))
             .Select(pair => pair.Key.Id).ToHashSet(StringComparer.Ordinal);
         foreach (var tab in Tabs)
         {
             if (!tab.HasLoadError || tab.ScopeDashboardId is not { } id || refreshingIds.Contains(id) ||
+                _dashboardActivation.HasPendingExclusiveDashboardTransition(id) ||
+                _dashboardActivation.IsOpeningDashboardMember(id, tab.FilePath) ||
                 _dashboardActivation.FindFollowedMember(id, tab.FilePath) == null)
                 continue;
 
@@ -377,6 +382,7 @@ public partial class MainViewModel
     private async Task RetryFollowedTabAsync(LogTabViewModel tab, RecentTabStateKey key)
     {
         var dashboardId = key.ScopeDashboardId;
+        var revision = _dashboardActivation.GetDashboardTransitionRevision(dashboardId);
         var ct = _dailyFilenameRetryCancellation.Token;
         // Register the retry before probing or publishing tab changes.
         await Task.Yield();
@@ -401,6 +407,8 @@ public partial class MainViewModel
         catch (Exception) when (ct.IsCancellationRequested) { }
 
         bool IsCurrentMember() => !IsShuttingDown && !tab.IsShutdownOrDisposed && Tabs.Contains(tab) &&
+            _dashboardActivation.IsCurrentDashboardTransition(dashboardId, revision) &&
+            !_dashboardActivation.HasPendingExclusiveDashboardTransition(dashboardId) &&
             _dashboardActivation.FindFollowedMember(dashboardId, tab.FilePath) != null;
     }
 

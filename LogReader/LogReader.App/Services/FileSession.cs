@@ -295,6 +295,16 @@ internal sealed partial class FileSession : ObservableObject, IDisposable
             RefreshTailingPolicy();
     }
 
+    private int _refreshOnNextOpen;
+
+    internal void RequireRefreshOnNextOpen()
+        => Interlocked.Exchange(ref _refreshOnNextOpen, 1);
+
+    internal Task ResumeForOpenAsync(int pollingIntervalMs)
+        => Interlocked.Exchange(ref _refreshOnNextOpen, 0) == 0
+            ? ResumeTailingWithCatchUpAsync(pollingIntervalMs)
+            : _tailCoordinator.RefreshForOpenAsync(pollingIntervalMs);
+
     public Task ResumeTailingWithCatchUpAsync(int pollingIntervalMs)
         => _tailCoordinator.ResumeTailingWithCatchUpAsync(pollingIntervalMs);
 

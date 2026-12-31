@@ -884,7 +884,7 @@ public partial class MainViewModel
         return RunDashboardRowActionAsync(groupVm, "Reloading dashboard…", async () =>
         {
             var revision = await _dashboardActivation.RunDashboardTransitionAsync(groupVm.Id,
-                () => BeginDashboardReloadAsync(groupVm.Id));
+                () => BeginDashboardReloadAsync(groupVm));
             if (!_dashboardActivation.IsCurrentDashboardTransition(groupVm.Id, revision))
                 return;
             var replacement = Groups.FirstOrDefault(group => group.Id == groupVm.Id);
@@ -898,31 +898,33 @@ public partial class MainViewModel
     {
         return RunDashboardRowActionAsync(groupVm, "Unloading dashboard…", async () =>
         {
-            var dashboardId = groupVm.Id;
-            var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
-
-            await _dashboardActivation.RunDashboardTransitionAsync(dashboardId, FlushScopeAsync);
-
-            async Task FlushScopeAsync()
-            {
-                BeginTabCollectionNotificationSuppression();
-                try
-                {
-                    await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
-                    groupVm.SetLoadProgress(new DashboardLoadProgress(groupVm.LoadProgress.Revision, DashboardLoadPhase.Idle, 0, 0, 0, 0));
-                    SearchPanel.ResetScopeState(scopeKey);
-                    FilterPanel.ResetScopeState(scopeKey);
-                    NotifyFilteredTabsChanged();
-                }
-                finally
-                {
-                    await EndTabCollectionNotificationSuppressionAsync();
-                }
-
-                if (string.Equals(ActiveDashboardId, dashboardId, StringComparison.Ordinal))
-                    ActivateAdHocScopeCore();
-            }
+            await _dashboardActivation.RunDashboardTransitionAsync(groupVm.Id,
+                () => FlushDashboardAsync(groupVm, leaveScope: true));
         });
+    }
+
+    private async Task FlushDashboardAsync(LogGroupViewModel group, bool leaveScope)
+    {
+        var dashboardId = group.Id;
+        var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
+        BeginTabCollectionNotificationSuppression();
+        try
+        {
+            await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
+            group.SetLoadProgress(new DashboardLoadProgress(group.LoadProgress.Revision, DashboardLoadPhase.Idle, 0, 0, 0, 0));
+            if (ActiveDashboardId == dashboardId)
+                ClearDashboardMemberBatchSelection();
+            SearchPanel.ResetScopeState(scopeKey);
+            FilterPanel.ResetScopeState(scopeKey);
+            NotifyFilteredTabsChanged();
+        }
+        finally
+        {
+            await EndTabCollectionNotificationSuppressionAsync();
+        }
+
+        if (leaveScope && ActiveDashboardId == dashboardId)
+            ActivateAdHocScopeCore();
     }
 
     private Task RunDashboardRowActionAsync(LogGroupViewModel group, string status, Func<Task> action)
@@ -957,17 +959,13 @@ public partial class MainViewModel
         CloseTabCommand.NotifyCanExecuteChanged();
     }
 
-    private async Task BeginDashboardReloadAsync(string dashboardId)
+    private async Task BeginDashboardReloadAsync(LogGroupViewModel group)
     {
-        var scopeKey = WorkspaceScopeKey.FromDashboardId(dashboardId);
-        var capturedRecentStates = _tabWorkspace.CaptureScopeTabStates(
-            dashboardId,
-            preserveFilterSnapshots: false);
-
+        var dashboardId = group.Id;
         var storedGroups = (await _groupRepo.GetAllAsync()).ToDictionary(group => group.Id, StringComparer.Ordinal);
         if (IsShuttingDown)
             return;
-        var refreshedGroups = Groups.ToDictionary(group => group.Id, group => group.Model, StringComparer.Ordinal);
+        var refreshedGroups = Groups.ToDictionary(item => item.Id, item => item.Model, StringComparer.Ordinal);
         if (storedGroups.TryGetValue(dashboardId, out var storedGroup))
         {
             for (var current = storedGroup; ;)
@@ -981,27 +979,7 @@ public partial class MainViewModel
             refreshedGroups.Remove(dashboardId);
         _dashboardWorkspace.ReconcileGroupsCollection(refreshedGroups.Values.ToList());
         await _dashboardActivation.PrepareDashboardReloadAsync(dashboardId);
-        var refreshedGroup = Groups.FirstOrDefault(group =>
-            group.Kind == LogGroupKind.Dashboard &&
-            string.Equals(group.Id, dashboardId, StringComparison.Ordinal));
-        BeginTabCollectionNotificationSuppression();
-        try
-        {
-            await _tabWorkspace.FlushScopeTabsAsync(dashboardId);
-            if (ActiveDashboardId == dashboardId)
-                ClearDashboardMemberBatchSelection();
-            SearchPanel.ResetScopeState(scopeKey);
-            FilterPanel.ResetScopeState(scopeKey);
-            _tabWorkspace.SeedRecentTabStatesForScope(
-                dashboardId,
-                capturedRecentStates,
-                refreshedGroup?.MemberFiles.Select(member => member.FilePath) ?? Array.Empty<string>());
-            NotifyFilteredTabsChanged();
-        }
-        finally
-        {
-            await EndTabCollectionNotificationSuppressionAsync();
-        }
+        await FlushDashboardAsync(group, leaveScope: !storedGroups.ContainsKey(dashboardId));
     }
 
     internal Task RemoveDashboardMemberFileAsync(LogGroupViewModel groupVm, GroupFileMemberViewModel fileVm)

@@ -116,6 +116,33 @@ internal sealed class FileSessionRegistry
         }
     }
 
+    internal void DiscardScopeSessions(IReadOnlySet<string> paths)
+    {
+        var retired = new List<FileSession>();
+        lock (_gate)
+        {
+            foreach (var (key, entry) in _entries.ToArray())
+            {
+                if (!paths.Contains(key.FilePath))
+                    continue;
+
+                if (entry.RefCount > 0)
+                {
+                    entry.Session.RequireRefreshOnNextOpen();
+                    continue;
+                }
+
+                _entries.Remove(key);
+                retired.Add(entry.Session);
+            }
+        }
+
+        foreach (var session in retired)
+            session.Dispose();
+        if (retired.Count > 0)
+            TrackShutdown(retired);
+    }
+
     internal int SweepExpiredSessions()
         => SweepExpiredSessions(DateTime.UtcNow);
 
