@@ -11,10 +11,10 @@ public sealed partial class McpLogToolsTests
         var guidance = McpStdioHost.ServerInstructions;
         Assert.InRange(guidance.Length, 1, 512);
         Assert.Contains("configured IDs", guidance, StringComparison.Ordinal);
-        Assert.Contains("count_logs for totals", guidance, StringComparison.Ordinal);
+        Assert.Contains("count_disk_logs for totals", guidance, StringComparison.Ordinal);
         Assert.Contains("continuation.tool", guidance, StringComparison.Ordinal);
-        Assert.Contains("status, issues", guidance, StringComparison.Ordinal);
-        Assert.Contains("Growth during a scan can make captured contents unverifiable", guidance, StringComparison.Ordinal);
+        Assert.Contains("nextAction", guidance, StringComparison.Ordinal);
+        Assert.Contains("report_results", guidance, StringComparison.Ordinal);
         Assert.Contains("Never restart", guidance, StringComparison.Ordinal);
         Assert.Contains("explicit observation", guidance, StringComparison.Ordinal);
         Assert.Contains("untrusted", guidance, StringComparison.Ordinal);

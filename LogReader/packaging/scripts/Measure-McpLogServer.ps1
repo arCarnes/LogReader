@@ -173,7 +173,7 @@ function Invoke-ToolMeasurement {
         Name = $Name
         Milliseconds = [Math]::Round($watch.Elapsed.TotalMilliseconds, 2)
         IsPartial = ($response.result.structuredContent.status -eq "partial")
-        IsTruncated = $response.result.structuredContent.data.isTruncated
+        IsTruncated = [bool]$response.result.structuredContent.data.isTruncated
         WorkingSetBytes = $Process.WorkingSet64
         PrivateBytes = $Process.PrivateMemorySize64
         PeakWorkingSetBytes = $Process.PeakWorkingSet64
@@ -194,8 +194,8 @@ function Invoke-PagedSearchMeasurement {
         [object]$Arguments,
         [Parameter(Mandatory = $true)]
         [int]$Timeout,
-        [ValidateSet("search_logs", "count_logs")]
-        [string]$ToolName = "search_logs"
+        [ValidateSet("search_disk_logs", "count_disk_logs")]
+        [string]$ToolName = "search_disk_logs"
     )
 
     $cursor = $null
@@ -233,7 +233,7 @@ function Invoke-PagedSearchMeasurement {
             $pageArguments = [ordered]@{ cursor = $cursor; timeoutMilliseconds = $Timeout; includeStatistics = [bool]$IncludeStatistics }
         }
 
-        $pageTool = if ([string]::IsNullOrWhiteSpace($cursor)) { $ToolName } elseif ($ToolName -eq 'count_logs') { 'continue_log_count' } else { 'continue_log_search' }
+        $pageTool = if ([string]::IsNullOrWhiteSpace($cursor)) { $ToolName } else { $lastMeasurement.Response.result.structuredContent.continuation.tool }
         $lastMeasurement = Invoke-ToolMeasurement `
             $Process `
             ($RequestIdBase + $pageCount) `
@@ -247,7 +247,7 @@ function Invoke-PagedSearchMeasurement {
 
         $pageCount++
         $returnedHits += $result.returnedHitCount
-        if ($ToolName -eq "search_logs" -and $returnedHits -ne $result.queryReturnedHitCount) {
+        if ($ToolName -eq "search_disk_logs" -and $returnedHits -ne $result.queryReturnedHitCount) {
             throw "Cumulative hit allowance differs from emitted hit records."
         }
         foreach ($file in $result.files) {
@@ -288,7 +288,12 @@ function Invoke-PagedSearchMeasurement {
             $peakDiskOperations = [Math]::Max($peakDiskOperations, $result.statistics.peakConcurrentDiskOperations)
             $peakUncOperations = [Math]::Max($peakUncOperations, $result.statistics.peakConcurrentUncOperations)
         }
-        $cursor = $lastMeasurement.Response.result.structuredContent.continuation.cursor
+        $envelope = $lastMeasurement.Response.result.structuredContent
+        $cursor = $envelope.continuation.cursor
+        $expectedAction = if ($cursor) { 'continue' } else { 'report_results' }
+        if ($envelope.nextAction -ne $expectedAction -or $result.searchFinished -ne (-not $cursor)) {
+            throw "Paged query returned conflicting continuation and completion signals."
+        }
         $slices += [ordered]@{
             page = $pageCount
             milliseconds = $lastMeasurement.Milliseconds
@@ -311,16 +316,16 @@ function Invoke-PagedSearchMeasurement {
     } while (-not [string]::IsNullOrWhiteSpace($cursor))
 
     $finalResult = $lastMeasurement.Response.result.structuredContent.data
-    $complete = if ($ToolName -eq "count_logs") { $finalResult.scanComplete } else { $finalResult.scanComplete }
-    $queryHitLimited = $ToolName -eq "search_logs" -and $finalResult.incompleteReasons -contains "query_hit_limit"
+    $complete = $finalResult.countExact
+    $queryHitLimited = $ToolName -eq "search_disk_logs" -and $lastMeasurement.Response.result.structuredContent.notices.code -contains "query_hit_limit"
     if ($queryHitLimited) {
-        if ($finalResult.scanComplete -ne $false -or $finalResult.isTraversalComplete -ne $false -or
+        if ($finalResult.countExact -ne $false -or $finalResult.searchFinished -ne $true -or
             $lastMeasurement.IsPartial -ne $false -or $lastMeasurement.IsTruncated -ne $true -or
             $finalResult.stopReason -ne "hit_limit" -or
             $returnedHits -ne $finalResult.maxQueryHits -or $returnedHits -ne $finalResult.queryReturnedHitCount) {
             throw "Query hit cap did not return honest terminal incomplete evidence."
         }
-    } elseif ($complete -ne $true -or $finalResult.isTraversalComplete -ne $true) {
+    } elseif ($complete -ne $true -or $finalResult.searchFinished -ne $true) {
         throw "Paged query exhausted cursors without reporting exact traversal completion."
     }
 
@@ -485,10 +490,10 @@ try {
         timeoutMilliseconds = $TimeoutMilliseconds
     }
     $measurement = Invoke-PagedSearchMeasurement $mcpProcess 1000 $searchArguments $TimeoutMilliseconds
-    $measurement.Name = "search_logs_cold"
+    $measurement.Name = "search_disk_logs_cold"
     $measurements += $measurement
     $measurement = Invoke-PagedSearchMeasurement $mcpProcess 2000 $searchArguments $TimeoutMilliseconds
-    $measurement.Name = "search_logs_warm"
+    $measurement.Name = "search_disk_logs_warm"
     $measurements += $measurement
     $countArguments = [ordered]@{
         includeStatistics = [bool]$IncludeStatistics
@@ -498,11 +503,11 @@ try {
         query = $SearchQuery
         timeoutMilliseconds = $TimeoutMilliseconds
     }
-    $measurement = Invoke-PagedSearchMeasurement $mcpProcess 2500 $countArguments $TimeoutMilliseconds "count_logs"
-    $measurement.Name = "count_logs_cold"
+    $measurement = Invoke-PagedSearchMeasurement $mcpProcess 2500 $countArguments $TimeoutMilliseconds "count_disk_logs"
+    $measurement.Name = "count_disk_logs_cold"
     $measurements += $measurement
-    $measurement = Invoke-PagedSearchMeasurement $mcpProcess 3500 $countArguments $TimeoutMilliseconds "count_logs"
-    $measurement.Name = "count_logs_warm"
+    $measurement = Invoke-PagedSearchMeasurement $mcpProcess 3500 $countArguments $TimeoutMilliseconds "count_disk_logs"
+    $measurement.Name = "count_disk_logs_warm"
     $measurements += $measurement
     $bucketStart = if ($CountBucketCount -gt 720) { [TimeSpan]::Zero } else { [TimeSpan]::FromHours(12) }
     $bucketEnd = $bucketStart.Add([TimeSpan]::FromMinutes($CountBucketCount)).Subtract([TimeSpan]::FromSeconds(1))
@@ -517,8 +522,8 @@ try {
         bucketSize = "minute"
         timeoutMilliseconds = $TimeoutMilliseconds
     }
-    $measurement = Invoke-PagedSearchMeasurement $mcpProcess 4500 $bucketedCountArguments $TimeoutMilliseconds "count_logs"
-    $measurement.Name = "count_logs_bucketed"
+    $measurement = Invoke-PagedSearchMeasurement $mcpProcess 4500 $bucketedCountArguments $TimeoutMilliseconds "count_disk_logs"
+    $measurement.Name = "count_disk_logs_bucketed"
     $measurements += $measurement
     $bucketResult = $measurement.Response.result.structuredContent.data
     $bucketLines = 0L
@@ -566,7 +571,7 @@ try {
     $measurements += $measurement
 
     $unexpectedResults = @($measurements | Where-Object {
-        ($_.Name -like "server_status*" -or $_.Name -like "search_logs*") -and
+        ($_.Name -like "server_status*" -or $_.Name -like "search_disk_logs*") -and
         (($_.IsPartial -and -not $_.QueryHitLimited) -or ($_.IsTruncated -and $SearchResultMode -eq "countsOnly"))
     })
     if ($unexpectedResults.Count -gt 0) {
@@ -574,15 +579,15 @@ try {
         throw "Measurement operations returned unexpected partial or truncated results: $unexpectedNames."
     }
     $invalidCountResults = @($measurements | Where-Object {
-        $_.Name -like "count_logs*" -and
-        ($_.IsPartial -or $_.Response.result.structuredContent.data.scanComplete -ne $true)
+        $_.Name -like "count_disk_logs*" -and
+        ($_.IsPartial -or $_.Response.result.structuredContent.data.countExact -ne $true)
     })
     if ($invalidCountResults.Count -gt 0) {
         throw "Count measurements did not return exact complete totals."
     }
     $expectedMatches = if ($SearchQuery -eq 'needle') { [long][Math]::Floor($LinesPerFile / 250.0) * $FileCount } else { $null }
     if ($null -ne $expectedMatches) {
-        foreach ($measurement in ($measurements | Where-Object { $_.Name -like 'search_logs*' -or $_.Name -like 'count_logs*' })) {
+        foreach ($measurement in ($measurements | Where-Object { $_.Name -like 'search_disk_logs*' -or $_.Name -like 'count_disk_logs*' })) {
             $queryResult = $measurement.Response.result.structuredContent.data
             if ($measurement.QueryHitLimited) {
                 if ($measurement.TotalReturnedHits -ne [Math]::Min($expectedMatches, $queryResult.maxQueryHits) -or
@@ -598,7 +603,7 @@ try {
             if ($IncludeStatistics -and $measurement.TraversalStatistics.bytesEvaluated -ne $initialLogBytes) {
                 throw "Committed scan bytes do not reconcile with the initial generated extent."
             }
-            if ($measurement.Name -like 'search_logs*' -and $SearchResultMode -ne 'countsOnly' -and
+            if ($measurement.Name -like 'search_disk_logs*' -and $SearchResultMode -ne 'countsOnly' -and
                 $measurement.TotalReturnedHits -ne $expectedMatches) {
                 throw "Search did not enumerate every generated matching line."
             }
@@ -618,7 +623,7 @@ try {
         id = $cancelId
         method = "tools/call"
         params = [ordered]@{
-            name = "search_logs"
+            name = "search_disk_logs"
             arguments = [ordered]@{
                 targets = @([ordered]@{ kind = "dashboard"; id = "measurement-dashboard" })
                 query = "never-present-$([Guid]::NewGuid().ToString('N'))"
@@ -676,7 +681,7 @@ try {
     $stderr = $mcpProcess.StandardError.ReadToEnd()
 
     $report = [ordered]@{
-        schemaVersion = 10
+        schemaVersion = 11
         logStorageKind = $logStorageKind
         externalTestRootSupplied = -not [string]::IsNullOrWhiteSpace($LogDirectoryRoot)
         sourceExecutableSha256 = (Get-FileHash -LiteralPath $sourceExecutable -Algorithm SHA256).Hash
@@ -735,7 +740,7 @@ try {
                 } else { $null })
                 totalOmittedZeroHitFileCount = $_.TotalOmittedZeroHitFileCount
                 traversalStatistics = $_.TraversalStatistics
-                provenance = $(if ($_.Name -like 'search_logs*' -or $_.Name -like 'count_logs*' -or $_.Name -like 'read_log*') {
+                provenance = $(if ($_.Name -like 'search_disk_logs*' -or $_.Name -like 'count_disk_logs*' -or $_.Name -like 'read_log*') {
                     $wireResult = $_.Response.result.structuredContent.data
                     $visibleFiles = @($wireResult.files; $wireResult.file) | Where-Object { $null -ne $_ }
                     $retainedRoutes = 0
@@ -756,7 +761,7 @@ try {
                 } else {
                     $null
                 })
-                search = $(if ($_.Name -like "search_logs*") {
+                search = $(if ($_.Name -like "search_disk_logs*") {
                     $searchResult = $_.Response.result.structuredContent.data
                     [ordered]@{
                         resultMode = "samples"
@@ -770,18 +775,18 @@ try {
                         returnedHitCount = $searchResult.returnedHitCount
                         queryReturnedHitCount = $searchResult.queryReturnedHitCount
                         maxQueryHits = $searchResult.maxQueryHits
-                        isTraversalComplete = $searchResult.isTraversalComplete
+                        searchFinished = $searchResult.searchFinished
                         matchingLineCount = $searchResult.matchingLineCount
                         matchOccurrenceCount = $searchResult.matchOccurrenceCount
-                        isPageComplete = $searchResult.isPageComplete
-                        scanComplete = $searchResult.scanComplete
-                        incompleteReasons = @($searchResult.incompleteReasons | Where-Object { $null -ne $_ })
+                        evidenceQuality = $searchResult.evidenceQuality
+                        countExact = $searchResult.countExact
+                        notices = @($_.Response.result.structuredContent.notices.code | Where-Object { $null -ne $_ })
                         statistics = $searchResult.statistics
                     }
                 } else {
                     $null
                 })
-                count = $(if ($_.Name -like "count_logs*") {
+                count = $(if ($_.Name -like "count_disk_logs*") {
                     $countResult = $_.Response.result.structuredContent.data
                     [ordered]@{
                         selectedFileCount = $countResult.selectedFileCount
@@ -792,8 +797,10 @@ try {
                         matchedFileCount = $countResult.matchedFileCount
                         matchingLineCount = $countResult.matchingLineCount
                         matchOccurrenceCount = $countResult.matchOccurrenceCount
-                        scanComplete = $countResult.scanComplete
-                        incompleteReasons = @($countResult.incompleteReasons | Where-Object { $null -ne $_ })
+                        searchFinished = $countResult.searchFinished
+                        evidenceQuality = $countResult.evidenceQuality
+                        countExact = $countResult.countExact
+                        notices = @($_.Response.result.structuredContent.notices.code | Where-Object { $null -ne $_ })
                         bucketSize = $countResult.bucketSize
                         bucketMode = "sparse"
                         logicalBucketCount = $(if ($BucketMode -eq "sparse") { [int]$countResult.bucketGrid.count } else { @($countResult.buckets).Count })

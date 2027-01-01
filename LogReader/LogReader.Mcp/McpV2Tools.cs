@@ -15,7 +15,7 @@ internal static class McpV2Tools
     {
         Converters = { new IntegralInt32Converter() }
     };
-    private const string Snapshot = "Each file's extent is captured when first opened. Bytes beyond it are excluded. Growth during the scan can make captured contents unverifiable. Finish the existing continuation and report the evidence with its caveats. Never restart or start observation merely because a file grows.";
+    private const string Snapshot = "Each file is bounded at first open. Follow nextAction and disclose notices.";
 
     internal static McpServerPrimitiveCollection<McpServerTool> Create(ILogQueryBackend backend)
     {
@@ -25,18 +25,21 @@ internal static class McpV2Tools
             Create<ConfiguredLogTreeResult, McpTreeRequest>("list_log_tree",
                 "Discover configured folder/dashboard/logFile IDs. Start shallow (maxDepth defaults to 0), then explore relevant branches. Names may repeat; select by ID. Follow nextStartIndex with the first catalogRevision as expectedCatalogRevision; query boundary groups when depthTruncated.",
                 (r, _, ct) => backend.ListLogTreeAsync(new(r.RootGroupId, r.MaxDepth, r.MaxNodes, r.StartIndex, r.ExpectedCatalogRevision), ct)),
-            Create<LogSearchResult, McpSnapshotRequest>("search_logs",
-                "Find evidence. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Returns samples with context, not authoritative totals; use count_logs for totals. " + Snapshot,
+            Create<LogSearchResult, McpSnapshotRequest>("search_disk_logs",
+                "Find examples with optional context. Set sampleCount for a query-wide cap. Use count_disk_logs for totals. " + Snapshot,
                 (r, _, ct) => backend.SearchLogsAsync(r.Search(), ct), r => r.IncludeStatistics),
-            Create<LogSearchResult, McpContinueRequest>("continue_log_search",
+            Create<LogSearchResult, McpContinueRequest>("continue_disk_search",
                 "Continue the existing search using only its returned cursor and execution controls. Append new hits, replace cumulative totals, and avoid duplicates on replay. Lost continuity is reported; never silently restart.",
                 (r, _, ct) => backend.ContinueLogSearchAsync(r.Cursor, r.TimeoutMilliseconds, ct), r => r.IncludeStatistics),
-            Create<LogCountResult, McpSnapshotRequest>("count_logs",
-                "Count matching lines and occurrences. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Optional minute/hour/day buckets require relativeWindow or both absolute bounds; day buckets require dated bounds. " + Snapshot,
+            Create<LogCountResult, McpSnapshotRequest>("count_disk_logs",
+                "Count matching lines and occurrences. Request sampleCount for examples from the same scan. Buckets require relativeWindow or both bounds. Day buckets require dates. " + Snapshot,
                 (r, _, ct) => backend.CountLogsAsync(r.Count(), ct), r => r.IncludeStatistics),
-            Create<LogCountResult, McpContinueRequest>("continue_log_count",
+            Create<LogCountResult, McpContinueRequest>("continue_disk_count",
                 "Continue the existing count using only its returned cursor and execution controls. Replace cumulative totals, buckets and files. Lost continuity is reported; never silently restart.",
                 (r, _, ct) => backend.ContinueLogCountAsync(r.Cursor, r.TimeoutMilliseconds, ct), r => r.IncludeStatistics),
+            Create<LogRecentReadResult, McpRecentReadRequest>("read_recent_logs",
+                "Read the newest physical lines from a configured fileId in chronological order. Defaults to 50 lines. Reads up to 1 MiB from the captured end without counting the whole file. Use read_log_lines for exact totals or offsets.",
+                (r, _, ct) => backend.ReadRecentLogsAsync(new(r.FileId, r.Count, r.DateOffsetDays, r.TimeoutMilliseconds), ct)),
             Create<LogReadLinesResult, McpReadRequest>("read_log_lines",
                 "Read physical lines from a required configured fileId. anchor=start (default) skips offset lines from line 1; anchor=end skips offset newest lines and returns the preceding count lines. Returns chronological lines, including untimestamped text. One bounded snapshot; never follows updates.",
                 (r, _, ct) => backend.ReadLogLinesAsync(new() { FileId = r.FileId, Anchor = r.Anchor, Offset = r.Offset,
@@ -130,7 +133,13 @@ internal static class McpV2Tools
                 var args = JsonSerializer.SerializeToElement(request.Params?.Arguments ?? new Dictionary<string, JsonElement>(), JsonOptions);
                 var evaluation = _validator.Evaluate(args, new EvaluationOptions { OutputFormat = OutputFormat.Hierarchical });
                 if (!evaluation.IsValid)
+                {
+                    if (ProtocolTool.Name == "search_disk_logs" && args.TryGetProperty("sampleCount", out _) &&
+                        args.TryGetProperty("maxQueryHits", out _))
+                        return McpV2Response.Failure(new McpIssue("conflicting_arguments", "argument",
+                            "Use only one of sampleCount and maxQueryHits.", "correct_arguments", "/maxQueryHits"));
                     return McpV2Response.Failure(DescribeErrors(evaluation, args).Distinct().Take(8).ToArray());
+                }
                 return await _invoke(args, request.Server, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }

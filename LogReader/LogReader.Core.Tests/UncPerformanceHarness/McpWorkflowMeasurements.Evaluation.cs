@@ -98,14 +98,15 @@ internal static partial class McpWorkflowMeasurements
             do
             {
                 var response = cursor == null
-                    ? await client.CallAsync(search ? "search_logs" : "count_logs", new
+                    ? await client.CallAsync(search ? "search_disk_logs" : "count_disk_logs", new
                     {
                         targets = new[] { new { kind = "logFile", id = file.Label } },
                         query, useRegex = regex, startTimestamp = dated ? LowerBound : null,
                         includeContextBefore = context ? (int?)2 : null, includeContextAfter = context ? (int?)2 : null,
-                        maxTotalHits = context ? (int?)32 : null, includeStatistics = true
+                        maxTotalHits = context ? (int?)32 : null, maxExcerptCharacters = search ? (int?)4096 : null,
+                        includeStatistics = true
                     }, ct)
-                    : await client.CallAsync(search ? "continue_log_search" : "continue_log_count",
+                    : await client.CallAsync(search ? "continue_disk_search" : "continue_disk_count",
                         new { cursor, includeStatistics = true }, ct);
                 if (++calls == 1)
                     firstPage = response.Milliseconds;
@@ -151,8 +152,8 @@ internal static partial class McpWorkflowMeasurements
                 if (cursor == null)
                 {
                     var coverage = result.GetProperty("timestampCoverage");
-                    if (!result.GetProperty("scanComplete").GetBoolean() ||
-                        !result.GetProperty("isTraversalComplete").GetBoolean() ||
+                    if (!result.GetProperty("countExact").GetBoolean() ||
+                        !result.GetProperty("searchFinished").GetBoolean() ||
                         result.GetProperty("matchingLineCount").GetInt64() != expected ||
                         result.GetProperty("matchOccurrenceCount").GetInt64() != expected ||
                         (search && hits != expected) || bytes != fixture.Size ||

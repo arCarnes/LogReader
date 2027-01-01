@@ -88,7 +88,7 @@ internal sealed class McpMeasurementClient : IAsyncDisposable
         if (texts.Length != 1 || !JsonNode.DeepEquals(JsonNode.Parse(texts[0].GetProperty("text").GetString()!),
                 JsonNode.Parse(structured.GetRawText())))
             throw new InvalidOperationException("MCP structured/text parity failed.");
-        if (structured.GetProperty("schemaVersion").GetInt32() != 5 || structured.GetProperty("status").GetString() == "error")
+        if (structured.GetProperty("schemaVersion").GetInt32() != 6 || structured.GetProperty("status").GetString() == "error")
             throw new InvalidOperationException("Measurement envelope contains a terminal error.");
         return structured.Clone();
     }

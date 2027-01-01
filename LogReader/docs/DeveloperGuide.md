@@ -177,7 +177,7 @@ The recent-line preview validates the current path once after decoding. It check
 
 ## MCP consistency validation
 
-`read_log_lines` with `anchor: "end"` returns recent physical lines and an exact total. A cold request counts the captured file in one forward pass and keeps bounded sparse checkpoints for warm reads. For observation over time, `start_log_monitor` captures the current ends of up to 100 deduplicated physical files. Use the latest returned cursor to poll with `poll_log_monitor` or release the observation with `stop_log_monitor`. `start_log_monitor_from_snapshot` can begin an explicitly requested observation from a verified handoff cursor. See the [MCP server guide](McpLogServerGuide.md) for predicates, replay and selected-date binding.
+`read_recent_logs` uses a bounded backward window for recent lines. `read_log_lines` with `anchor: "end"` returns recent physical lines and an exact total. A cold request counts the captured file in one forward pass and keeps bounded sparse checkpoints for warm reads. For observation over time, `start_log_monitor` captures the current ends of up to 100 deduplicated physical files. Use the latest returned cursor to poll with `poll_log_monitor` or release the observation with `stop_log_monitor`. `start_log_monitor_from_snapshot` can begin an explicitly requested observation from a verified handoff cursor. See the [MCP server guide](McpLogServerGuide.md) for predicates, replay and selected-date binding.
 
 Run the harness under PowerShell 7 against a fresh local publish. For the larger fixtures, repeat with `-FileCount 10` and `-FileCount 100`.
 
@@ -248,7 +248,7 @@ Packaging notes:
 - ZIP packaging publishes `WeezTail.exe` and `WeezTail.Mcp.exe`, then copies the matching `Portable.WeezTail.install.json` or `AppData.WeezTail.install.json` template beside them
 - `packaging/scripts/Test-ZipArtifactValidation.ps1` checks both valid layouts and rejection of mismatched modes or AppData cache entries; `Publish-All.ps1` runs these fixtures.
 - ZIP packaging validates both directories and ZIPs against the selected storage mode. Portable requires `Data` and `Cache`; AppData allows only the two executables and install config. Both reject debug symbols. Validate AppData with `Validate-PortableArtifact.ps1 -StorageMode LocalAppData`.
-- Portable packaging runs `packaging/scripts/Test-McpStdioArtifact.ps1` against the published `WeezTail.Mcp.exe`. The smoke verifies the eleven-tool surface, checks readiness with `server_status`, exercises argument and tool errors, and requires protocol-only stdout and a clean exit after stdin closes. AppData, shared, and MSI packaging use artifact checks because running those payloads would consult the Windows user's saved storage.
+- Portable packaging runs `packaging/scripts/Test-McpStdioArtifact.ps1` against the published `WeezTail.Mcp.exe`. The smoke verifies the twelve-tool surface, checks readiness with `server_status`, exercises argument and tool errors, and requires protocol-only stdout and a clean exit after stdin closes. AppData, shared, and MSI packaging use artifact checks because running those payloads would consult the Windows user's saved storage.
 - MSI packaging publishes both executables and copies `packaging/Msi.WeezTail.install.json` beside them
 - MSI packaging builds an x64 native action DLL with a statically linked CRT, validates its imports/exports, and runs JSON, migration, consent, cleanup, rollback, interruption-recovery, locked-file, and path-safety fixtures without a script host
 - MSI packaging runs `packaging/scripts/Validate-MsiIdentity.ps1` after build to confirm identity/version guards plus compiled action types, hidden action data, upgrade rollback boundaries, and transactional cleanup ordering in the MSI tables.
@@ -295,7 +295,7 @@ Project boundaries:
 
 - `LogReader.Core` owns SDK-independent configured-target, tree, request, result, error, status, limit, and cursor contracts.
 - `LogReader.Infrastructure` owns non-interactive storage resolution, immutable persisted snapshot reading, target authorization, bounded headless queries, and owner-scoped index caches.
-- `LogReader.Mcp` produces `WeezTail.Mcp.exe` and owns the `ModelContextProtocol.Core` adapter, eleven-tool registration, stdio lifecycle, and headless backend composition. It must remain free of App and WPF references.
+- `LogReader.Mcp` produces `WeezTail.Mcp.exe` and owns the `ModelContextProtocol.Core` adapter, twelve-tool registration, stdio lifecycle, and headless backend composition. It must remain free of App and WPF references.
 - `LogReader.App` uses the generated WPF entry point and has no MCP project or SDK dependency.
 
 Cache ownership is process-scoped. Every MCP process has a unique owner directory and lifetime lock; cleanup can remove a stale owner only after acquiring its lock. UI sessions remain independent and keep their existing behavior. Never map, delete, or infer ownership of another process's `idx_*.bin` files.
@@ -303,8 +303,8 @@ Cache ownership is process-scoped. Every MCP process has a unique owner director
 Contract evolution rules:
 
 - Keep Core request and result types independent of the MCP SDK. `McpRequestContracts.cs` defines the public wire DTOs and closed input schemas. `McpV2Tools.cs` registers those schemas and uses them to validate arguments before binding and backend invocation. Initial search and count require `targets`, with a `kind` and `id` for each selector.
-- `McpV2Response.cs` projects backend results into the version 5 envelope. Use `issues` for actionable details such as argument paths, and `continuation` for the next call. Set MCP `isError` only when `status` is `error`. Return identical JSON in text and structured content.
-- Preserve captured file extents across search and count continuations. Ordinary appends outside those extents leave `scanComplete` unchanged. Continue with the returned cursor and surface actual integrity or continuity failures.
+- `McpV2Response.cs` projects backend results into the version 6 envelope. Put `nextAction` before `data`. Use `notices` for evidence qualifications, `issues` for actionable details and `continuation` for the next call. Set MCP `isError` only when `status` is `error`. Return identical JSON in text and structured content.
+- Preserve captured file extents across search and count continuations. Growth outside the captured extent requires an integrity notice and `countExact: false`. Follow the returned continuation until the query ends, then report the observed evidence.
 - Keep tool names, structured schemas, annotations, bounds, documentation, and tests synchronized.
 - Accept typed configured IDs only; re-resolve current persisted membership before every file operation or retry.
 - Preserve protocol-only stdout. Diagnostics must be sanitized and use stderr or the existing diagnostic path.
@@ -321,7 +321,7 @@ pwsh -NoProfile -File .\packaging\scripts\Test-McpStdioArtifact.ps1 -ExecutableP
 
 Before release, also run the full solution build/tests and `packaging\Publish-All.ps1`. Record executable, portable zip, MSI, default-UI startup/idle, and representative headless request measurements. Active MCP client processes must be stopped before installer replacement testing.
 
-For an MCP contract cutover, test the packaged server in fresh Codex and Claude Code sessions after restarting the MCP connection and refreshing tool discovery. Verify that each client discovers a configured file ID, supplies `targets` to `count_logs`, and finishes a search on a continuously appending fixture using the returned continuation without starting a second search. Record this separately from the direct stdio smoke, which checks the server's published schema and responses.
+For an MCP contract cutover, test the packaged server in fresh Codex and Claude Code sessions after restarting the MCP connection and refreshing tool discovery. Verify that each client discovers a configured file ID, supplies `targets` to `count_disk_logs`, and finishes a search on a continuously appending fixture using the returned continuation without starting a second search. Record this separately from the direct stdio smoke, which checks the server's published schema and responses.
 
 ## Application and launcher release workflow
 

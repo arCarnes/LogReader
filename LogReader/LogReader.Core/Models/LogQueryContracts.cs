@@ -39,6 +39,8 @@ public sealed class LogSearchQuery
 
     public int? MaxQueryHits { get; init; }
 
+    public int? MaxExcerptCharacters { get; init; }
+
     public int IncludeContextBefore { get; init; }
 
     public int IncludeContextAfter { get; init; }
@@ -162,6 +164,14 @@ public sealed record LogSearchExcerptLine(
 
 public sealed class LogCountQuery
 {
+    public const int MaximumSamples = 50;
+
+    public int? SampleCount { get; init; }
+
+    public string? SampleStrategy { get; init; }
+
+    public int? MaxExcerptCharacters { get; init; }
+
     public bool EnableHandoff { get; init; }
 
     public string? Cursor { get; init; }
@@ -191,6 +201,15 @@ public sealed class LogCountQuery
 
 public sealed class LogCountResult
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FirstMatchingTimestamp { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastMatchingTimestamp { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<LogCountSample> Samples { get; init; }
+
     public string? HandoffCursor { get; init; }
 
     public LogTimestampCoverage TimestampCoverage { get; init; } = new(0, 0, 0);
@@ -248,6 +267,13 @@ public sealed class LogCountResult
     public LogQueryEffectiveLimits EffectiveLimits { get; init; } = LogQueryEffectiveLimits.Default;
 }
 
+public sealed record LogCountSample(
+    string FileId,
+    long LineNumber,
+    string Text,
+    bool IsTruncated,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Timestamp);
+
 public sealed record LogCountResolvedTimeRange(
     string Kind,
     string Start,
@@ -282,6 +308,29 @@ public sealed record LogCountFileResult(
 
     public ImmutableArray<string> IncompleteReasons { get; init; } = [];
 }
+
+public sealed record LogRecentReadQuery(string FileId, int Count = 50, int DateOffsetDays = 0, int? TimeoutMilliseconds = null);
+
+public sealed record LogRecentReadResult(
+    LogRecentFileResult File,
+    int RequestedCount,
+    long CapturedBytes,
+    long WindowBytesRead,
+    bool ReachedStart,
+    int IncompleteTrailingBytes,
+    bool IntegrityUnverified,
+    LogRecentFragment? Fragment);
+
+public sealed record LogRecentFileResult(
+    string FileId,
+    string DisplayName,
+    string Encoding,
+    ImmutableArray<ConfiguredLogProvenance> Provenance,
+    ImmutableArray<LogRecentLine> Lines);
+
+public sealed record LogRecentLine(long ByteOffset, long? LineNumber, string Text, bool IsTruncated, bool IsUnterminated);
+
+public sealed record LogRecentFragment(long ByteOffset, string Text, bool ContinuesBefore, bool ContinuesAfter);
 
 public sealed class LogReadLinesQuery
 {
@@ -418,9 +467,9 @@ public sealed record LogQueryEffectiveLimits(
     public int MonitorBoundaryProbeBytes => LogMonitorLimits.BoundaryProbeBytes;
     public int MaximumObservationMilliseconds => LogMonitorLimits.MaximumObservationMilliseconds;
 
-    public int SearchWorkMilliseconds { get; init; } = 5_000;
+    public int SearchWorkMilliseconds { get; init; } = 20_000;
 
-    public long SearchScanBytes { get; init; } = 256L * 1024 * 1024;
+    public long SearchScanBytes { get; init; } = 1024L * 1024 * 1024;
 
     public int MaximumQueryHits { get; init; } = 10_000;
 

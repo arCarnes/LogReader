@@ -1022,6 +1022,7 @@ public sealed partial class McpLogToolsTests
         public LogCountQuery? LastCountRequest { get; private set; }
 
         public LogReadLinesQuery? LastReadRequest { get; private set; }
+        public LogRecentReadQuery? LastRecentReadRequest { get; private set; }
 
         public LogReadTailQuery? LastTailRequest { get; private set; }
 
@@ -1064,6 +1065,14 @@ public sealed partial class McpLogToolsTests
 
         public Task<LogOperationEnvelope<LogCountResult>> ContinueLogCountAsync(string cursor, int? timeoutMilliseconds = null, CancellationToken ct = default)
             => CountLogsAsync(new LogCountQuery { Cursor = cursor }, ct);
+
+        public Task<LogOperationEnvelope<LogRecentReadResult>> ReadRecentLogsAsync(
+            LogRecentReadQuery request, CancellationToken ct = default)
+        {
+            LastRecentReadRequest = request;
+            return Task.FromResult(Envelope(new LogRecentReadResult(
+                new(request.FileId, "File", "utf-8", [], []), request.Count, 0, 0, true, 0, false, null)));
+        }
 
         public Task<LogOperationEnvelope<LogReadLinesResult>> ReadLogLinesAsync(
             LogReadLinesQuery request,

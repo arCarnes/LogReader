@@ -155,26 +155,41 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
             effectiveHitsPerFile, effectiveTotalHits, ct).ConfigureAwait(false);
     }
 
-    public async Task<LogOperationEnvelope<LogReadLinesResult>> ReadLogLinesAsync(
-        LogReadLinesQuery request,
-        CancellationToken ct = default)
+    public Task<LogOperationEnvelope<LogReadLinesResult>> ReadLogLinesAsync(
+        LogReadLinesQuery request, CancellationToken ct = default)
     {
-        using var requestLease = BeginRequest();
+        ArgumentNullException.ThrowIfNull(request);
+        var count = request.Count ?? _limits.DefaultReadLineCount;
+        var requestId = CreateRequestId();
+        if (request.Anchor is not ("start" or "end") || request.Offset < 0)
+            return Task.FromResult(Rejected<LogReadLinesResult>(requestId,
+                [Error("invalid_read_range", "anchor must be start or end and offset must be nonnegative.")]));
+
+        return ReadConfiguredFileAsync(requestId, request.FileId, request.StartLine, count, request.DateOffsetDays,
+            request.TimeoutMilliseconds, (file, revision, token) => ReadExactLinesAsync(
+                requestId, request, count, file, revision, token), ct);
+    }
+
+    public Task<LogOperationEnvelope<LogRecentReadResult>> ReadRecentLogsAsync(
+        LogRecentReadQuery request, CancellationToken ct = default)
+    {
         ArgumentNullException.ThrowIfNull(request);
         var requestId = CreateRequestId();
-        var count = request.Count ?? _limits.DefaultReadLineCount;
-        var validation = ValidateReadRequest(
-            request.FileId,
-            request.StartLine,
-            count,
-            request.DateOffsetDays,
-            request.TimeoutMilliseconds);
-        if (request.Anchor is not ("start" or "end") || request.Offset < 0)
-            return Rejected<LogReadLinesResult>(requestId, [Error("invalid_read_range", "anchor must be start or end and offset must be nonnegative.")]);
-        if (!validation.IsEmpty)
-            return Rejected<LogReadLinesResult>(requestId, validation);
+        return ReadConfiguredFileAsync(requestId, request.FileId, 1, request.Count, request.DateOffsetDays,
+            request.TimeoutMilliseconds, (file, revision, token) => ReadRecentWindowAsync(
+                requestId, request.Count, file, revision, token), ct);
+    }
 
-        using var scope = CreateDeadlineScope(request.TimeoutMilliseconds, ct);
+    private async Task<LogOperationEnvelope<T>> ReadConfiguredFileAsync<T>(
+        string requestId, string fileId, int startLine, int count, int dateOffsetDays, int? timeout,
+        Func<ResolvedConfiguredLogFile, string, CancellationToken, Task<LogOperationEnvelope<T>>> read, CancellationToken ct)
+    {
+        using var requestLease = BeginRequest();
+        var validation = ValidateReadRequest(fileId, startLine, count, dateOffsetDays, timeout);
+        if (!validation.IsEmpty)
+            return Rejected<T>(requestId, validation);
+
+        using var scope = CreateDeadlineScope(timeout, ct);
         try
         {
             await _heavyRequestGate.WaitAsync(scope.Token).ConfigureAwait(false);
@@ -182,93 +197,19 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
             {
                 var catalogRead = await _catalogReader.ReadAsync(scope.Token).ConfigureAwait(false);
                 if (!catalogRead.IsSuccess)
-                    return Failure<LogReadLinesResult>(requestId, catalogRead.Error!);
+                    return Failure<T>(requestId, catalogRead.Error!);
 
                 var selection = await ResolveSingleFileAsync(
                     catalogRead.Snapshot!,
-                    request.FileId,
-                    request.DateOffsetDays,
+                    fileId,
+                    dateOffsetDays,
                     scope.Token).ConfigureAwait(false);
                 if (!selection.IsSuccess)
-                    return SelectionFailure<LogReadLinesResult>(requestId, selection);
+                    return SelectionFailure<T>(requestId, selection);
                 if (selection.Files.IsEmpty)
-                    return SelectionFileFailure<LogReadLinesResult>(requestId, selection);
+                    return SelectionFileFailure<T>(requestId, selection);
 
-                var file = selection.Files[0];
-                var provenanceBudget = new ResponseCharacterBudget(_limits.MaximumResponseCharacters / 4);
-                var retainedProvenance = RetainProvenance(file.Provenance, provenanceBudget);
-                var responseBudget = new ResponseCharacterBudget(
-                    _limits.MaximumResponseCharacters - provenanceBudget.Consumed);
-                LogReadLinesResult result;
-                try
-                {
-                    result = await ExecuteDiskOperationAsync(
-                        file.PhysicalPath,
-                        async token =>
-                        {
-                            using var lease = _indexedSessions.AcquireSession(file.PhysicalPath);
-                            if (_useSparseExactReads)
-                            {
-                                var range = new SparseExactLineRequest(request.Anchor == "end", request.StartLine, request.Offset, count);
-                                var exact = await ((IndexedLogSessionLease)lease).ReadSparseExactAsync(range, _limits.MaximumCharactersPerLine,
-                                    responseBudget.Remaining, token).ConfigureAwait(false);
-                                return CreateReadResult(exact.Snapshot.Encoding, _cursorCodec.GetGenerationIdentity(exact.Snapshot.Generation),
-                                    exact.TotalLineCount, exact.Lines);
-                            }
-                            var snapshot = await lease.CaptureCurrentIndexAsync(
-                                [new IndexedLogReadRange(request.Anchor == "end" ? -1 : request.StartLine - 1 + request.Offset, count, request.Anchor == "end" ? request.Offset : null)],
-                                token).ConfigureAwait(false);
-                            var lines = await ReadSnapshotAsync(
-                                lease,
-                                file.PhysicalPath,
-                                snapshot,
-                                responseBudget.Remaining,
-                                token).ConfigureAwait(false);
-                            return CreateReadResult(snapshot.Encoding, _cursorCodec.GetGenerationIdentity(snapshot), snapshot.TotalLineCount, lines);
-                        },
-                        scope.Token).ConfigureAwait(false);
-
-                    LogReadLinesResult CreateReadResult(FileEncoding encoding, string generation, int totalLines,
-                        IReadOnlyList<BoundedIndexedLine> lines)
-                    {
-                        var mapped = MapLines(lines, responseBudget);
-                        return new LogReadLinesResult
-                        {
-                            File = new LogReadFileResult(file.FileId, file.DisplayName, retainedProvenance.Items,
-                                EncodingName(encoding), generation, mapped, Error: null)
-                            {
-                                ProvenanceTotalCount = retainedProvenance.TotalCount,
-                                IsProvenanceTruncated = retainedProvenance.IsTruncated
-                            },
-                            RequestedStartLine = request.StartLine,
-                            RequestedCount = count,
-                            ActualStartLine = mapped.IsEmpty ? null : mapped[0].LineNumber,
-                            ActualEndLine = mapped.IsEmpty ? null : mapped[^1].LineNumber,
-                            TotalLineCount = totalLines
-                        };
-                    }
-                }
-                catch (Exception ex) when (IsPerFileException(ex))
-                {
-                    result = new LogReadLinesResult
-                    {
-                        File = FailedReadFile(file, retainedProvenance, ex),
-                        RequestedStartLine = request.StartLine,
-                        RequestedCount = count
-                    };
-                }
-
-                var truncated = retainedProvenance.IsTruncated ||
-                                responseBudget.IsExhausted ||
-                                result.File?.Lines.Any(static line => line.IsTruncated) == true;
-                return Envelope(
-                    requestId,
-                    selection.CatalogRevision,
-                    isPartial: result.File?.Error != null,
-                    truncated,
-                    GetLineTruncationReasons(result.File?.Lines ?? [], responseBudget, retainedProvenance.IsTruncated),
-                    errors: [],
-                    result);
+                return await read(selection.Files[0], selection.CatalogRevision, scope.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -277,8 +218,159 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
         }
         catch (OperationCanceledException)
         {
-            return Cancelled<LogReadLinesResult>(requestId, ct);
+            return Cancelled<T>(requestId, ct);
         }
+    }
+
+    private async Task<LogOperationEnvelope<LogReadLinesResult>> ReadExactLinesAsync(
+        string requestId, LogReadLinesQuery request, int count, ResolvedConfiguredLogFile file, string revision, CancellationToken ct)
+    {
+        var provenanceBudget = new ResponseCharacterBudget(_limits.MaximumResponseCharacters / 4);
+        var retainedProvenance = RetainProvenance(file.Provenance, provenanceBudget);
+        var responseBudget = new ResponseCharacterBudget(
+            _limits.MaximumResponseCharacters - provenanceBudget.Consumed);
+        LogReadLinesResult result;
+        try
+        {
+            result = await ExecuteDiskOperationAsync(
+                file.PhysicalPath,
+                async token =>
+                {
+                    using var lease = _indexedSessions.AcquireSession(file.PhysicalPath);
+                    if (_useSparseExactReads)
+                    {
+                        var range = new SparseExactLineRequest(request.Anchor == "end", request.StartLine, request.Offset, count);
+                        var exact = await ((IndexedLogSessionLease)lease).ReadSparseExactAsync(range, _limits.MaximumCharactersPerLine,
+                            responseBudget.Remaining, token).ConfigureAwait(false);
+                        return CreateReadResult(exact.Snapshot.Encoding, _cursorCodec.GetGenerationIdentity(exact.Snapshot.Generation),
+                            exact.TotalLineCount, exact.Lines);
+                    }
+                    var snapshot = await lease.CaptureCurrentIndexAsync(
+                        [new IndexedLogReadRange(request.Anchor == "end" ? -1 : request.StartLine - 1 + request.Offset, count, request.Anchor == "end" ? request.Offset : null)],
+                        token).ConfigureAwait(false);
+                    var lines = await ReadSnapshotAsync(
+                        lease,
+                        file.PhysicalPath,
+                        snapshot,
+                        responseBudget.Remaining,
+                        token).ConfigureAwait(false);
+                    return CreateReadResult(snapshot.Encoding, _cursorCodec.GetGenerationIdentity(snapshot), snapshot.TotalLineCount, lines);
+                },
+                ct).ConfigureAwait(false);
+
+            LogReadLinesResult CreateReadResult(FileEncoding encoding, string generation, int totalLines,
+                IReadOnlyList<BoundedIndexedLine> lines)
+            {
+                var mapped = MapLines(lines, responseBudget);
+                return new LogReadLinesResult
+                {
+                    File = new LogReadFileResult(file.FileId, file.DisplayName, retainedProvenance.Items,
+                        EncodingName(encoding), generation, mapped, Error: null)
+                    {
+                        ProvenanceTotalCount = retainedProvenance.TotalCount,
+                        IsProvenanceTruncated = retainedProvenance.IsTruncated
+                    },
+                    RequestedStartLine = request.StartLine,
+                    RequestedCount = count,
+                    ActualStartLine = mapped.IsEmpty ? null : mapped[0].LineNumber,
+                    ActualEndLine = mapped.IsEmpty ? null : mapped[^1].LineNumber,
+                    TotalLineCount = totalLines
+                };
+            }
+        }
+        catch (Exception ex) when (IsPerFileException(ex))
+        {
+            result = new LogReadLinesResult
+            {
+                File = FailedReadFile(file, retainedProvenance, ex),
+                RequestedStartLine = request.StartLine,
+                RequestedCount = count
+            };
+        }
+
+        var truncated = retainedProvenance.IsTruncated ||
+                        responseBudget.IsExhausted ||
+                        result.File?.Lines.Any(static line => line.IsTruncated) == true;
+        return Envelope(
+            requestId,
+            revision,
+            isPartial: result.File?.Error != null,
+            truncated,
+            GetLineTruncationReasons(result.File?.Lines ?? [], responseBudget, retainedProvenance.IsTruncated),
+            errors: [],
+            result);
+    }
+
+    private async Task<LogOperationEnvelope<LogRecentReadResult>> ReadRecentWindowAsync(
+        string requestId, int count, ResolvedConfiguredLogFile file, string revision, CancellationToken ct)
+    {
+        try
+        {
+            return await ExecuteDiskOperationAsync(file.PhysicalPath, async token =>
+            {
+                await using var source = await ByteLogFile.OpenAsync(file.PhysicalPath, FileEncoding.Auto, 0, token)
+                    .ConfigureAwait(false);
+                var window = await ByteWindowReader.ReadAsync(source, new(ByteWindowDirection.End, 0, count), token)
+                    .ConfigureAwait(false);
+                var snapshot = window.Snapshot;
+                var reasons = ImmutableArray.CreateBuilder<string>();
+                var provenance = RetainProvenance(file.Provenance, new ResponseCharacterBudget(_limits.MaximumResponseCharacters / 4));
+                if (provenance.IsTruncated)
+                    reasons.Add("provenance_metadata_limit");
+                var budget = new ResponseCharacterBudget(_limits.MaximumResponseCharacters * 3 / 4);
+                var lines = new List<LogRecentLine>(window.Rows.Count);
+                // Give the newest rows priority when the response text budget is smaller than the window.
+                for (var i = window.Rows.Count - 1; i >= 0; i--)
+                {
+                    var row = window.Rows[i];
+                    if (budget.IsExhausted)
+                    {
+                        reasons.Add("response_text_limit");
+                        break;
+                    }
+                    var text = RecentText(row.Text, budget, out var truncated);
+                    lines.Add(new(row.Bounds.Start, row.PhysicalLineNumber, text, truncated,
+                        row.Bounds.ContentEnd == row.Bounds.NextStart));
+                    if (truncated && !reasons.Contains("line_character_limit"))
+                        reasons.Add("line_character_limit");
+                }
+                lines.Reverse();
+                LogRecentFragment? fragment = null;
+                if (window.Fragment is { } partial)
+                {
+                    reasons.Add("window_byte_limit");
+                    if (!budget.IsExhausted)
+                    {
+                        var text = RecentText(partial.Text, budget, out var clipped);
+                        fragment = new(partial.Start, text, partial.ContinuesBefore, partial.ContinuesAfter || clipped);
+                    }
+                }
+                var trailing = checked((int)(snapshot.RawLength - snapshot.DecodableEnd));
+                if (trailing > 0)
+                    reasons.Add("incomplete_trailing_character");
+                var reachedStart = snapshot.DecodableEnd == snapshot.PreambleLength ||
+                    window.Rows.Count > 0 && window.Rows[0].PhysicalLineNumber == 1;
+                var result = new LogRecentReadResult(
+                    new(file.FileId, file.DisplayName, EncodingName(snapshot.Encoding), provenance.Items, lines.ToImmutableArray()),
+                    count, snapshot.RawLength, window.ManagedBytesRead, reachedStart, trailing,
+                    source.HasUnverifiedChanges(), fragment);
+                return Envelope(requestId, revision, false, reasons.Count > 0, reasons.ToImmutable(), [], result);
+            }, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsPerFileException(ex))
+        {
+            return Rejected<LogRecentReadResult>(requestId, [ToFileError(ex, file.FileId)], revision);
+        }
+    }
+
+    private string RecentText(string text, ResponseCharacterBudget budget, out bool truncated)
+    {
+        var length = Math.Min(text.Length, Math.Min(_limits.MaximumCharactersPerLine, budget.Remaining));
+        if (length > 0 && length < text.Length && char.IsHighSurrogate(text[length - 1]))
+            length--;
+        truncated = length < text.Length;
+        budget.Consume(length);
+        return LogContentSanitizer.Normalize(text[..length]);
     }
 
     public async Task<LogOperationEnvelope<LogReadTailResult>> ReadLogTailAsync(
@@ -702,6 +794,7 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
         effectiveHitsPerFile = ValidateLowerLimit(request.MaxHitsPerFile, _limits.MaximumHitsPerFile, "maxHitsPerFile", "invalid_hit_limit", errors);
         effectiveTotalHits = ValidateLowerLimit(request.MaxTotalHits, _limits.MaximumTotalHits, "maxTotalHits", "invalid_total_hit_limit", errors);
         ValidateLowerLimit(request.MaxQueryHits, _limits.MaximumQueryHits, "maxQueryHits", "invalid_query_hit_limit", errors);
+        ValidateLowerLimit(request.MaxExcerptCharacters, _limits.MaximumCharactersPerLine, "maxExcerptCharacters", "invalid_excerpt_limit", errors);
         if (request.Targets == null || request.Targets.Count == 0)
             errors.Add(Error("targets_required", "At least one configured target is required."));
         else if (request.Targets.Count > _limits.MaximumTargets)
@@ -763,7 +856,8 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
             MaxTotalHits = effectiveTotalHits,
             MaxQueryHits = request.MaxQueryHits ?? _limits.MaximumQueryHits,
             request.IncludeContextBefore,
-            request.IncludeContextAfter
+            request.IncludeContextAfter,
+            request.MaxExcerptCharacters
         });
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(canonical));
     }

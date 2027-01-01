@@ -60,7 +60,7 @@ public sealed partial class HeadlessLogQueryBackend
             ? CreateSearchRequestFingerprint(search, fileLimit, hitsPerFile, totalHits)
             : Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
             {
-                count.EnableHandoff, count.Targets, count.Query, count.ExcludeQuery, count.UseRegex, count.CaseSensitive, count.DateOffsetDays,
+                count.SampleCount, count.SampleStrategy, count.MaxExcerptCharacters, count.EnableHandoff, count.Targets, count.Query, count.ExcludeQuery, count.UseRegex, count.CaseSensitive, count.DateOffsetDays,
                 StartTimestamp = NormalizeFingerprintText(count.StartTimestamp), EndTimestamp = NormalizeFingerprintText(count.EndTimestamp),
                 RelativeWindow = NormalizeFingerprintText(count.RelativeWindow)?.ToLowerInvariant(), BucketSize = NormalizeFingerprintText(count.BucketSize)?.ToLowerInvariant()
             })));
@@ -83,6 +83,7 @@ public sealed partial class HeadlessLogQueryBackend
             var state = transaction.State is QueryTraversal previous ? previous.Clone() : new QueryTraversal
             {
                 ReferenceDate = _today(), DateOffsetDays = search.DateOffsetDays,
+                SampleRequested = count?.SampleCount != null,
                 SearchJson = JsonSerializer.Serialize(search),
                 CountJson = count == null ? null : JsonSerializer.Serialize(count)
             };
@@ -112,12 +113,13 @@ public sealed partial class HeadlessLogQueryBackend
             var timeout = count?.TimeoutMilliseconds ?? search.TimeoutMilliseconds ?? _limits.DefaultTimeoutMilliseconds;
             var budget = new ScanWorkBudget(Math.Max(1, Math.Min(_limits.SearchWorkMilliseconds, timeout * 4 / 5)),
                 _limits.SearchScanBytes, _scanTimestamp);
+            var excerptLimit = count?.MaxExcerptCharacters ?? search.MaxExcerptCharacters ?? _limits.MaximumCharactersPerLine;
             var request = SearchRequest.Create(search.Query, search.UseRegex, search.CaseSensitive, [],
                 SearchRequestSourceMode.DiskSnapshot, SearchRequestUsage.DiskSearch,
                 state.CountTime?.StartTimestamp ?? search.StartTimestamp,
                 state.CountTime?.EndTimestamp ?? search.EndTimestamp,
-                maxHitsPerFile: count != null || search.ResultMode == "countsOnly" ? 0 : null,
-                maxRetainedLineTextLength: _limits.MaximumCharactersPerLine,
+                maxHitsPerFile: !textMode && count?.SampleCount == null ? 0 : null,
+                maxRetainedLineTextLength: excerptLimit,
                 timestampAggregation: state.CountTime?.AggregationPlan);
             request.ExcludeQuery = search.ExcludeQuery;
             state.Predicate = request.Clone();
@@ -177,12 +179,6 @@ public sealed partial class HeadlessLogQueryBackend
                         continue;
                     }
 
-                    if (textMode && state.ReturnedHits >= queryHitLimit)
-                    {
-                        stopReason = "hit_limit";
-                        break;
-                    }
-
                     var followingIndex = state.NextFileIndex + 1;
                     while (followingIndex < state.Files.Count && state.Files[followingIndex].Done)
                         followingIndex++;
@@ -223,11 +219,6 @@ public sealed partial class HeadlessLogQueryBackend
                     var segment = page.Observe(current);
                     if (line.Hit != null && textMode)
                     {
-                        if (segment.Result.Hits.Count >= hitsPerFile || page.Hits >= totalHits)
-                        {
-                            stopReason = "hit_limit";
-                            break;
-                        }
                         if (page.HitBudget.IsExhausted || page.Hits > 0 &&
                             line.Hit.LineText.Length > page.HitBudget.Remaining)
                         {
@@ -257,6 +248,8 @@ public sealed partial class HeadlessLogQueryBackend
                         }
                     }
 
+                    if (count != null && line.Occurrences > 0)
+                        state.RecordCountMatch(count, current.File.FileId, line);
                     SearchResultHelpers.AccountMatchingLine(current.Total, request, line.Occurrences, line.Timestamp);
                     SearchResultHelpers.AccountMatchingLine(segment.Result, request, line.Occurrences, line.Timestamp);
                     segment.Bytes += line.Bytes;
@@ -272,6 +265,13 @@ public sealed partial class HeadlessLogQueryBackend
                     {
                         FinishFile(current);
                         await CloseAsync(current).ConfigureAwait(false);
+                    }
+                    // A full page can return immediately, even if the rest of the file contains no matches.
+                    if (textMode && (state.ReturnedHits >= queryHitLimit || page.Hits >= totalHits ||
+                        !current.Done && segment.Result.Hits.Count >= hitsPerFile))
+                    {
+                        stopReason = "hit_limit";
+                        break;
                     }
                 }
                 if (budget.IsStopped && stopReason == "scope_exhausted")
@@ -323,11 +323,14 @@ public sealed partial class HeadlessLogQueryBackend
                                 }
                                 FlushMisses();
                                 // Only bounded text and occurrence summaries survive read-ahead.
-                                var text = !textMode ? string.Empty :
-                                    line.Hit?.LineText ?? line.Text[..Math.Min(line.Text.Length, _limits.MaximumCharactersPerLine)];
+                                var timestamp = line.Timestamp;
+                                if (count != null && line.Occurrences > 0 && timestamp == null &&
+                                    TimestampParser.TryParseFromLogLine(line.Text, out var parsed))
+                                    timestamp = parsed;
+                                var text = line.Hit?.LineText ?? (textMode ? ClipContext(line.Text, excerptLimit) : string.Empty);
                                 file.Pending.Add(new PendingScanLine(line.Number, LogContentSanitizer.Normalize(text),
-                                    line.Hit, line.Occurrences, line.Timestamp, line.Bytes,
-                                    line.Text.Length > _limits.MaximumCharactersPerLine));
+                                    line.Hit, line.Occurrences, timestamp, line.Bytes,
+                                    line.Text.Length > excerptLimit));
                                 if (line.Hit != null && textMode)
                                 {
                                     desired = Math.Min(desired, pendingLines +
@@ -455,6 +458,13 @@ public sealed partial class HeadlessLogQueryBackend
     {
         if (state.RetainedBytes > _limits.MaximumContinuationSessionBytes)
             throw new ContinuationException("continuation_capacity_exceeded", "query_too_large");
+    }
+
+    private static string ClipContext(string text, int limit)
+    {
+        if (text.Length <= limit)
+            return text;
+        return text[..(char.IsHighSurrogate(text[limit - 1]) ? limit - 1 : limit)];
     }
 
     private static bool NeedsContext(TraversalFile file, LogSearchQuery search, LogCountQuery? count)
@@ -613,8 +623,27 @@ public sealed partial class HeadlessLogQueryBackend
         if (deadline && nextCursor == null)
             reasonsAll = reasonsAll.Add("deadline_exceeded");
         var traversalComplete = state.ResolverFinished && state.Files.All(static file => file.Done);
+        var samples = ImmutableArray.CreateBuilder<LogCountSample>();
+        var sampleTruncated = false;
+        foreach (var (_, sample) in state.Samples)
+        {
+            if (nextCursor != null)
+                break;
+            var required = sample.FileId.Length + sample.Text.Length + (sample.Timestamp?.Length ?? 0);
+            if (required > contentBudget.Remaining)
+            {
+                sampleTruncated = true;
+                break;
+            }
+            contentBudget.Consume(required);
+            samples.Add(sample);
+            sampleTruncated |= sample.IsTruncated;
+        }
         var result = new LogCountResult
         {
+            FirstMatchingTimestamp = state.FirstMatchingTimestamp,
+            LastMatchingTimestamp = state.LastMatchingTimestamp,
+            Samples = state.SampleRequested && nextCursor == null ? samples.ToImmutable() : default,
             HandoffCursor = handoffCursor, TimestampCoverage = Coverage(state),
             MatchingLineCount = state.Files.Sum(static file => file.Total.MatchingLineCount),
             MatchOccurrenceCount = state.Files.Sum(static file => file.Total.MatchOccurrenceCount),
@@ -631,8 +660,13 @@ public sealed partial class HeadlessLogQueryBackend
             FileRecordTotalCount = entries.Length, ReturnedFileRecordCount = files.Count,
             IsFileRecordTruncated = truncated, Statistics = PageStatistics(page, elapsed), EffectiveLimits = _limits
         };
-        return Envelope(requestId, revision, !result.IsComplete, truncated,
-            truncated ? ["count_metadata_limit"] : [], DeadlineErrors(deadline), result);
+        var truncationReasons = ImmutableArray.CreateBuilder<string>();
+        if (truncated)
+            truncationReasons.Add("count_metadata_limit");
+        if (sampleTruncated)
+            truncationReasons.Add("sample_text_limit");
+        return Envelope(requestId, revision, !result.IsComplete, truncated || sampleTruncated,
+            truncationReasons.ToImmutable(), DeadlineErrors(deadline), result);
     }
 
     private static LogTimestampCoverage Coverage(QueryTraversal state) => new(
@@ -656,7 +690,7 @@ public sealed partial class HeadlessLogQueryBackend
 
             if (file.Checkpoint.Reasons.Contains(ResumableLogScanner.FileGrewDuringScan))
                 yield return Error(ResumableLogScanner.FileGrewDuringScan,
-                    "The file grew during the scan and its captured bytes could not be verified. Report the observed evidence. Continue only with the supplied cursor.",
+                    "The file grew during the scan. The original contents could not be verified.",
                     targetId: file.File.FileId);
             if (file.Checkpoint.Reasons.Contains("file_generation_unverified"))
                 yield return Error("file_generation_unverified", "The captured file identity could not be verified.",
@@ -731,18 +765,73 @@ public sealed partial class HeadlessLogQueryBackend
         public int RemainingCandidates;
         public int NextFileIndex;
         public int ReturnedHits;
+        public string? FirstMatchingTimestamp;
+        public string? LastMatchingTimestamp;
+        public long MatchOrdinal;
+        public bool SampleRequested;
+        public List<(long Ordinal, LogCountSample Sample)> Samples = [];
         public List<TraversalFile> Files = [];
+
+        public void RecordCountMatch(LogCountQuery query, string fileId, PendingScanLine line)
+        {
+            if (line.Timestamp is { } timestamp)
+            {
+                FirstMatchingTimestamp ??= timestamp.SourceText;
+                LastMatchingTimestamp = timestamp.SourceText;
+            }
+            if (query.SampleCount is not { } limit)
+                return;
+
+            var ordinal = ++MatchOrdinal;
+            if (Samples.Count == limit)
+            {
+                if (query.SampleStrategy == "first")
+                    return;
+                if (query.SampleStrategy == "last")
+                    Samples.RemoveAt(0);
+                else if (limit == 1)
+                    return;
+                else
+                    RemoveDistributedSample();
+            }
+            Samples.Add((ordinal, new LogCountSample(fileId, line.Number, line.Text,
+                line.Truncated, line.Timestamp?.SourceText)));
+        }
+
+        private void RemoveDistributedSample()
+        {
+            // Keep the first and newest matches. Prefer interior positions on increasingly
+            // coarse power-of-two intervals as the traversal grows.
+            var remove = Samples.Count - 1;
+            var lowest = System.Numerics.BitOperations.TrailingZeroCount(Samples[remove].Ordinal - 1);
+            for (var i = 1; i < Samples.Count - 1; i++)
+            {
+                var priority = System.Numerics.BitOperations.TrailingZeroCount(Samples[i].Ordinal - 1);
+                if (priority < lowest)
+                {
+                    lowest = priority;
+                    remove = i;
+                }
+            }
+            Samples.RemoveAt(remove);
+        }
+
         public QueryTraversal Clone() => new()
         {
             SearchJson = SearchJson, CountJson = CountJson,
             ReferenceDate = ReferenceDate, DateOffsetDays = DateOffsetDays, Predicate = Predicate, CountTime = CountTime, Resolver = Resolver,
             ResolverFinished = ResolverFinished, SelectedFiles = SelectedFiles, RemainingCandidates = RemainingCandidates,
             NextFileIndex = NextFileIndex, ReturnedHits = ReturnedHits,
+            FirstMatchingTimestamp = FirstMatchingTimestamp, LastMatchingTimestamp = LastMatchingTimestamp,
+            MatchOrdinal = MatchOrdinal, SampleRequested = SampleRequested, Samples = Samples.ToList(),
             Files = Files.Select(static file => file.Clone()).ToList()
         };
         public long RetainedBytes => 1024 + (SearchJson.Length + (CountJson?.Length ?? 0)) * 2L + ((Predicate?.Query.Length ?? 0) + (Predicate?.ExcludeQuery?.Length ?? 0) +
             (Predicate?.FromTimestamp?.Length ?? 0) + (Predicate?.ToTimestamp?.Length ?? 0)) * 2L + Files.Sum(static file => file.RetainedBytes) +
-            (Resolver?.SeenPhysicalPathIdentities.Length ?? 0) * 128L;
+            (Resolver?.SeenPhysicalPathIdentities.Length ?? 0) * 128L +
+            ((FirstMatchingTimestamp?.Length ?? 0) + (LastMatchingTimestamp?.Length ?? 0)) * 2L +
+            Samples.Sum(static entry => 128L + 2L * (entry.Sample.FileId.Length + entry.Sample.Text.Length +
+                (entry.Sample.Timestamp?.Length ?? 0)));
     }
 
     private sealed class TraversalFile(ResolvedConfiguredLogFile file, int stableIndex)

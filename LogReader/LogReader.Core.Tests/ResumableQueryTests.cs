@@ -46,7 +46,7 @@ public sealed partial class HeadlessLogQueryBackendTests
             _ => "narrower scope"
         }, error.GetProperty("message").GetString());
         Assert.Equal(envelope.GetRawText(), Assert.IsType<TextContentBlock>(Assert.Single(response.Content)).Text);
-        var schema = McpLogTools.CreateToolCollection(backend)[count ? "count_logs" : "search_logs"].ProtocolTool.OutputSchema!.Value;
+        var schema = McpLogTools.CreateToolCollection(backend)[count ? "count_disk_logs" : "search_disk_logs"].ProtocolTool.OutputSchema!.Value;
         var errorSchema = schema.GetProperty("properties").GetProperty("issues").GetProperty("items");
         Assert.True(errorSchema.GetProperty("properties").TryGetProperty("reason", out _));
         Assert.DoesNotContain("reason", errorSchema.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
@@ -242,7 +242,7 @@ public sealed partial class HeadlessLogQueryBackendTests
     public async Task ResumableSearch_CancelledTextAdvanceDoesNotSpendQueryHitAllowance()
     {
         var path = await CreateFileAsync("cancel-cap.log",
-            "needle\nneedle\n" + string.Join('\n', Enumerable.Repeat("other", 100)) + "\nneedle\nneedle");
+            "needle\nneedle\nneedle\n" + string.Join('\n', Enumerable.Repeat("other", 100)) + "\nneedle\nneedle");
         using var cancellation = new CancellationTokenSource();
         var cancel = false;
         var ticks = 0;
@@ -256,10 +256,10 @@ public sealed partial class HeadlessLogQueryBackendTests
         LogSearchQuery Query(string? cursor) => new()
         {
             Targets = [new(ConfiguredLogTargetKind.LogFile, "file")], Query = "needle",
-            Cursor = cursor, MaxQueryHits = 3, MaxTotalHits = 1
+            Cursor = cursor, MaxQueryHits = 4, MaxTotalHits = 2
         };
         var first = await backend.SearchLogsAsync(Query(null));
-        Assert.Equal(1, first.Result!.QueryReturnedHitCount);
+        Assert.Equal(2, first.Result!.QueryReturnedHitCount);
         var cursor = Assert.IsType<string>(first.Result.NextCursor);
         cancel = true;
         var abandoned = await backend.SearchLogsAsync(Query(cursor), cancellation.Token);
@@ -267,13 +267,10 @@ public sealed partial class HeadlessLogQueryBackendTests
         cancel = false;
         var resumed = await backend.SearchLogsAsync(Query(cursor));
         Assert.Empty(resumed.Errors);
-        Assert.Equal(2, resumed.Result!.QueryReturnedHitCount);
-        Assert.Equal(2, Assert.Single(resumed.Result.Files.SelectMany(file => file.Hits)).LineNumber);
-        var final = await backend.SearchLogsAsync(Query(resumed.Result.NextCursor));
-        Assert.Empty(final.Errors);
-        Assert.Equal(3, final.Result!.QueryReturnedHitCount);
-        Assert.Null(final.Result.NextCursor);
-        Assert.Contains("query_hit_limit", final.Result.IncompleteReasons);
+        Assert.Equal(4, resumed.Result!.QueryReturnedHitCount);
+        Assert.Equal(new long[] { 3, 104 }, resumed.Result.Files.SelectMany(file => file.Hits).Select(hit => hit.LineNumber));
+        Assert.Null(resumed.Result.NextCursor);
+        Assert.Contains("query_hit_limit", resumed.Result.IncompleteReasons);
     }
 
     [Fact]
@@ -296,7 +293,7 @@ public sealed partial class HeadlessLogQueryBackendTests
         Assert.True(envelope.GetProperty("isPartial").GetBoolean());
         Assert.True(envelope.GetProperty("isTruncated").GetBoolean());
         Assert.Equal(envelope.GetRawText(), Assert.IsType<TextContentBlock>(Assert.Single(response.Content)).Text);
-        var schema = McpLogTools.CreateToolCollection(backend)["search_logs"].ProtocolTool;
+        var schema = McpLogTools.CreateToolCollection(backend)["search_disk_logs"].ProtocolTool;
         Assert.True(schema.InputSchema.GetProperty("properties").TryGetProperty("maxQueryHits", out _));
         Assert.Contains("queryReturnedHitCount", schema.OutputSchema!.Value.ToString(), StringComparison.Ordinal);
     }
@@ -318,14 +315,30 @@ public sealed partial class HeadlessLogQueryBackendTests
     }
 
     [Fact]
+    public async Task ResumableSearch_ReturnsFullPageBeforeScanningUnmatchedSuffix()
+    {
+        var path = await CreateFileAsync("early-return.log", "hit\n" + new string('x', 100_000));
+        using var backend = CreateBackend(CreateSnapshot(("file", path)));
+        var first = await backend.SearchLogsAsync(new()
+        {
+            Targets = [new(ConfiguredLogTargetKind.LogFile, "file")], Query = "hit", MaxTotalHits = 1
+        });
+        Assert.Equal(4, first.Result!.Statistics.BytesEvaluated);
+        var final = await backend.ContinueLogSearchAsync(Assert.IsType<string>(first.Result.NextCursor));
+        Assert.True(final.Result!.IsQueryComplete);
+        Assert.Equal(1, final.Result.MatchingLineCount);
+        Assert.Equal(100_000, final.Result.Statistics.BytesEvaluated);
+    }
+
+    [Fact]
     public async Task McpSearch_DefaultProfileAcceptsTwoHundredFilesWithThirtySecondTimeout()
     {
         var paths = await CreateFilesAsync("profile", 201);
         using var backend = CreateBackend(CreateSnapshot(paths.Select((path, index) => ($"file-{index}", path)).ToArray()));
         var status = await backend.GetStatusAsync();
         var limits = status.Result!.Limits;
-        Assert.Equal(5_000, limits.SearchWorkMilliseconds);
-        Assert.Equal(256L * 1024 * 1024, limits.SearchScanBytes);
+        Assert.Equal(20_000, limits.SearchWorkMilliseconds);
+        Assert.Equal(1024L * 1024 * 1024, limits.SearchScanBytes);
         Assert.Equal(200, limits.MaximumFiles);
         Assert.Equal(200, limits.MaximumHitsPerFile);
         Assert.Equal(2_000, limits.MaximumTotalHits);
@@ -344,6 +357,14 @@ public sealed partial class HeadlessLogQueryBackendTests
         Assert.Empty(final.Errors);
         Assert.Equal(201, final.Result!.QueryReturnedHitCount);
         Assert.True(final.Result.IsQueryComplete);
+
+        var count = await backend.CountLogsAsync(new LogCountQuery
+        {
+            Targets = [new(ConfiguredLogTargetKind.Dashboard, "dashboard")], Query = "line"
+        });
+        Assert.True(count.Result!.IsComplete);
+        Assert.Equal(201, count.Result.MatchingLineCount);
+        Assert.Null(count.Result.NextCursor);
     }
 
     [Fact]

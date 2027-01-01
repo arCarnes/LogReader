@@ -13,7 +13,7 @@ internal static class SearchResultHelpers
         {
             LineNumber = lineNumber,
             LineText = retained.Text,
-            MatchStart = retained.PrefixLength + Math.Max(start, retained.WindowStart) - retained.WindowStart,
+            MatchStart = retained.PrefixLength + Math.Clamp(start, retained.WindowStart, retained.WindowEnd) - retained.WindowStart,
             MatchLength = Math.Max(0, Math.Min(start + length, retained.WindowEnd) - Math.Max(start, retained.WindowStart)),
             OriginalMatchStart = start,
             OriginalMatchLength = length,
@@ -69,6 +69,7 @@ internal static class SearchResultHelpers
         {
             var start = Math.Min(Math.Max(0, matchStart), Math.Max(0, line.Length - maxLength));
             var end = Math.Min(line.Length, start + maxLength);
+            AlignSurrogateBoundaries(line, ref start, ref end);
             return new RetainedLineText(line.Substring(start, end - start), start, end, 0);
         }
 
@@ -76,6 +77,7 @@ internal static class SearchResultHelpers
         var contextBefore = Math.Max(0, (contentLength - matchLength) / 2);
         var windowStart = Math.Clamp(matchStart - contextBefore, 0, Math.Max(0, line.Length - contentLength));
         var windowEnd = Math.Min(line.Length, windowStart + contentLength);
+        AlignSurrogateBoundaries(line, ref windowStart, ref windowEnd);
         var hasPrefix = windowStart > 0;
         var hasSuffix = windowEnd < line.Length;
 
@@ -93,6 +95,14 @@ internal static class SearchResultHelpers
             windowStart,
             windowEnd,
             hasPrefix ? marker.Length : 0);
+    }
+
+    private static void AlignSurrogateBoundaries(string line, ref int start, ref int end)
+    {
+        if (start > 0 && start < line.Length && char.IsLowSurrogate(line[start]) && char.IsHighSurrogate(line[start - 1]))
+            start++;
+        if (end > start && end < line.Length && char.IsHighSurrogate(line[end - 1]) && char.IsLowSurrogate(line[end]))
+            end--;
     }
 
     internal sealed record RetainedLineText(

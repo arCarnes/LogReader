@@ -11,8 +11,8 @@ public sealed class UncPerformanceProtocolTests
     public void ToolValidation_AcceptsEquivalentStructuredTextAndSuccessfulOutcomes(bool includeErrors)
     {
         using var structured = JsonDocument.Parse(includeErrors
-            ? "{\"schemaVersion\":5,\"status\":\"success\",\"data\":{\"count\":1},\"issues\":[]}"
-            : "{\"schemaVersion\":5,\"status\":\"partial\",\"data\":{\"count\":1},\"issues\":[{\"code\":\"file_error\"}]}");
+            ? "{\"schemaVersion\":6,\"status\":\"success\",\"data\":{\"count\":1},\"issues\":[]}"
+            : "{\"schemaVersion\":6,\"status\":\"partial\",\"data\":{\"count\":1},\"issues\":[{\"code\":\"file_error\"}]}");
         var response = JsonSerializer.SerializeToElement(new
         {
             content = new[] { new { type = "text", text = structured.RootElement.GetRawText() } },
@@ -31,7 +31,7 @@ public sealed class UncPerformanceProtocolTests
     {
         var envelope = JsonSerializer.SerializeToElement(new
         {
-            schemaVersion = 5, data = new { count = 1 }, status = failure == "envelope-error" ? "error" : "success",
+            schemaVersion = 6, data = new { count = 1 }, status = failure == "envelope-error" ? "error" : "success",
             issues = failure == "envelope-error" ? new[] { new { code = "fixture_error" } } : []
         });
         var text = new { type = "text", text = failure == "text-mismatch" ? "{\"result\":{\"count\":2},\"errors\":[]}" : envelope.GetRawText() };

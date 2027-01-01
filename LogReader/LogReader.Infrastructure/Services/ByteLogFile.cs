@@ -24,10 +24,12 @@ internal sealed class ByteLogFile : IByteLogSource, IDisposable, IAsyncDisposabl
     private readonly byte[] _prefix;
     private readonly byte[] _suffix;
     private readonly bool _exactPhysicalLines;
+    private readonly DateTime _capturedWriteTime;
 
     private ByteLogFile(string path, FileStream handle, ByteLogSnapshot snapshot, byte[] prefix, byte[] suffix,
-        bool exactPhysicalLines)
-        => (_path, _handle, Snapshot, _prefix, _suffix, _exactPhysicalLines) = (path, handle, snapshot, prefix, suffix, exactPhysicalLines);
+        bool exactPhysicalLines, DateTime capturedWriteTime)
+        => (_path, _handle, Snapshot, _prefix, _suffix, _exactPhysicalLines, _capturedWriteTime) =
+            (path, handle, snapshot, prefix, suffix, exactPhysicalLines, capturedWriteTime);
 
     public ByteLogSnapshot Snapshot { get; }
 
@@ -111,7 +113,7 @@ internal sealed class ByteLogFile : IByteLogSource, IDisposable, IAsyncDisposabl
                 ? GetPhysicalEnd(encoding, metadata.Length, head.AsSpan(0, headLength))
                 : GetDecodableEnd(encoding, preamble, metadata.Length, suffix);
             var snapshot = new ByteLogSnapshot(metadata.GenerationToken, revision, encoding, preamble, metadata.Length, decodableEnd);
-            var file = new ByteLogFile(fullPath, handle, snapshot, prefix, suffix, exactPhysicalLines);
+            var file = new ByteLogFile(fullPath, handle, snapshot, prefix, suffix, exactPhysicalLines, metadata.LastWriteTimeUtc);
             await file.ValidateAsync(ct).ConfigureAwait(false);
             return file;
         }
@@ -149,6 +151,14 @@ internal sealed class ByteLogFile : IByteLogSource, IDisposable, IAsyncDisposabl
         public ValueTask<int> ReadAsync(Memory<byte> bytes, long offset, CancellationToken ct)
             => file.ReadPayloadAsync(operation, bytes, offset, ct);
         public ValueTask ValidateAsync(CancellationToken ct) => file.ValidateAsync(ct);
+    }
+
+    internal bool HasUnverifiedChanges()
+    {
+        var current = ReadMetadata(_handle);
+        ValidateMetadata(current);
+        return !Snapshot.Generation.IsKnown || current.Length != Snapshot.RawLength ||
+            current.LastWriteTimeUtc != _capturedWriteTime;
     }
 
     public async ValueTask ValidateAsync(CancellationToken ct)

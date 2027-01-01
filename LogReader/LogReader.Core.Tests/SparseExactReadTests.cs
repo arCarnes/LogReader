@@ -137,9 +137,12 @@ public sealed partial class HeadlessLogQueryBackendTests
             };
             await CallAsync("server_status");
             await CallAsync("list_log_tree");
+            var recent = await CallAsync("read_recent_logs", new() { ["fileId"] = "small" });
+            Assert.Equal(3, recent.GetProperty("data").GetProperty("file").GetProperty("lines").GetArrayLength());
+            Assert.Equal(0, cache.GetSnapshot().RetainedSessions);
 
             smallQuery["enableHandoff"] = true;
-            var search = await CallAsync("search_logs", smallQuery);
+            var search = await CallAsync("search_disk_logs", smallQuery);
             smallQuery.Remove("enableHandoff");
             var handoff = await CallAsync("start_log_monitor_from_snapshot", new()
             {
@@ -151,11 +154,14 @@ public sealed partial class HeadlessLogQueryBackendTests
             Assert.True(poll.GetProperty("data").GetProperty("isIdle").GetBoolean());
             await CallAsync("stop_log_monitor", Cursor(poll));
 
-            foreach (var (start, resume) in new[] { ("search_logs", "continue_log_search"), ("count_logs", "continue_log_count") })
+            foreach (var (start, resume) in new[] { ("search_disk_logs", "continue_disk_search"), ("count_disk_logs", "continue_disk_count") })
             {
                 var first = await CallAsync(start, largeQuery);
+                Assert.Equal(resume, first.GetProperty("continuation").GetProperty("tool").GetString());
+                Assert.False(first.GetProperty("data").GetProperty("searchFinished").GetBoolean());
+                Assert.False(first.GetProperty("data").GetProperty("countExact").GetBoolean());
                 var completed = await CallAsync(resume, Cursor(first));
-                Assert.True(completed.GetProperty("data").GetProperty("isTraversalComplete").GetBoolean());
+                Assert.True(completed.GetProperty("data").GetProperty("searchFinished").GetBoolean());
             }
             Assert.Equal(0, cache.GetSnapshot().RetainedSessions);
 

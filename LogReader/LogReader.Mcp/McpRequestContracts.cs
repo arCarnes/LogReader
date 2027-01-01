@@ -27,6 +27,9 @@ internal sealed class McpSnapshotRequest
     public string? EndTimestamp { get; init; }
     public string? RelativeWindow { get; init; }
     public string BucketSize { get; init; } = "none";
+    public int? SampleCount { get; init; }
+    public int MaxExcerptCharacters { get; init; } = 512;
+    public string? SampleStrategy { get; init; }
     public int? MaxFiles { get; init; }
     public int? MaxHitsPerFile { get; init; }
     public int? MaxTotalHits { get; init; }
@@ -43,7 +46,8 @@ internal sealed class McpSnapshotRequest
         Targets = Targets.Select(t => t.ToCore()).ToArray(), Query = Query, ExcludeQuery = ExcludeQuery,
         UseRegex = UseRegex, CaseSensitive = CaseSensitive, DateOffsetDays = DateOffsetDays,
         StartTimestamp = StartTimestamp, EndTimestamp = EndTimestamp, RelativeWindow = RelativeWindow,
-        MaxFiles = MaxFiles, MaxHitsPerFile = MaxHitsPerFile, MaxTotalHits = MaxTotalHits, MaxQueryHits = MaxQueryHits,
+        MaxFiles = MaxFiles, MaxHitsPerFile = MaxHitsPerFile, MaxTotalHits = MaxTotalHits, MaxQueryHits = SampleCount ?? MaxQueryHits,
+        MaxExcerptCharacters = MaxExcerptCharacters,
         IncludeContextBefore = IncludeContextBefore, IncludeContextAfter = IncludeContextAfter,
         TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff, ResultMode = "samples"
     };
@@ -53,7 +57,8 @@ internal sealed class McpSnapshotRequest
         Targets = Targets.Select(t => t.ToCore()).ToArray(), Query = Query, ExcludeQuery = ExcludeQuery,
         UseRegex = UseRegex, CaseSensitive = CaseSensitive, DateOffsetDays = DateOffsetDays,
         StartTimestamp = StartTimestamp, EndTimestamp = EndTimestamp, RelativeWindow = RelativeWindow,
-        BucketSize = BucketSize, TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff
+        BucketSize = BucketSize, SampleCount = SampleCount, SampleStrategy = SampleStrategy,
+        MaxExcerptCharacters = MaxExcerptCharacters, TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff
     };
 
     public LogMonitorQuery Monitor() => new()
@@ -66,6 +71,7 @@ internal sealed class McpSnapshotRequest
 }
 
 internal sealed record McpContinueRequest(string Cursor, int? TimeoutMilliseconds = null, bool IncludeStatistics = false);
+internal sealed record McpRecentReadRequest(string FileId, int Count = 50, int DateOffsetDays = 0, int? TimeoutMilliseconds = null);
 internal sealed record McpReadRequest(string FileId, string Anchor = "start", int Offset = 0, int? Count = null,
     int DateOffsetDays = 0, int? TimeoutMilliseconds = null);
 internal sealed record McpPollRequest(string Cursor, int MaxFiles = 10, int? MaxLines = null, int? TimeoutMilliseconds = null);
@@ -80,7 +86,7 @@ internal static class McpInputSchemas
     {
         var p = new JsonObject();
         var required = new JsonArray();
-        if (name is "search_logs" or "count_logs" or "start_log_monitor")
+        if (name is "search_disk_logs" or "count_disk_logs" or "start_log_monitor")
         {
             p["targets"] = new JsonObject
             {
@@ -99,17 +105,26 @@ internal static class McpInputSchemas
             if (name != "start_log_monitor")
             {
                 p["includeStatistics"] = Flag(); p["enableHandoff"] = Flag();
+                p["maxExcerptCharacters"] = Number(1, 4096, "Characters per example or context line. Default 512.");
             }
-            if (name == "count_logs")
+            if (name == "count_disk_logs")
+            {
                 p["bucketSize"] = Choice("none", "minute", "hour", "day");
-            if (name == "search_logs")
+                p["sampleCount"] = Number(1, LogCountQuery.MaximumSamples, "Maximum matching lines to return with the final count. Counting continues after the sample fills.");
+                p["sampleStrategy"] = Choice("first", "last", "distributed");
+                p["sampleStrategy"]!["description"] = "Requires sampleCount. Default distributed. Order follows the captured file traversal.";
+            }
+            if (name == "search_disk_logs")
             {
                 p["maxFiles"] = Number(1, 200);
-                foreach (var key in new[] { "maxHitsPerFile", "maxTotalHits", "maxQueryHits" }) p[key] = Number();
+                p["maxHitsPerFile"] = Number(description: "Hits per file per response (default 200).");
+                p["maxTotalHits"] = Number(description: "Hits across all files per response (default 2,000).");
+                p["sampleCount"] = Number(1, 10_000, "Examples across the entire search. Reaching this limit ends the search with limited coverage.");
+                p["maxQueryHits"] = Number(1, 10_000, "Same query-wide limit as sampleCount. Use only one. Default 10,000.");
                 p["includeContextBefore"] = Number(0); p["includeContextAfter"] = Number(0);
             }
         }
-        if (name is "continue_log_search" or "continue_log_count" or "poll_log_monitor" or "stop_log_monitor")
+        if (name is "continue_disk_search" or "continue_disk_count" or "poll_log_monitor" or "stop_log_monitor")
         {
             p["cursor"] = Text(1024, "Opaque returned cursor. Lost continuity requires reporting the gap; never restart automatically.");
             required.Add("cursor");
@@ -126,12 +141,17 @@ internal static class McpInputSchemas
         }
         if (name is "start_log_monitor" or "start_log_monitor_from_snapshot")
             p["observeForMilliseconds"] = Number(1, 86_400_000);
-        if (name == "read_log_lines")
+        if (name is "read_log_lines" or "read_recent_logs")
         {
             p["fileId"] = Text(256, "Required configured logFile ID from list_log_tree."); required.Add("fileId");
-            p["anchor"] = Choice("start", "end");
-            p["offset"] = Number(0, description: "Physical lines to skip from the anchor; default 0. End offsets skip newest lines first.");
-            p["count"] = Number(description: "Physical lines; omitted uses the server default. Lines are returned chronologically.");
+            if (name == "read_log_lines")
+            {
+                p["anchor"] = Choice("start", "end");
+                p["offset"] = Number(0, description: "Physical lines to skip from the anchor; default 0. End offsets skip newest lines first.");
+                p["count"] = Number(description: "Physical lines; omitted uses the server default. Lines are returned chronologically.");
+            }
+            else
+                p["count"] = Number(1, 1000, "Newest physical lines, default 50. The bounded window may return fewer.");
             p["dateOffsetDays"] = Number(0);
         }
         if (name == "list_log_tree")
@@ -142,7 +162,10 @@ internal static class McpInputSchemas
             p["expectedCatalogRevision"] = Text(256, "Repeat the first page's catalogRevision with subsequent startIndex pages.");
         }
         if (name is not ("list_log_tree" or "server_status")) p["timeoutMilliseconds"] = Number();
-        return Object(p, required.Select(n => n!.GetValue<string>()).ToArray());
+        var schema = Object(p, required.Select(n => n!.GetValue<string>()).ToArray());
+        if (name == "search_disk_logs")
+            schema["not"] = new JsonObject { ["required"] = new JsonArray("sampleCount", "maxQueryHits") };
+        return schema;
     }
 
     private static JsonObject Object(JsonObject properties, params string[] required) => new()

@@ -47,11 +47,11 @@ internal static partial class McpWorkflowMeasurements
         {
             if (scenario.StartsWith("handoff-", StringComparison.Ordinal))
             {
-                var snapshot = await client.CallAsync(scenario == "handoff-count" ? "count_logs" : "search_logs",
+                var snapshot = await client.CallAsync(scenario == "handoff-count" ? "count_disk_logs" : "search_disk_logs",
                     new { targets, query = "é", enableHandoff = true }, ct);
                 RejectIncompleteEnvelope(snapshot);
                 RejectFileErrors(snapshot);
-                if (!snapshot.Result.GetProperty("isTraversalComplete").GetBoolean() ||
+                if (!snapshot.Result.GetProperty("searchFinished").GetBoolean() ||
                     snapshot.Result.GetProperty("matchingLineCount").GetInt64() != 0 ||
                     snapshot.Cursor != null)
                     throw new InvalidOperationException("Handoff source was not a complete frozen zero-match snapshot.");

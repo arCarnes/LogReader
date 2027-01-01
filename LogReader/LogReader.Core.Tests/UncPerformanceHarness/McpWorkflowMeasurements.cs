@@ -192,7 +192,7 @@ internal static partial class McpWorkflowMeasurements
         var startupMilliseconds = await client.InitializeAsync(ct);
         var tools = await client.ListToolsAsync(ct);
         var toolNames = tools.GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()).Order().ToArray();
-        if (!toolNames.SequenceEqual(new[] { "continue_log_count", "continue_log_search", "count_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "search_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor" }))
+        if (!toolNames.SequenceEqual(new[] { "continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "read_recent_logs", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor" }))
             throw new InvalidOperationException("MCP tool surface changed.");
         var status = await client.CallAsync("server_status", new { }, ct);
         var limits = status.Result.GetProperty("queryBackend").GetProperty("limits").Clone();
@@ -322,10 +322,12 @@ internal static partial class McpWorkflowMeasurements
                         ["includeStatistics"] = true,
                         ["timeoutMilliseconds"] = 30000, ["cursor"] = cursor
                     };
-                    var tool = operation == "count" ? "count_logs" : "search_logs";
+                    var tool = operation == "count" ? "count_disk_logs" : "search_disk_logs";
+                    if (cursor == null && operation == "search-snapshot")
+                        arguments["maxExcerptCharacters"] = 4096;
                     if (cursor != null)
                     {
-                        tool = operation == "count" ? "continue_log_count" : "continue_log_search";
+                        tool = operation == "count" ? "continue_disk_count" : "continue_disk_search";
                         arguments.Remove("targets"); arguments.Remove("query");
                     }
                     else arguments.Remove("cursor");
@@ -343,8 +345,8 @@ internal static partial class McpWorkflowMeasurements
                     cursor = response.Cursor;
                     if (calls > 1024) throw new InvalidOperationException("Snapshot did not converge.");
                 } while (cursor != null);
-                if (!result.GetProperty("scanComplete").GetBoolean() ||
-                    !result.GetProperty("isTraversalComplete").GetBoolean() || result.GetProperty("failedFileCount").GetInt32() != 0 ||
+                if (!result.GetProperty("countExact").GetBoolean() ||
+                    !result.GetProperty("searchFinished").GetBoolean() || result.GetProperty("failedFileCount").GetInt32() != 0 ||
                     result.GetProperty("searchedFileCount").GetInt32() != scope.Files.Length ||
                     result.GetProperty("matchingLineCount").GetInt64() != (scope.Label == "unc-verification" ? 0 : reference.Sum(r => r.Matches)) ||
                     result.GetProperty("matchOccurrenceCount").GetInt64() != (scope.Label == "unc-verification" ? 0 : reference.Sum(r => r.Occurrences)) ||

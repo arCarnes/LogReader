@@ -22,6 +22,9 @@ public interface ILogQueryBackend : IDisposable
     Task<LogOperationEnvelope<LogCountResult>> ContinueLogCountAsync(
         string cursor, int? timeoutMilliseconds = null, CancellationToken ct = default);
 
+    Task<LogOperationEnvelope<LogRecentReadResult>> ReadRecentLogsAsync(
+        LogRecentReadQuery request, CancellationToken ct = default);
+
     Task<LogOperationEnvelope<LogReadLinesResult>> ReadLogLinesAsync(
         LogReadLinesQuery request,
         CancellationToken ct = default);

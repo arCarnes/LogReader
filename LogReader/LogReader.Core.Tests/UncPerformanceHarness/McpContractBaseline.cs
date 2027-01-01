@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using LogReader.Core.Models;
 
 internal static class McpContractBaseline
 {
@@ -29,8 +30,8 @@ internal static class McpContractBaseline
         var chunk = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(new string('x', 1023) + "\n", 1024)));
         await using (var stream = new FileStream(large, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
-            // Cross the baseline's 256 MiB scan limit, even if the time slice does not expire.
-            for (var i = 0; i < 257; i++)
+            // Cross the default scan limit even if the time slice does not expire.
+            for (var i = 0; i <= LogQueryEffectiveLimits.Default.SearchScanBytes / chunkBytes; i++)
                 await stream.WriteAsync(chunk.AsMemory(0, chunkBytes), ct);
         }
         var fixtures = new[] { await DescribeFixtureAsync("small", small, ct), await DescribeFixtureAsync("large", large, ct) };
@@ -52,8 +53,8 @@ internal static class McpContractBaseline
         await client.InitializeAsync(ct);
         var schema = (await client.ListToolsAsync(ct)).GetProperty("tools").EnumerateArray()
             .OrderBy(ToolName, StringComparer.Ordinal).ToArray();
-        string[] toolNames = ["continue_log_count", "continue_log_search", "count_logs", "list_log_tree", "poll_log_monitor",
-            "read_log_lines", "search_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"];
+        string[] toolNames = ["continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor",
+            "read_log_lines", "read_recent_logs", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"];
         if (!schema.Select(ToolName).SequenceEqual(toolNames) || schema.Any(tool => !tool.TryGetProperty("outputSchema", out _)))
             throw new IOException("The public tools or advertised schemas differ from the baseline scope.");
 
@@ -62,6 +63,10 @@ internal static class McpContractBaseline
         var continuationTargets = new[] { new { kind = "logFile", id = "large" } };
         await ObserveAsync("status-cold", "server_status", new { });
         await ObserveAsync("catalog", "list_log_tree", new { maxDepth = 2 });
+        var recent = await ObserveAsync("recent-end", "read_recent_logs", new { fileId = "small", count = 2 });
+        if (recent.Result.GetProperty("file").GetProperty("lines").GetArrayLength() != 2 ||
+            recent.Result.TryGetProperty("totalLineCount", out _))
+            throw new IOException("The recent window did not return the expected rows.");
         var cold = await ObserveAsync("physical-start-cold", "read_log_lines", new { fileId = "small", anchor = "start", count = 3 });
         var warm = await ObserveAsync("physical-start-warm", "read_log_lines", new { fileId = "small", anchor = "start", count = 3 });
         if (cold.Result.GetProperty("totalLineCount").GetInt32() != 4 ||
@@ -70,9 +75,9 @@ internal static class McpContractBaseline
         await ObserveAsync("physical-end-warm", "read_log_lines", new { fileId = "small", anchor = "end", offset = 1, count = 2 });
         await ObserveAsync("physical-out-of-range", "read_log_lines", new { fileId = "small", anchor = "start", offset = 100 });
         await ObserveAsync("status-warm", "server_status", new { });
-        var snapshot = await ObserveAsync("search-with-context", "search_logs", new { targets, query = "needle", includeContextBefore = 1,
+        var snapshot = await ObserveAsync("search-with-context", "search_disk_logs", new { targets, query = "needle", includeContextBefore = 1,
             includeContextAfter = 1, enableHandoff = true });
-        await ObserveAsync("count", "count_logs", new { targets, query = "needle" });
+        await ObserveAsync("count", "count_disk_logs", new { targets, query = "needle" });
         var monitor = await ObserveAsync("monitor-start", "start_log_monitor", new { targets, query = "needle" });
         var idle = await ObserveAsync("monitor-idle", "poll_log_monitor", new { cursor = RequiredCursor(monitor) });
         if (!idle.Result.GetProperty("isIdle").GetBoolean())
@@ -86,7 +91,7 @@ internal static class McpContractBaseline
         var resumed = await ObserveAsync("monitor-handoff", "start_log_monitor_from_snapshot", new { handoffCursor = handoff });
         await ObserveAsync("handoff-release", "stop_log_monitor", new { cursor = RequiredCursor(resumed) });
 
-        foreach (var (start, continuation) in new[] { ("search_logs", "continue_log_search"), ("count_logs", "continue_log_count") })
+        foreach (var (start, continuation) in new[] { ("search_disk_logs", "continue_disk_search"), ("count_disk_logs", "continue_disk_count") })
         {
             var page = await ObserveAsync(start + "-bounded", start, new { targets = continuationTargets, query = "needle",
                 includeStatistics = true });
@@ -98,7 +103,7 @@ internal static class McpContractBaseline
                 page = await ObserveAsync($"{continuation}-{i}", continuation, new { cursor, includeStatistics = true });
                 if (page.Cursor is not { } next)
                 {
-                    if (!page.Result.GetProperty("isTraversalComplete").GetBoolean())
+                    if (!page.Result.GetProperty("searchFinished").GetBoolean())
                         throw new IOException("The continuation stopped before completing its traversal.");
                     break;
                 }
