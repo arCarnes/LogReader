@@ -303,8 +303,8 @@ Cache ownership is process-scoped. Every MCP process has a unique owner director
 Contract evolution rules:
 
 - Keep Core request and result types independent of the MCP SDK. `McpRequestContracts.cs` defines the public wire DTOs and closed input schemas. `McpV2Tools.cs` registers those schemas and uses them to validate arguments before binding and backend invocation. Initial search and count require `targets`, with a `kind` and `id` for each selector.
-- `McpV2Response.cs` projects backend results into the version 5 envelope. Use `issues` for actionable details such as argument paths, and `continuation` for the next call. Set MCP `isError` only when `status` is `error`. Return identical JSON in text and structured content.
-- Preserve captured file extents across search and count continuations. Ordinary appends outside those extents leave `scanComplete` unchanged. Continue with the returned cursor and surface actual integrity or continuity failures.
+- `McpV2Response.cs` projects backend results into the version 6 envelope. Put `nextAction` before `data`. Use `notices` for evidence qualifications, `issues` for actionable details and `continuation` for the next call. Set MCP `isError` only when `status` is `error`. Return identical JSON in text and structured content.
+- Preserve captured file extents across search and count continuations. Growth outside the captured extent requires an integrity notice and `countExact: false`. Follow the returned continuation until the query ends, then report the observed evidence.
 - Keep tool names, structured schemas, annotations, bounds, documentation, and tests synchronized.
 - Accept typed configured IDs only; re-resolve current persisted membership before every file operation or retry.
 - Preserve protocol-only stdout. Diagnostics must be sanitized and use stderr or the existing diagnostic path.
@@ -321,7 +321,7 @@ pwsh -NoProfile -File .\packaging\scripts\Test-McpStdioArtifact.ps1 -ExecutableP
 
 Before release, also run the full solution build/tests and `packaging\Publish-All.ps1`. Record executable, portable zip, MSI, default-UI startup/idle, and representative headless request measurements. Active MCP client processes must be stopped before installer replacement testing.
 
-For an MCP contract cutover, test the packaged server in fresh Codex and Claude Code sessions after restarting the MCP connection and refreshing tool discovery. Verify that each client discovers a configured file ID, supplies `targets` to `count_logs`, and finishes a search on a continuously appending fixture using the returned continuation without starting a second search. Record this separately from the direct stdio smoke, which checks the server's published schema and responses.
+For an MCP contract cutover, test the packaged server in fresh Codex and Claude Code sessions after restarting the MCP connection and refreshing tool discovery. Verify that each client discovers a configured file ID, supplies `targets` to `count_disk_logs`, and finishes a search on a continuously appending fixture using the returned continuation without starting a second search. Record this separately from the direct stdio smoke, which checks the server's published schema and responses.
 
 ## Application and launcher release workflow
 

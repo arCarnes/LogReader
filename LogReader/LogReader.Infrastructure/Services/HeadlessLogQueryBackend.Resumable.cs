@@ -656,7 +656,7 @@ public sealed partial class HeadlessLogQueryBackend
 
             if (file.Checkpoint.Reasons.Contains(ResumableLogScanner.FileGrewDuringScan))
                 yield return Error(ResumableLogScanner.FileGrewDuringScan,
-                    "The file grew during the scan and its captured bytes could not be verified. Report the observed evidence. Continue only with the supplied cursor.",
+                    "The file grew during the scan. The original contents could not be verified.",
                     targetId: file.File.FileId);
             if (file.Checkpoint.Reasons.Contains("file_generation_unverified"))
                 yield return Error("file_generation_unverified", "The captured file identity could not be verified.",

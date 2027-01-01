@@ -1,6 +1,5 @@
 namespace LogReader.Mcp;
 
-using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -14,26 +13,38 @@ internal sealed record McpIssue(string Code, string Scope, string Message, strin
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null);
 
+internal sealed record McpNotice(string Code, string Message,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null);
+
 internal sealed record McpContinuation(string Tool, string Cursor);
 internal sealed record McpToolEnvelope(int SchemaVersion, string RequestId, string CatalogRevision, string Status,
-    JsonNode? Data, IReadOnlyList<McpIssue> Issues, McpContinuation? Continuation);
+    string NextAction, JsonNode? Data, IReadOnlyList<McpNotice> Notices, IReadOnlyList<McpIssue> Issues,
+    McpContinuation? Continuation);
 
 internal static class McpV2Response
 {
-    internal const int SchemaVersion = 5;
+    internal const int SchemaVersion = 6;
     internal static JsonSchema CompileSchema(JsonElement schema) => JsonSchema.FromText(schema.GetRawText());
 
     internal static CallToolResult Failure(params McpIssue[] issues)
-        => Serialize(new(SchemaVersion, Guid.NewGuid().ToString("N"), "", "error", null, issues, null));
+        => Serialize(new(SchemaVersion, Guid.NewGuid().ToString("N"), "", "error", FailureAction(issues),
+            null, [], issues, null));
+
+    private static string FailureAction(IReadOnlyList<McpIssue> issues)
+        => issues.Any(i => i.Scope == "argument") ? "correct_arguments"
+            : issues.Any(i => i.Scope == "continuity") ? "report_gap"
+            : issues.Any(i => i.Recovery == "rediscover") ? "rediscover" : "report_failure";
 
     internal static CallToolResult Project<T>(LogOperationEnvelope<T> response, bool statistics)
     {
         // Keep the proven sparse bucket/shared provenance projection; Core types never become the wire envelope.
         var compact = McpLogTools.SerializeResponse(response, statistics);
         var source = JsonNode.Parse(compact.StructuredContent!.Value.GetRawText())!.AsObject();
-        var data = source["result"]?.DeepClone();
+        var data = source["result"]?.DeepClone().AsObject();
         var next = data?["nextCursor"]?.GetValue<string>();
         var issues = new List<McpIssue>();
+        var notices = new List<McpNotice>();
+        var disk = typeof(T) == typeof(LogSearchResult) || typeof(T) == typeof(LogCountResult);
         foreach (var error in response.Errors)
         {
             // A retained continuation is the normal way to finish bounded work after a slice deadline.
@@ -48,31 +59,68 @@ internal static class McpV2Response
         if (response.FileOutcomes is { } outcomes)
         {
             wholeFailure |= outcomes.WhollyUnevaluable;
-            issues.AddRange(outcomes.Issues.Select(error => Issue(error, error.TargetId)));
+            foreach (var error in outcomes.Issues)
+            {
+                if (disk && error.Code == "file_grew_during_scan")
+                    notices.Add(GrowthNotice(error.TargetId));
+                else
+                    issues.Add(Issue(error, error.TargetId));
+            }
+            if (outcomes.OmittedGrowthCount > 0)
+                notices.Add(new("snapshot_integrity_unverified",
+                    $"The original contents of {outcomes.OmittedGrowthCount} additional growing files could not be verified."));
             if (outcomes.OmittedIssueCount > 0)
                 issues.Add(new("file_issues_truncated", "request",
                     $"{outcomes.OmittedIssueCount} additional file issues were omitted.", "report_failure"));
         }
         else
         {
-            wholeFailure |= AddFileIssues(data, next, issues);
+            wholeFailure |= AddFileIssues(data, next, issues, notices);
         }
+        if (disk && !wholeFailure)
+            for (var i = 0; i < issues.Count; i++)
+                if (issues[i].Scope == "file" || issues[i].Code == "file_issues_truncated")
+                    issues[i] = issues[i] with { Recovery = "report_results" };
+
         var status = wholeFailure ? "error" : issues.Count > 0 ? "partial" : "success";
         if (data != null)
         {
+            if (disk)
+            {
+                var capped = response.TruncationReasons.Contains("query_hit_limit");
+                if (capped)
+                    notices.Add(new("query_hit_limit", "The search reached its sample cap. Results cover only the evaluated portion."));
+                if (data["incompleteReasons"] is JsonArray reasons &&
+                    reasons.Any(r => r!.GetValue<string>() == "file_grew_during_scan") &&
+                    !notices.Any(n => n.Code == "snapshot_integrity_unverified"))
+                    notices.Add(GrowthNotice(null));
+
+                data["scope"] = "disk_snapshot";
+                data["searchFinished"] = next == null;
+                var quality = issues.Count > 0 || capped ? "limited"
+                    : notices.Count > 0 ? "unverified" : next != null ? "in_progress" : "verified";
+                data["evidenceQuality"] = quality;
+                if (quality != "verified")
+                    data.Remove("handoffCursor");
+            }
             NormalizeData(data);
             data["isTruncated"] = response.IsTruncated;
             data["truncationReasons"] = JsonSerializer.SerializeToNode(response.TruncationReasons, McpV2Tools.JsonOptions);
         }
-        var continuationTool = typeof(T) == typeof(LogSearchResult) ? "continue_log_search"
-            : typeof(T) == typeof(LogCountResult) ? "continue_log_count" : "poll_log_monitor";
+        var continuationTool = typeof(T) == typeof(LogSearchResult) ? "continue_disk_search"
+            : typeof(T) == typeof(LogCountResult) ? "continue_disk_count" : "poll_log_monitor";
         // A failed readiness check can still explain why the server is unavailable.
         var retainData = !wholeFailure || typeof(T) == typeof(McpLogServerStatus);
-        return Serialize(new(SchemaVersion, response.RequestId, response.CatalogRevision, status,
-            retainData ? data : null, issues.Distinct().ToArray(), !wholeFailure && next != null ? new(continuationTool, next) : null));
+        McpContinuation? continuation = !wholeFailure && next != null ? new(continuationTool, next) : null;
+        var action = wholeFailure ? FailureAction(issues) : continuation != null ? "continue" : "report_results";
+        return Serialize(new(SchemaVersion, response.RequestId, response.CatalogRevision, status, action,
+            retainData ? data : null, notices.Distinct().ToArray(), issues.Distinct().ToArray(), continuation));
     }
 
-    private static bool AddFileIssues(JsonNode? data, string? next, List<McpIssue> issues)
+    private static McpNotice GrowthNotice(string? fileId)
+        => new("snapshot_integrity_unverified", "The file grew during the scan. The original contents could not be verified.", fileId);
+
+    private static bool AddFileIssues(JsonNode? data, string? next, List<McpIssue> issues, List<McpNotice> notices)
     {
         var files = data?["files"] is JsonArray many ? many.OfType<JsonObject>().ToArray()
             : data?["file"] is JsonObject one ? [one] : Array.Empty<JsonObject>();
@@ -81,9 +129,15 @@ internal static class McpV2Response
             if (file["error"] is JsonNode error)
                 issues.Add(Issue(error.Deserialize<ConfiguredLogRequestError>(McpV2Tools.JsonOptions)!, file["fileId"]?.GetValue<string>()));
             else if (file["incompleteReasons"] is JsonArray reasons)
-                foreach (var reason in reasons.Select(r => r!.GetValue<string>()).Where(r => r is "file_generation_unverified" or "timestamp_bucket_unassigned"))
-                    issues.Add(new(reason, "file", "The captured file evidence could not be fully verified. Report the available evidence without restarting automatically.",
-                        "report_failure", FileId: file["fileId"]?.GetValue<string>()));
+                foreach (var reason in reasons.Select(r => r!.GetValue<string>()))
+                {
+                    var fileId = file["fileId"]?.GetValue<string>();
+                    if (reason == "file_grew_during_scan")
+                        notices.Add(GrowthNotice(fileId));
+                    else if (reason is "file_generation_unverified" or "timestamp_bucket_unassigned")
+                        issues.Add(new(reason, "file", "The captured file evidence could not be fully verified.",
+                            "report_results", FileId: fileId));
+                }
         }
         var selected = data?["selectedFileCount"]?.GetValue<int>() ?? files.Length;
         return next == null && files.Length > 0 && files.Length >= selected && files.All(f => f["error"] != null);
@@ -128,9 +182,10 @@ internal static class McpV2Response
 
     private static readonly HashSet<string> Removed = new(StringComparer.Ordinal)
     {
-        "errors", "error", "nextCursor", "contractVersion", "resultMode", "bucketMode", "requestedStartLine"
+        "errors", "error", "nextCursor", "contractVersion", "resultMode", "bucketMode", "requestedStartLine",
+        "isPageComplete", "isTraversalComplete", "incompleteReasons", "pageIncompleteReasons"
     };
-    private static string Rename(string name) => name is "isCountExact" or "isQueryComplete" or "isComplete" ? "scanComplete" : name;
+    private static string Rename(string name) => name is "isCountExact" or "isQueryComplete" or "isComplete" ? "countExact" : name;
 
     private static void NormalizeData(JsonNode node)
     {
@@ -159,28 +214,53 @@ internal static class McpV2Response
         NormalizeSchema(data);
         data["description"] = typeof(T) == typeof(McpLogServerStatus)
             ? "Server readiness and diagnostics, including when the catalog check reports an error. Null when no readiness result is available."
-            : "Operation data. scanComplete requires evaluation of captured extents with verifiable file contents. Null on rejection or wholly unevaluable scope.";
+            : "Operation data. Null on rejection or wholly unevaluable scope.";
+        if (typeof(T) == typeof(LogSearchResult) || typeof(T) == typeof(LogCountResult))
+        {
+            var properties = data["properties"]!;
+            properties["scope"] = new JsonObject { ["const"] = "disk_snapshot" };
+            properties["searchFinished"] = new JsonObject
+            {
+                ["type"] = "boolean",
+                ["description"] = "True when the query has ended, including at the sample cap. Check countExact for numeric reliability."
+            };
+            properties["evidenceQuality"] = new JsonObject
+            {
+                ["enum"] = new JsonArray("verified", "unverified", "limited", "in_progress"),
+                ["description"] = "Unverified means captured contents could not be confirmed. Limited means incomplete coverage or file issues."
+            };
+            var required = (data["required"] ??= new JsonArray()).AsArray();
+            foreach (var name in new[] { "scope", "searchFinished", "countExact", "evidenceQuality" })
+                if (!required.Any(item => item!.GetValue<string>() == name))
+                    required.Add(name);
+        }
         data["properties"]!["isTruncated"] = new JsonObject { ["type"] = "boolean" };
         data["properties"]!["truncationReasons"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } };
         var schema = JsonNode.Parse("""
         {
           "type":"object","additionalProperties":false,
-          "required":["schemaVersion","requestId","catalogRevision","status","data","issues","continuation"],
+          "required":["schemaVersion","requestId","catalogRevision","status","nextAction","data","notices","issues","continuation"],
           "properties":{
-            "schemaVersion":{"type":"integer","const":5},
+            "schemaVersion":{"type":"integer"},
             "requestId":{"type":"string"},"catalogRevision":{"type":"string"},
-            "status":{"type":"string","enum":["success","partial","error"],"description":"Routine pagination is successful. Partial means available evidence with file failures or unverified contents. Error means rejected or wholly unevaluable."},
+            "status":{"type":"string","enum":["success","partial","error"],"description":"Routine pagination is successful. Partial means available evidence with file issues. Growth alone is a notice. Error means rejected or wholly unevaluable."},
+            "nextAction":{"type":"string","enum":["continue","report_results","correct_arguments","report_gap","rediscover","report_failure"],
+              "description":"Continue only with the returned tool and cursor. For report_results, answer with the observed evidence and disclose notices and issues."},
+            "notices":{"type":"array","items":{"type":"object","additionalProperties":false,
+              "required":["code","message"],"properties":{"code":{"type":"string","enum":["snapshot_integrity_unverified","query_hit_limit"]},
+                "message":{"type":"string"},"fileId":{"type":"string"}}}},
             "issues":{"type":"array","items":{"type":"object","additionalProperties":false,
               "required":["code","scope","message","recovery"],"properties":{
                 "code":{"type":"string"},"scope":{"type":"string","enum":["argument","request","file","continuity"]},
-                "message":{"type":"string"},"recovery":{"type":"string","enum":["correct_arguments","report_gap","rediscover","retry_later","report_failure"]},
+                "message":{"type":"string"},"recovery":{"type":"string","enum":["correct_arguments","report_gap","rediscover","retry_later","report_failure","report_results"]},
                 "argumentPath":{"type":"string","description":"JSON Pointer to the invalid argument."},"fileId":{"type":"string"},
                 "reason":{"type":"string","enum":["session_limit_exceeded","memory_budget_exceeded","query_too_large"]}}}},
             "continuation":{"type":["object","null"],"additionalProperties":false,"required":["tool","cursor"],"properties":{
-              "tool":{"type":"string","enum":["continue_log_search","continue_log_count","poll_log_monitor"]},"cursor":{"type":"string"}}}
+              "tool":{"type":"string","enum":["continue_disk_search","continue_disk_count","poll_log_monitor"]},"cursor":{"type":"string"}}}
           }
         }
         """)!.AsObject();
+        schema["properties"]!["schemaVersion"]!["const"] = SchemaVersion;
         schema["properties"]!["data"] = data;
         schema["$defs"] = root["$defs"]!.DeepClone();
         return JsonSerializer.SerializeToElement(schema, McpV2Tools.JsonOptions);
@@ -201,6 +281,8 @@ internal static class McpV2Response
                         properties.Remove(property.Key); properties[name] = property.Value;
                         property.Value!["description"] = "True when the captured extent was fully evaluated with verifiable file contents.";
                     }
+                    if (name == "stopReason")
+                        property.Value!["description"] = "Why this response ended. Only continuation permits advancing the query.";
                     if (name == "handoffCursor")
                         property.Value!["description"] = "Opt-in boundary for start_log_monitor_from_snapshot, available after the scan finishes with verified file contents.";
                 }
@@ -222,7 +304,7 @@ internal static class McpV2Response
                 if (text.Contains("growth", StringComparison.OrdinalIgnoreCase) || text.Contains("file_grew", StringComparison.Ordinal) || text.Contains("countsOnly", StringComparison.Ordinal))
                     obj.Remove("description");
                 else
-                    obj["description"] = text.Replace("isComplete", "scanComplete", StringComparison.Ordinal).Replace("isQueryComplete", "scanComplete", StringComparison.Ordinal);
+                    obj["description"] = text.Replace("isComplete", "countExact", StringComparison.Ordinal).Replace("isQueryComplete", "countExact", StringComparison.Ordinal);
             }
             foreach (var property in obj.ToArray()) if (property.Value != null) NormalizeSchema(property.Value);
         }

@@ -46,7 +46,7 @@ public sealed partial class HeadlessLogQueryBackendTests
             _ => "narrower scope"
         }, error.GetProperty("message").GetString());
         Assert.Equal(envelope.GetRawText(), Assert.IsType<TextContentBlock>(Assert.Single(response.Content)).Text);
-        var schema = McpLogTools.CreateToolCollection(backend)[count ? "count_logs" : "search_logs"].ProtocolTool.OutputSchema!.Value;
+        var schema = McpLogTools.CreateToolCollection(backend)[count ? "count_disk_logs" : "search_disk_logs"].ProtocolTool.OutputSchema!.Value;
         var errorSchema = schema.GetProperty("properties").GetProperty("issues").GetProperty("items");
         Assert.True(errorSchema.GetProperty("properties").TryGetProperty("reason", out _));
         Assert.DoesNotContain("reason", errorSchema.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
@@ -296,7 +296,7 @@ public sealed partial class HeadlessLogQueryBackendTests
         Assert.True(envelope.GetProperty("isPartial").GetBoolean());
         Assert.True(envelope.GetProperty("isTruncated").GetBoolean());
         Assert.Equal(envelope.GetRawText(), Assert.IsType<TextContentBlock>(Assert.Single(response.Content)).Text);
-        var schema = McpLogTools.CreateToolCollection(backend)["search_logs"].ProtocolTool;
+        var schema = McpLogTools.CreateToolCollection(backend)["search_disk_logs"].ProtocolTool;
         Assert.True(schema.InputSchema.GetProperty("properties").TryGetProperty("maxQueryHits", out _));
         Assert.Contains("queryReturnedHitCount", schema.OutputSchema!.Value.ToString(), StringComparison.Ordinal);
     }

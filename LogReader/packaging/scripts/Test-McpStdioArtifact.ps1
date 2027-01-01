@@ -96,19 +96,23 @@ try {
     Send-McpMessage $process '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
     $toolsResponse = Read-McpResponse $process 2 $TimeoutMilliseconds
     $toolNames = @($toolsResponse.result.tools | ForEach-Object { $_.name } | Sort-Object)
-    $expectedToolNames = @('continue_log_count', 'continue_log_search', 'count_logs', 'list_log_tree',
-        'poll_log_monitor', 'read_log_lines', 'search_logs', 'server_status', 'start_log_monitor',
+    $expectedToolNames = @('continue_disk_count', 'continue_disk_search', 'count_disk_logs', 'list_log_tree',
+        'poll_log_monitor', 'read_log_lines', 'search_disk_logs', 'server_status', 'start_log_monitor',
         'start_log_monitor_from_snapshot', 'stop_log_monitor')
     if (($toolNames -join '|') -ne ($expectedToolNames -join '|')) {
         throw 'MCP tools/list did not return the eleven-tool cutover surface.'
     }
     foreach ($tool in $toolsResponse.result.tools) {
+        if ($tool.outputSchema.properties.schemaVersion.const -ne 6 -or
+            $tool.outputSchema.required -notcontains 'nextAction' -or $tool.outputSchema.required -notcontains 'notices') {
+            throw "MCP $($tool.name) did not advertise the version 6 outcome contract."
+        }
         if ($tool.inputSchema.type -ne 'object' -or $tool.inputSchema.additionalProperties -ne $false -or
             $null -ne $tool.inputSchema.anyOf -or $null -ne $tool.inputSchema.oneOf -or $null -ne $tool.inputSchema.allOf) {
             throw "MCP $($tool.name) did not advertise a closed ordinary-object input schema."
         }
     }
-    foreach ($name in @('count_logs', 'search_logs', 'start_log_monitor')) {
+    foreach ($name in @('count_disk_logs', 'search_disk_logs', 'start_log_monitor')) {
         $tool = $toolsResponse.result.tools | Where-Object { $_.name -eq $name }
         if ($tool.inputSchema.required -notcontains 'targets' -or
             $tool.inputSchema.properties.targets.items.required -notcontains 'kind' -or
@@ -117,11 +121,11 @@ try {
         }
     }
     $cases = @(
-        @{ name = 'server_status'; arguments = @{}; status = 'success'; requireReady = $true },
-        @{ name = 'count_logs'; arguments = @{ targets = @(@{ kind = 'logFile'; id = 'packaging-smoke-missing' }); query = 'needle' }; status = 'error' },
-        @{ name = 'start_log_monitor'; arguments = @{ targets = @(@{ kind = 'logFile'; id = 'packaging-smoke-missing' }) }; status = 'error' },
-        @{ name = 'count_logs'; arguments = @{ query = 'needle' }; status = 'error'; path = '/targets' },
-        @{ name = 'server_status'; arguments = @{ unexpected = $true }; status = 'error'; path = '/unexpected' }
+        @{ name = 'server_status'; arguments = @{}; status = 'success'; action = 'report_results'; requireReady = $true },
+        @{ name = 'count_disk_logs'; arguments = @{ targets = @(@{ kind = 'logFile'; id = 'packaging-smoke-missing' }); query = 'needle' }; status = 'error'; action = 'rediscover' },
+        @{ name = 'start_log_monitor'; arguments = @{ targets = @(@{ kind = 'logFile'; id = 'packaging-smoke-missing' }) }; status = 'error'; action = 'rediscover' },
+        @{ name = 'count_disk_logs'; arguments = @{ query = 'needle' }; status = 'error'; action = 'correct_arguments'; path = '/targets' },
+        @{ name = 'server_status'; arguments = @{ unexpected = $true }; status = 'error'; action = 'correct_arguments'; path = '/unexpected' }
     )
     $requestId = 3
     foreach ($case in $cases) {
@@ -129,7 +133,7 @@ try {
         Send-McpMessage $process ($message | ConvertTo-Json -Depth 20 -Compress)
         $sample = Read-McpResponse $process $requestId $TimeoutMilliseconds
         $body = $sample.result.structuredContent
-        if ($body.schemaVersion -ne 5 -or $body.status -ne $case.status -or
+        if ($body.schemaVersion -ne 6 -or $body.nextAction -ne $case.action -or $null -eq $body.notices -or $body.status -ne $case.status -or
             $sample.result.isError -ne ($case.status -eq 'error') -or
             ($case.requireReady -and $body.data.queryBackend.isReady -ne $true)) {
             $issueCodes = $body.issues.code -join ', '

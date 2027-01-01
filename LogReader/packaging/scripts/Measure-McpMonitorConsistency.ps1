@@ -119,25 +119,26 @@ function Invoke-MonitorConsistencyMeasurement {
         targets = @(@{ kind = 'logFile'; id = $FileIds[0] }); query = 'handoff-needle'
         enableHandoff = $true; maxTotalHits = 1; maxHitsPerFile = 1; timeoutMilliseconds = $Timeout
     }
-    $source = Invoke-ToolMeasurement $Process 11000 'search_logs' $searchArguments $Timeout
+    $source = Invoke-ToolMeasurement $Process 11000 'search_disk_logs' $searchArguments $Timeout
     if ([string]::IsNullOrEmpty($source.Response.result.structuredContent.continuation.cursor)) { throw 'Snapshot fixture did not establish a continuation before the append.' }
     Add-MonitorLines "handoff-needle after frozen extent`n" 0
     $growth = Complete-MonitorSnapshot $source 11000
     $growthEnvelope = $growth.envelope
     $snapshot = $growthEnvelope.data
-    if ($snapshot.matchingLineCount -ne 2 -or -not $snapshot.isTraversalComplete -or $snapshot.scanComplete -or
-        $growthEnvelope.status -ne 'partial' -or $growthEnvelope.issues.code -notcontains 'file_grew_during_scan' -or
+    if ($snapshot.matchingLineCount -ne 2 -or -not $snapshot.searchFinished -or $snapshot.countExact -or
+        $growthEnvelope.status -ne 'success' -or $growthEnvelope.nextAction -ne 'report_results' -or
+        $growthEnvelope.notices.code -notcontains 'snapshot_integrity_unverified' -or $snapshot.evidenceQuality -ne 'unverified' -or
         $null -ne $growthEnvelope.continuation -or $null -ne $snapshot.handoffCursor) {
-        throw "Snapshot extent/terminal uncertainty differed: matches=$($snapshot.matchingLineCount), traversal=$($snapshot.isTraversalComplete), exact=$($snapshot.scanComplete), reasons=$($snapshot.incompleteReasons -join ',')."
+        throw "Snapshot extent/terminal uncertainty differed: matches=$($snapshot.matchingLineCount), finished=$($snapshot.searchFinished), exact=$($snapshot.countExact), reasons=$($growthEnvelope.notices.code -join ',')."
     }
 
     # Finish an independent stable snapshot before writing the first observation event.
     Add-MonitorLines "verified-needle before handoff`n" 0
-    $verified = Invoke-ToolMeasurement $Process 11100 'search_logs' @{
+    $verified = Invoke-ToolMeasurement $Process 11100 'search_disk_logs' @{
         targets = $searchArguments.targets; query = 'verified-needle'; enableHandoff = $true; timeoutMilliseconds = $Timeout
     } $Timeout
     $boundary = (Complete-MonitorSnapshot $verified 11100).envelope.data
-    if (-not $boundary.scanComplete -or $boundary.matchingLineCount -ne 1 -or [string]::IsNullOrEmpty($boundary.handoffCursor)) {
+    if (-not $boundary.countExact -or $boundary.matchingLineCount -ne 1 -or [string]::IsNullOrEmpty($boundary.handoffCursor)) {
         throw 'Stable snapshot did not return a verified handoff boundary.'
     }
     Add-MonitorLines "verified-needle after frozen extent`n" 0

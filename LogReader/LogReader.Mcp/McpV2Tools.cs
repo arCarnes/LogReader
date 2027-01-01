@@ -15,7 +15,7 @@ internal static class McpV2Tools
     {
         Converters = { new IntegralInt32Converter() }
     };
-    private const string Snapshot = "Each file's extent is captured when first opened. Bytes beyond it are excluded. Growth during the scan can make captured contents unverifiable. Finish the existing continuation and report the evidence with its caveats. Never restart or start observation merely because a file grows.";
+    private const string Snapshot = "Each file's extent is captured when first opened. Bytes beyond it are excluded. Use only the returned continuation to advance. Report observed results with notices, including unverified counts after growth. Never restart because of growth.";
 
     internal static McpServerPrimitiveCollection<McpServerTool> Create(ILogQueryBackend backend)
     {
@@ -25,16 +25,16 @@ internal static class McpV2Tools
             Create<ConfiguredLogTreeResult, McpTreeRequest>("list_log_tree",
                 "Discover configured folder/dashboard/logFile IDs. Start shallow (maxDepth defaults to 0), then explore relevant branches. Names may repeat; select by ID. Follow nextStartIndex with the first catalogRevision as expectedCatalogRevision; query boundary groups when depthTruncated.",
                 (r, _, ct) => backend.ListLogTreeAsync(new(r.RootGroupId, r.MaxDepth, r.MaxNodes, r.StartIndex, r.ExpectedCatalogRevision), ct)),
-            Create<LogSearchResult, McpSnapshotRequest>("search_logs",
-                "Find evidence. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Returns samples with context, not authoritative totals; use count_logs for totals. " + Snapshot,
+            Create<LogSearchResult, McpSnapshotRequest>("search_disk_logs",
+                "Find evidence. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Returns examples with optional context. A query-wide sample cap ends the search with limited coverage. Use count_disk_logs for totals. " + Snapshot,
                 (r, _, ct) => backend.SearchLogsAsync(r.Search(), ct), r => r.IncludeStatistics),
-            Create<LogSearchResult, McpContinueRequest>("continue_log_search",
+            Create<LogSearchResult, McpContinueRequest>("continue_disk_search",
                 "Continue the existing search using only its returned cursor and execution controls. Append new hits, replace cumulative totals, and avoid duplicates on replay. Lost continuity is reported; never silently restart.",
                 (r, _, ct) => backend.ContinueLogSearchAsync(r.Cursor, r.TimeoutMilliseconds, ct), r => r.IncludeStatistics),
-            Create<LogCountResult, McpSnapshotRequest>("count_logs",
+            Create<LogCountResult, McpSnapshotRequest>("count_disk_logs",
                 "Count matching lines and occurrences. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Optional minute/hour/day buckets require relativeWindow or both absolute bounds; day buckets require dated bounds. " + Snapshot,
                 (r, _, ct) => backend.CountLogsAsync(r.Count(), ct), r => r.IncludeStatistics),
-            Create<LogCountResult, McpContinueRequest>("continue_log_count",
+            Create<LogCountResult, McpContinueRequest>("continue_disk_count",
                 "Continue the existing count using only its returned cursor and execution controls. Replace cumulative totals, buckets and files. Lost continuity is reported; never silently restart.",
                 (r, _, ct) => backend.ContinueLogCountAsync(r.Cursor, r.TimeoutMilliseconds, ct), r => r.IncludeStatistics),
             Create<LogReadLinesResult, McpReadRequest>("read_log_lines",

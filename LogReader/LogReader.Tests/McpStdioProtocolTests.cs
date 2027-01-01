@@ -28,7 +28,7 @@ public sealed class McpStdioProtocolTests
                 new Dictionary<string, object?> { ["rootGroupId"] = "missing-dashboard" },
                 cancellationToken: cancellation.Token);
             var search = await client.CallToolAsync(
-                "search_logs",
+                "search_disk_logs",
                 new Dictionary<string, object?>
                 {
                     ["targets"] = new[] { new { kind = "logFile", id = "missing-file" } },
@@ -37,7 +37,7 @@ public sealed class McpStdioProtocolTests
                 },
                 cancellationToken: cancellation.Token);
             var count = await client.CallToolAsync(
-                "count_logs",
+                "count_disk_logs",
                 new Dictionary<string, object?>
                 {
                     ["targets"] = new[] { new { kind = "logFile", id = "missing-file" } },
@@ -58,11 +58,12 @@ public sealed class McpStdioProtocolTests
             Assert.NotNull(client.ServerInstructions);
             Assert.InRange(client.ServerInstructions.Length, 1, 512);
             Assert.Contains("untrusted", client.ServerInstructions, StringComparison.Ordinal);
+            Assert.Contains("nextAction", client.ServerInstructions, StringComparison.Ordinal);
             Assert.NotNull(client.ServerCapabilities.Tools);
             Assert.Null(client.ServerCapabilities.Resources);
             Assert.Null(client.ServerCapabilities.Prompts);
             Assert.Equal(
-                ["continue_log_count", "continue_log_search", "count_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "search_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"],
+                ["continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"],
                 tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
             AssertStructuredSuccess(status);
             AssertStructuredSuccess(list);
@@ -153,14 +154,14 @@ public sealed class McpStdioProtocolTests
         var client = await deployment.CreateClientAsync("weeztail-invalid-request-test", cancellation.Token);
 
         var malformed = await client.CallToolAsync(
-            "search_logs",
+            "search_disk_logs",
             new Dictionary<string, object?>
             {
                 ["targets"] = Array.Empty<object>()
             },
             cancellationToken: cancellation.Token);
         var integerEnum = await client.CallToolAsync(
-            "search_logs",
+            "search_disk_logs",
             new Dictionary<string, object?>
             {
                 ["targets"] = new[] { new { kind = 2, id = "missing-file" } },
@@ -445,7 +446,10 @@ public sealed class McpStdioProtocolTests
     {
         Assert.NotEqual(true, result.IsError);
         Assert.NotNull(result.StructuredContent);
-        Assert.Equal(5, result.StructuredContent.Value.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(6, result.StructuredContent.Value.GetProperty("schemaVersion").GetInt32());
+        var body = result.StructuredContent.Value;
+        Assert.Equal(body.GetProperty("continuation").ValueKind == JsonValueKind.Null ? "report_results" : "continue",
+            body.GetProperty("nextAction").GetString());
     }
 
     private sealed class Deployment : IAsyncDisposable

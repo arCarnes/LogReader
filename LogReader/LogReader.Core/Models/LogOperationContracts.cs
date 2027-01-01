@@ -21,6 +21,7 @@ internal sealed record LogFileOutcomes(
     bool WhollyUnevaluable,
     ImmutableArray<ConfiguredLogRequestError> Issues,
     int OmittedIssueCount,
+    int OmittedGrowthCount,
     int RetainedCharacters)
 {
     public long RetainedBytes => 64 + 64L * Issues.Length + 2L * RetainedCharacters;
@@ -33,13 +34,17 @@ internal sealed record LogFileOutcomes(
         var retained = ImmutableArray.CreateBuilder<ConfiguredLogRequestError>();
         var characters = 0;
         var omitted = 0;
+        var omittedGrowth = 0;
         foreach (var issue in issues)
         {
             var size = issue.Code.Length + issue.Message.Length + (issue.TargetId?.Length ?? 0) +
                        (issue.Reason?.Length ?? 0);
             if (retained.Count == maximumIssues || size > characterBudget - characters)
             {
-                omitted++;
+                if (issue.Code == "file_grew_during_scan")
+                    omittedGrowth++;
+                else
+                    omitted++;
                 continue;
             }
 
@@ -47,6 +52,6 @@ internal sealed record LogFileOutcomes(
             characters += size;
         }
 
-        return new(whollyUnevaluable, retained.ToImmutable(), omitted, characters);
+        return new(whollyUnevaluable, retained.ToImmutable(), omitted, omittedGrowth, characters);
     }
 }

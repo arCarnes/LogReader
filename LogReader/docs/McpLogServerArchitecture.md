@@ -1,6 +1,6 @@
 # WeezTail MCP architecture
 
-The 2.0 cutover exposes eleven tools and envelope version 5. The current public contract is documented in [McpLogServerGuide.md](McpLogServerGuide.md).
+The server exposes eleven tools and envelope version 6. The current public contract is documented in [McpLogServerGuide.md](McpLogServerGuide.md).
 
 ## Process and authorization boundary
 
@@ -10,11 +10,11 @@ WeezTail.Mcp.exe is a WPF-free, read-only stdio executable. Each client launches
 
 McpRequestContracts contains explicit wire DTOs and closed object input schemas. McpV2Tools registers only the eleven public operations. MIT-licensed JsonSchema.Net 7.3.4 validates the exact published schema before deserialization and backend invocation; domain validators enforce effective limits and cross-field/state rules. Unknown names, missing selectors, unsupported target kinds and explicit nulls are rejected with bounded actionable issues. Input schemas have no root combinators requiring client rewriting.
 
-McpV2Response projects Core evidence through the existing sparse-bucket/shared-provenance transformations into a dedicated version-5 envelope. It centralizes request/file issues, maps completion to scanComplete, and consistently sets status and MCP isError. Core envelope versions and internal projection regression fixtures are not public tool contracts. Old tail/presentation workflows remain internal test/backend mechanisms only, with no public tool aliases.
+McpV2Response projects Core evidence through the existing sparse-bucket/shared-provenance transformations into a dedicated version-6 envelope. It puts nextAction before data, centralizes notices and issues, and reports disk query termination separately from numeric exactness. Core envelope versions and internal projection regression fixtures are not public tool contracts. Old tail/presentation workflows remain internal test/backend mechanisms only, with no public tool aliases.
 
 ## Bounded scans and continuations
 
-The headless backend captures each file's byte extent at first open. Observed growth makes captured bytes unverifiable because file identity and length cannot distinguish an append from a rewrite followed by growth. The scan can finish the captured extent and return partial evidence. Detected incompatible changes stop the affected file. Files are opened individually, so each extent corresponds to its own capture time.
+The headless backend captures each file's byte extent at first open. Observed growth makes captured bytes unverifiable because file identity and length cannot distinguish an append from a rewrite followed by growth. The scan can finish the captured extent and return observed counts with an integrity notice. Detected incompatible changes stop the affected file. Files are opened individually, so each extent corresponds to its own capture time.
 
 The process-owned continuation store retains original serialized query options and owns their memory accounting alongside traversal state and replay results. Cursor-only resume checks operation identity, current catalog authorization, expiry and revision under the existing session gate. A replay does not advance twice. Relative windows and selected rolling dates stay frozen. Expiry or lost continuity never silently starts a replacement investigation.
 

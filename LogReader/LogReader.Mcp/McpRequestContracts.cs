@@ -80,7 +80,7 @@ internal static class McpInputSchemas
     {
         var p = new JsonObject();
         var required = new JsonArray();
-        if (name is "search_logs" or "count_logs" or "start_log_monitor")
+        if (name is "search_disk_logs" or "count_disk_logs" or "start_log_monitor")
         {
             p["targets"] = new JsonObject
             {
@@ -100,16 +100,18 @@ internal static class McpInputSchemas
             {
                 p["includeStatistics"] = Flag(); p["enableHandoff"] = Flag();
             }
-            if (name == "count_logs")
+            if (name == "count_disk_logs")
                 p["bucketSize"] = Choice("none", "minute", "hour", "day");
-            if (name == "search_logs")
+            if (name == "search_disk_logs")
             {
                 p["maxFiles"] = Number(1, 200);
-                foreach (var key in new[] { "maxHitsPerFile", "maxTotalHits", "maxQueryHits" }) p[key] = Number();
+                p["maxHitsPerFile"] = Number(description: "Hits per file per response (default 200).");
+                p["maxTotalHits"] = Number(description: "Hits across all files per response (default 2,000).");
+                p["maxQueryHits"] = Number(description: "Hits across the entire search (default 10,000). Reaching this cap ends the search with limited coverage.");
                 p["includeContextBefore"] = Number(0); p["includeContextAfter"] = Number(0);
             }
         }
-        if (name is "continue_log_search" or "continue_log_count" or "poll_log_monitor" or "stop_log_monitor")
+        if (name is "continue_disk_search" or "continue_disk_count" or "poll_log_monitor" or "stop_log_monitor")
         {
             p["cursor"] = Text(1024, "Opaque returned cursor. Lost continuity requires reporting the gap; never restart automatically.");
             required.Add("cursor");
