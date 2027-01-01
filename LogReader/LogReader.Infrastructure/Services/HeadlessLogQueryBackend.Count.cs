@@ -76,6 +76,7 @@ public sealed partial class HeadlessLogQueryBackend
             errors.Add(Error("invalid_date_offset", "dateOffsetDays cannot be negative."));
         if (request.UseRegex && request.Query != null && !RegexPatternFactory.TryCreate(request.Query, request.CaseSensitive, out _))
             errors.Add(Error("invalid_regex", "The regular expression is invalid."));
+        ValidateLowerLimit(request.MaxExcerptCharacters, _limits.MaximumCharactersPerLine, "maxExcerptCharacters", "invalid_excerpt_limit", errors);
         if (request.SampleCount is < 1 or > LogCountQuery.MaximumSamples)
             errors.Add(Error("invalid_sample_count", $"sampleCount must be between 1 and {LogCountQuery.MaximumSamples}."));
         if (request.SampleStrategy != null && (request.SampleCount == null ||

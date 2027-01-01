@@ -95,7 +95,7 @@ Start or restart Claude Code, then enter `/mcp` in a session to confirm that `we
 
 Ask the agent to use the saved hierarchy, for example: "Using WeezTail, search env1 > app1 > instance1 for ERROR and summarize the evidence."
 
-The agent discovers IDs with list_log_tree, explores relevant branches, and supplies nonempty typed targets to search_disk_logs or count_disk_logs. Search supplies examples; count supplies totals. Both capture each file's extent when opened and exclude later bytes. If a file grows during the scan, the agent finishes the existing continuation and reports the evidence with the integrity caveat. Growth alone does not call for another search or an observation.
+The agent discovers IDs with list_log_tree, explores relevant branches, and supplies nonempty typed targets to search_disk_logs or count_disk_logs. Use sampleCount to limit search examples or to include examples alongside a full count. Both capture each file's extent when opened and exclude later bytes. If a file grows during the scan, the agent finishes the existing continuation and reports the evidence with the integrity caveat. Growth alone does not call for another search or an observation.
 
 Use read_recent_logs with fileId and count for the newest lines. Use read_log_lines with anchor=end when you also need the exact total. This also works for untimestamped stack traces. Time-window search instead selects events with recognizable timestamps.
 

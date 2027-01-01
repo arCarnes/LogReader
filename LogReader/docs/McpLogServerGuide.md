@@ -35,7 +35,15 @@ Both disk tools return `scope: "disk_snapshot"`. `searchFinished` means the quer
 
 Growth can follow an append or a rewrite. When growth alone qualifies a completed scan, the server returns `status: "success"`, `nextAction: "report_results"`, `searchFinished: true`, `countExact: false`, a `snapshot_integrity_unverified` notice and a null continuation. Report the observed count, including zero, with the caveat that the original contents could not be verified. Stop there. Truncation, replacement, incompatible edits and read failures remain visible in issues.
 
-Use `search_disk_logs` for examples and `count_disk_logs` for totals. The default 200 hits per file and 2,000 hits overall apply to each response. These limits can yield a continuation. The 10,000-hit query limit spans all responses. Reaching it early ends the search with a `query_hit_limit` notice and limited coverage. Report the samples and disclose the limit.
+Use `search_disk_logs` for examples and `count_disk_logs` for totals. Set `sampleCount` on a search for a single query-wide budget. It accepts 1–10,000 and replaces `maxQueryHits` for that request. Reaching the budget early ends the search with a `query_hit_limit` notice and limited coverage. Report the examples and disclose the limit.
+
+| Search limit | Default | Effect |
+|---|---:|---|
+| `maxHitsPerFile` | 200 | Hits from one file in one response. Can yield a cursor. |
+| `maxTotalHits` | 2,000 | Hits across files in one response. Can yield a cursor. |
+| `sampleCount` or `maxQueryHits` | 10,000 | Hits across all responses. Ends the query at the cap. |
+
+Search excerpts, context and count samples default to 512 characters per line. Set `maxExcerptCharacters` up to 4,096 for longer text. Clipping is disclosed separately from count accuracy.
 
 Example start:
 
@@ -89,7 +97,7 @@ For an explicit search-to-observation handoff, set enableHandoff=true on the ori
 
 ## Interpret outcomes and recover
 
-Every response includes schemaVersion=6, requestId, catalogRevision, status, nextAction, data, notices, issues and continuation. Absent data and continuation are null. Notices and issues are arrays. MCP text and structured content contain identical JSON.
+Every response includes schemaVersion=6, requestId, catalogRevision, status, nextAction, notices, issues, continuation and data. Absent data and continuation are null. Notices and issues are arrays. MCP text and structured content contain identical JSON.
 
 | nextAction | Client behavior |
 |---|---|
@@ -103,6 +111,8 @@ Every response includes schemaVersion=6, requestId, catalogRevision, status, nex
 - success: the call accomplished its bounded work. Normal pagination and genuine zero matches are successful.
 - partial: available evidence is qualified by file issues.
 - error: arguments were rejected or the requested scope could not be evaluated. MCP isError is true exactly for this status. Do not interpret null data as zero matches.
+
+Disk results start with a concise summary, scope, completion, quality and exactness. A growth notice lists affected file IDs once, with omittedFileCount when necessary. File countExact inherits the overall value when omitted. Page totals appear separately when they differ from cumulative totals. Unused bucket fields, inactive timestamp diagnostics and false truncation flags may be omitted. Use includeStatistics for detailed counters.
 
 Issues are centralized in the envelope, with code, scope, message and recovery. Argument issues include argumentPath as a JSON Pointer such as /targets/0/kind. File issues include fileId. Continuations report known issues across the scope, and file_issues_truncated gives the omitted count when details reach the response limit. Capacity errors additionally identify their reason. No nested file-error search is necessary.
 

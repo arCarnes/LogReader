@@ -28,6 +28,7 @@ internal sealed class McpSnapshotRequest
     public string? RelativeWindow { get; init; }
     public string BucketSize { get; init; } = "none";
     public int? SampleCount { get; init; }
+    public int MaxExcerptCharacters { get; init; } = 512;
     public string? SampleStrategy { get; init; }
     public int? MaxFiles { get; init; }
     public int? MaxHitsPerFile { get; init; }
@@ -45,7 +46,8 @@ internal sealed class McpSnapshotRequest
         Targets = Targets.Select(t => t.ToCore()).ToArray(), Query = Query, ExcludeQuery = ExcludeQuery,
         UseRegex = UseRegex, CaseSensitive = CaseSensitive, DateOffsetDays = DateOffsetDays,
         StartTimestamp = StartTimestamp, EndTimestamp = EndTimestamp, RelativeWindow = RelativeWindow,
-        MaxFiles = MaxFiles, MaxHitsPerFile = MaxHitsPerFile, MaxTotalHits = MaxTotalHits, MaxQueryHits = MaxQueryHits,
+        MaxFiles = MaxFiles, MaxHitsPerFile = MaxHitsPerFile, MaxTotalHits = MaxTotalHits, MaxQueryHits = SampleCount ?? MaxQueryHits,
+        MaxExcerptCharacters = MaxExcerptCharacters,
         IncludeContextBefore = IncludeContextBefore, IncludeContextAfter = IncludeContextAfter,
         TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff, ResultMode = "samples"
     };
@@ -56,7 +58,7 @@ internal sealed class McpSnapshotRequest
         UseRegex = UseRegex, CaseSensitive = CaseSensitive, DateOffsetDays = DateOffsetDays,
         StartTimestamp = StartTimestamp, EndTimestamp = EndTimestamp, RelativeWindow = RelativeWindow,
         BucketSize = BucketSize, SampleCount = SampleCount, SampleStrategy = SampleStrategy,
-        TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff
+        MaxExcerptCharacters = MaxExcerptCharacters, TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff
     };
 
     public LogMonitorQuery Monitor() => new()
@@ -103,6 +105,7 @@ internal static class McpInputSchemas
             if (name != "start_log_monitor")
             {
                 p["includeStatistics"] = Flag(); p["enableHandoff"] = Flag();
+                p["maxExcerptCharacters"] = Number(1, 4096, "Characters per example or context line. Default 512.");
             }
             if (name == "count_disk_logs")
             {
@@ -116,7 +119,8 @@ internal static class McpInputSchemas
                 p["maxFiles"] = Number(1, 200);
                 p["maxHitsPerFile"] = Number(description: "Hits per file per response (default 200).");
                 p["maxTotalHits"] = Number(description: "Hits across all files per response (default 2,000).");
-                p["maxQueryHits"] = Number(description: "Hits across the entire search (default 10,000). Reaching this cap ends the search with limited coverage.");
+                p["sampleCount"] = Number(1, 10_000, "Examples across the entire search. Reaching this limit ends the search with limited coverage.");
+                p["maxQueryHits"] = Number(1, 10_000, "Same query-wide limit as sampleCount. Use only one. Default 10,000.");
                 p["includeContextBefore"] = Number(0); p["includeContextAfter"] = Number(0);
             }
         }
@@ -158,7 +162,10 @@ internal static class McpInputSchemas
             p["expectedCatalogRevision"] = Text(256, "Repeat the first page's catalogRevision with subsequent startIndex pages.");
         }
         if (name is not ("list_log_tree" or "server_status")) p["timeoutMilliseconds"] = Number();
-        return Object(p, required.Select(n => n!.GetValue<string>()).ToArray());
+        var schema = Object(p, required.Select(n => n!.GetValue<string>()).ToArray());
+        if (name == "search_disk_logs")
+            schema["not"] = new JsonObject { ["required"] = new JsonArray("sampleCount", "maxQueryHits") };
+        return schema;
     }
 
     private static JsonObject Object(JsonObject properties, params string[] required) => new()

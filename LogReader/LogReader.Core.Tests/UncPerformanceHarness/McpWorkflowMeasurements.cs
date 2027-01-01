@@ -323,6 +323,8 @@ internal static partial class McpWorkflowMeasurements
                         ["timeoutMilliseconds"] = 30000, ["cursor"] = cursor
                     };
                     var tool = operation == "count" ? "count_disk_logs" : "search_disk_logs";
+                    if (cursor == null && operation == "search-snapshot")
+                        arguments["maxExcerptCharacters"] = 4096;
                     if (cursor != null)
                     {
                         tool = operation == "count" ? "continue_disk_count" : "continue_disk_search";

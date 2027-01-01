@@ -336,6 +336,7 @@ public sealed partial class HeadlessLogQueryBackend
             throw new ContinuationException("handoff_boundary_unavailable");
         var predicate = snapshot.Predicate!.Clone();
         predicate.MaxHitsPerFile = null;
+        predicate.MaxRetainedLineTextLength = _limits.MaximumCharactersPerLine;
         predicate.TimestampAggregation = null;
         var state = new MonitorScope
         {

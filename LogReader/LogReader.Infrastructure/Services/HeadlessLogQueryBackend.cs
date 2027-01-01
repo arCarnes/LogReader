@@ -792,6 +792,7 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
         effectiveHitsPerFile = ValidateLowerLimit(request.MaxHitsPerFile, _limits.MaximumHitsPerFile, "maxHitsPerFile", "invalid_hit_limit", errors);
         effectiveTotalHits = ValidateLowerLimit(request.MaxTotalHits, _limits.MaximumTotalHits, "maxTotalHits", "invalid_total_hit_limit", errors);
         ValidateLowerLimit(request.MaxQueryHits, _limits.MaximumQueryHits, "maxQueryHits", "invalid_query_hit_limit", errors);
+        ValidateLowerLimit(request.MaxExcerptCharacters, _limits.MaximumCharactersPerLine, "maxExcerptCharacters", "invalid_excerpt_limit", errors);
         if (request.Targets == null || request.Targets.Count == 0)
             errors.Add(Error("targets_required", "At least one configured target is required."));
         else if (request.Targets.Count > _limits.MaximumTargets)
@@ -853,7 +854,8 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
             MaxTotalHits = effectiveTotalHits,
             MaxQueryHits = request.MaxQueryHits ?? _limits.MaximumQueryHits,
             request.IncludeContextBefore,
-            request.IncludeContextAfter
+            request.IncludeContextAfter,
+            request.MaxExcerptCharacters
         });
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(canonical));
     }

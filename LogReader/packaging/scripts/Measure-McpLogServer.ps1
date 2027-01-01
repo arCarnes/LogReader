@@ -173,7 +173,7 @@ function Invoke-ToolMeasurement {
         Name = $Name
         Milliseconds = [Math]::Round($watch.Elapsed.TotalMilliseconds, 2)
         IsPartial = ($response.result.structuredContent.status -eq "partial")
-        IsTruncated = $response.result.structuredContent.data.isTruncated
+        IsTruncated = [bool]$response.result.structuredContent.data.isTruncated
         WorkingSetBytes = $Process.WorkingSet64
         PrivateBytes = $Process.PrivateMemorySize64
         PeakWorkingSetBytes = $Process.PeakWorkingSet64

@@ -14,12 +14,14 @@ internal sealed record McpIssue(string Code, string Scope, string Message, strin
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null);
 
 internal sealed record McpNotice(string Code, string Message,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? FileIds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int OmittedFileCount = 0);
 
 internal sealed record McpContinuation(string Tool, string Cursor);
 internal sealed record McpToolEnvelope(int SchemaVersion, string RequestId, string CatalogRevision, string Status,
-    string NextAction, JsonNode? Data, IReadOnlyList<McpNotice> Notices, IReadOnlyList<McpIssue> Issues,
-    McpContinuation? Continuation);
+    string NextAction, IReadOnlyList<McpNotice> Notices, IReadOnlyList<McpIssue> Issues,
+    McpContinuation? Continuation, JsonNode? Data);
 
 internal static class McpV2Response
 {
@@ -28,7 +30,7 @@ internal static class McpV2Response
 
     internal static CallToolResult Failure(params McpIssue[] issues)
         => Serialize(new(SchemaVersion, Guid.NewGuid().ToString("N"), "", "error", FailureAction(issues),
-            null, [], issues, null));
+            [], issues, null, null));
 
     private static string FailureAction(IReadOnlyList<McpIssue> issues)
         => issues.Any(i => i.Scope == "argument") ? "correct_arguments"
@@ -44,6 +46,7 @@ internal static class McpV2Response
         var next = data?["nextCursor"]?.GetValue<string>();
         var issues = new List<McpIssue>();
         var notices = new List<McpNotice>();
+        var growingFiles = new List<string>();
         var disk = typeof(T) == typeof(LogSearchResult) || typeof(T) == typeof(LogCountResult);
         foreach (var error in response.Errors)
         {
@@ -61,21 +64,19 @@ internal static class McpV2Response
             wholeFailure |= outcomes.WhollyUnevaluable;
             foreach (var error in outcomes.Issues)
             {
-                if (disk && error.Code == "file_grew_during_scan")
-                    notices.Add(GrowthNotice(error.TargetId));
+                if (disk && error.Code == "file_grew_during_scan" && error.TargetId is { } id)
+                    growingFiles.Add(id);
                 else
                     issues.Add(Issue(error, error.TargetId));
             }
-            if (outcomes.OmittedGrowthCount > 0)
-                notices.Add(new("snapshot_integrity_unverified",
-                    $"The original contents of {outcomes.OmittedGrowthCount} additional growing files could not be verified."));
+
             if (outcomes.OmittedIssueCount > 0)
                 issues.Add(new("file_issues_truncated", "request",
                     $"{outcomes.OmittedIssueCount} additional file issues were omitted.", "report_failure"));
         }
         else
         {
-            wholeFailure |= AddFileIssues(data, next, issues, notices);
+            wholeFailure |= AddFileIssues(data, next, issues, growingFiles);
         }
         if (disk && !wholeFailure)
             for (var i = 0; i < issues.Count; i++)
@@ -90,10 +91,10 @@ internal static class McpV2Response
                 var capped = response.TruncationReasons.Contains("query_hit_limit");
                 if (capped)
                     notices.Add(new("query_hit_limit", "The search reached its sample cap. Results cover only the evaluated portion."));
-                if (data["incompleteReasons"] is JsonArray reasons &&
-                    reasons.Any(r => r!.GetValue<string>() == "file_grew_during_scan") &&
-                    !notices.Any(n => n.Code == "snapshot_integrity_unverified"))
-                    notices.Add(GrowthNotice(null));
+                var omittedGrowth = response.FileOutcomes?.OmittedGrowthCount ?? 0;
+                if (growingFiles.Count > 0 || omittedGrowth > 0 || data["incompleteReasons"] is JsonArray reasons &&
+                    reasons.Any(r => r!.GetValue<string>() == "file_grew_during_scan"))
+                    notices.Add(GrowthNotice(growingFiles, omittedGrowth));
 
                 data["scope"] = "disk_snapshot";
                 data["searchFinished"] = next == null;
@@ -122,6 +123,8 @@ internal static class McpV2Response
             NormalizeData(data);
             data["isTruncated"] = response.IsTruncated;
             data["truncationReasons"] = JsonSerializer.SerializeToNode(response.TruncationReasons, McpV2Tools.JsonOptions);
+            if (disk)
+                data = CompactDiskData(data, statistics);
         }
         var continuationTool = typeof(T) == typeof(LogSearchResult) ? "continue_disk_search"
             : typeof(T) == typeof(LogCountResult) ? "continue_disk_count" : "poll_log_monitor";
@@ -130,13 +133,87 @@ internal static class McpV2Response
         McpContinuation? continuation = !wholeFailure && next != null ? new(continuationTool, next) : null;
         var action = wholeFailure ? FailureAction(issues) : continuation != null ? "continue" : "report_results";
         return Serialize(new(SchemaVersion, response.RequestId, response.CatalogRevision, status, action,
-            retainData ? data : null, notices.Distinct().ToArray(), issues.Distinct().ToArray(), continuation));
+            notices, issues.Distinct().ToArray(), continuation, retainData ? data : null));
     }
 
-    private static McpNotice GrowthNotice(string? fileId)
-        => new("snapshot_integrity_unverified", "The file grew during the scan. The original contents could not be verified.", fileId);
+    private static McpNotice GrowthNotice(List<string> files, int omitted)
+    {
+        var ids = files.Distinct(StringComparer.Ordinal).ToArray();
+        return new("snapshot_integrity_unverified", "Growth left the original contents unverified.",
+            FileId: ids.Length == 1 ? ids[0] : null, FileIds: ids.Length > 1 ? ids : null, OmittedFileCount: omitted);
+    }
 
-    private static bool AddFileIssues(JsonNode? data, string? next, List<McpIssue> issues, List<McpNotice> notices)
+    private static JsonObject CompactDiskData(JsonObject data, bool statistics)
+    {
+        var matches = data["matchingLineCount"]!.GetValue<long>();
+        var occurrences = data["matchOccurrenceCount"]!.GetValue<long>();
+        var label = data["evidenceQuality"]!.GetValue<string>() switch
+        {
+            "verified" => "Complete",
+            "in_progress" => "So far",
+            "unverified" => "Unverified",
+            _ => "Limited coverage"
+        };
+        var summary = FormattableString.Invariant($"{label} · {matches} matching {(matches == 1 ? "line" : "lines")}");
+        if (occurrences != matches)
+            summary += FormattableString.Invariant($", {occurrences} occurrences");
+
+        if (!statistics)
+        {
+            if (data["timestampCoverage"]?["timestampEvaluationPerformed"]?.GetValue<bool>() == false)
+                data.Remove("timestampCoverage");
+            if (data["pageMatchingLineCount"]?.GetValue<long>() == matches &&
+                data["pageMatchOccurrenceCount"]?.GetValue<long>() == occurrences)
+            {
+                data.Remove("pageMatchingLineCount");
+                data.Remove("pageMatchOccurrenceCount");
+            }
+            if (data["bucketSize"]?.GetValue<string>() == "none")
+            {
+                data.Remove("bucketCounts");
+                data.Remove("bucketSize");
+                data.Remove("unbucketedMatchingLineCount");
+                data.Remove("unbucketedMatchOccurrenceCount");
+            }
+            if (data["isFileRecordTruncated"]?.GetValue<bool>() == false)
+            {
+                data.Remove("isFileRecordTruncated");
+                data.Remove("fileRecordTotalCount");
+                data.Remove("returnedFileRecordCount");
+            }
+            if (data["pageOmittedZeroHitFileCount"]?.GetValue<int>() == 0)
+                data.Remove("pageOmittedZeroHitFileCount");
+            if (data["files"] is JsonArray files)
+                foreach (var file in files.OfType<JsonObject>())
+                {
+                    if (file["isProvenanceTruncated"]?.GetValue<bool>() == false)
+                        file.Remove("isProvenanceTruncated");
+                    if (file["countExact"]?.GetValue<bool>() == data["countExact"]!.GetValue<bool>())
+                        file.Remove("countExact");
+                }
+        }
+        if (data["isTruncated"]?.GetValue<bool>() == false)
+        {
+            data.Remove("truncationReasons");
+            data.Remove("isTruncated");
+        }
+
+        var ordered = new JsonObject { ["summary"] = summary };
+        foreach (var name in new[] { "scope", "searchFinished", "evidenceQuality", "countExact", "matchingLineCount",
+            "matchOccurrenceCount", "selectedFileCount", "matchedFileCount", "remainingFileCount", "failedFileCount",
+            "skippedFileCount", "isTruncated", "truncationReasons", "progressOnly", "stopReason", "resolvedTimeRange",
+            "firstMatchingTimestamp", "lastMatchingTimestamp", "samples" })
+            if (data.Remove(name, out var value))
+                ordered[name] = value;
+        foreach (var (key, value) in data.ToArray())
+        {
+            data.Remove(key);
+            ordered[key] = value;
+        }
+        return ordered;
+    }
+
+    private static bool AddFileIssues(JsonNode? data, string? next, List<McpIssue> issues, List<string> growingFiles)
     {
         var files = data?["files"] is JsonArray many ? many.OfType<JsonObject>().ToArray()
             : data?["file"] is JsonObject one ? [one] : Array.Empty<JsonObject>();
@@ -148,8 +225,8 @@ internal static class McpV2Response
                 foreach (var reason in reasons.Select(r => r!.GetValue<string>()))
                 {
                     var fileId = file["fileId"]?.GetValue<string>();
-                    if (reason == "file_grew_during_scan")
-                        notices.Add(GrowthNotice(fileId));
+                    if (reason == "file_grew_during_scan" && fileId != null)
+                        growingFiles.Add(fileId);
                     else if (reason is "file_generation_unverified" or "timestamp_bucket_unassigned")
                         issues.Add(new(reason, "file", "The captured file evidence could not be fully verified.",
                             "report_results", FileId: fileId));
@@ -179,6 +256,7 @@ internal static class McpV2Response
             "invalid_hit_limit" => "/maxHitsPerFile",
             "invalid_total_hit_limit" => "/maxTotalHits",
             "invalid_query_hit_limit" => "/maxQueryHits",
+            "invalid_excerpt_limit" => "/maxExcerptCharacters",
             "invalid_sample_count" => "/sampleCount",
             "invalid_sample_strategy" => "/sampleStrategy",
             "invalid_observation_period" => "/observeForMilliseconds",
@@ -236,6 +314,7 @@ internal static class McpV2Response
         if (typeof(T) == typeof(LogSearchResult) || typeof(T) == typeof(LogCountResult))
         {
             var properties = data["properties"]!;
+            properties["summary"] = new JsonObject { ["type"] = "string", ["description"] = "Cumulative observed results." };
             properties["scope"] = new JsonObject { ["const"] = "disk_snapshot" };
             if (typeof(T) == typeof(LogCountResult))
                 properties["progressOnly"] = new JsonObject
@@ -251,10 +330,10 @@ internal static class McpV2Response
             properties["evidenceQuality"] = new JsonObject
             {
                 ["enum"] = new JsonArray("verified", "unverified", "limited", "in_progress"),
-                ["description"] = "Unverified means captured contents could not be confirmed. Limited means incomplete coverage or file issues."
+                ["description"] = "Unverified means uncertain contents. Limited means incomplete coverage or file issues."
             };
             var required = (data["required"] ??= new JsonArray()).AsArray();
-            foreach (var name in new[] { "scope", "searchFinished", "countExact", "evidenceQuality" })
+            foreach (var name in new[] { "summary", "scope", "searchFinished", "countExact", "evidenceQuality" })
                 if (!required.Any(item => item!.GetValue<string>() == name))
                     required.Add(name);
         }
@@ -267,12 +346,13 @@ internal static class McpV2Response
           "properties":{
             "schemaVersion":{"type":"integer"},
             "requestId":{"type":"string"},"catalogRevision":{"type":"string"},
-            "status":{"type":"string","enum":["success","partial","error"],"description":"Routine pagination is successful. Partial means available evidence with file issues. Growth alone is a notice. Error means rejected or wholly unevaluable."},
+            "status":{"type":"string","enum":["success","partial","error"],"description":"Partial means available evidence with file issues. Error means rejected or wholly unevaluable."},
             "nextAction":{"type":"string","enum":["continue","report_results","correct_arguments","report_gap","rediscover","report_failure"],
               "description":"Continue only with the returned tool and cursor. For report_results, answer with the observed evidence and disclose notices and issues."},
             "notices":{"type":"array","items":{"type":"object","additionalProperties":false,
               "required":["code","message"],"properties":{"code":{"type":"string","enum":["snapshot_integrity_unverified","query_hit_limit"]},
-                "message":{"type":"string"},"fileId":{"type":"string"}}}},
+                "message":{"type":"string"},"fileId":{"type":"string"},"fileIds":{"type":"array","items":{"type":"string"}},
+                "omittedFileCount":{"type":"integer","minimum":1}}}},
             "issues":{"type":"array","items":{"type":"object","additionalProperties":false,
               "required":["code","scope","message","recovery"],"properties":{
                 "code":{"type":"string"},"scope":{"type":"string","enum":["argument","request","file","continuity"]},
@@ -286,7 +366,8 @@ internal static class McpV2Response
         """)!.AsObject();
         schema["properties"]!["schemaVersion"]!["const"] = SchemaVersion;
         schema["properties"]!["data"] = data;
-        schema["$defs"] = root["$defs"]!.DeepClone();
+        if (data["properties"]!["provenanceTable"] != null)
+            schema["$defs"] = root["$defs"]!.DeepClone();
         return JsonSerializer.SerializeToElement(schema, McpV2Tools.JsonOptions);
     }
 
@@ -303,8 +384,14 @@ internal static class McpV2Response
                     if (name != property.Key)
                     {
                         properties.Remove(property.Key); properties[name] = property.Value;
-                        property.Value!["description"] = "True when the captured extent was fully evaluated with verifiable file contents.";
+                        property.Value!["description"] = property.Key == "isCountExact"
+                            ? "File coverage. Omitted when identical to the overall flag."
+                            : "True for full verified coverage.";
                     }
+                    if (name == "timestampCoverage")
+                        property.Value!["description"] = "Timestamp filtering coverage or requested diagnostics.";
+                    if (name == "pageMatchingLineCount" || name == "pageMatchOccurrenceCount")
+                        property.Value!["description"] = "This page only. Omitted when equal to cumulative totals.";
                     if (name == "stopReason")
                         property.Value!["description"] = "Why this response ended. Only continuation permits advancing the query.";
                     if (name == "handoffCursor")

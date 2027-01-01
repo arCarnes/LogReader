@@ -49,7 +49,8 @@ public sealed partial class McpLogToolsTests
     [InlineData("count_disk_logs", "{\"query\":\"needle\"}", "/targets", "required_argument")]
     [InlineData("count_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleCount\":51}", "/sampleCount", "invalid_argument")]
     [InlineData("count_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleStrategy\":\"random\"}", "/sampleStrategy", "invalid_argument")]
-    [InlineData("search_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleCount\":3}", "/sampleCount", "unexpected_argument")]
+    [InlineData("search_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleCount\":3,\"maxQueryHits\":4}", "/maxQueryHits", "conflicting_arguments")]
+    [InlineData("search_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"maxExcerptCharacters\":4097}", "/maxExcerptCharacters", "invalid_argument")]
     [InlineData("search_disk_logs", "{\"targets\":null}", "/targets", "invalid_argument")]
     [InlineData("start_log_monitor", "{\"targets\":[]}", "/targets", "invalid_argument")]
     [InlineData("count_disk_logs", "{\"targets\":[null]}", "/targets/0", "invalid_argument")]
@@ -498,6 +499,47 @@ public sealed partial class HeadlessLogQueryBackendTests
         });
     }
 
+    [Theory]
+    [InlineData("search_disk_logs")]
+    [InlineData("count_disk_logs")]
+    public async Task V2_DiskResponsesPrioritizeEvidenceAndBoundDefaultExcerpts(string tool)
+    {
+        var path = await CreateFileAsync("compact.log", new string('x', 1000) + "needle\nneedle\n");
+        using var backend = CreateBackend(CreateSnapshot(("file", path)));
+        await McpLogToolsTests.WithV2ClientAsync(backend, async client =>
+        {
+            var arguments = new Dictionary<string, object?>
+            {
+                ["targets"] = new[] { new { kind = "logFile", id = "file" } }, ["query"] = "needle", ["sampleCount"] = 1
+            };
+            var body = McpLogToolsTests.AssertV2(await client.CallToolAsync(tool, arguments), "success");
+            var data = body.GetProperty("data");
+            Assert.Equal(new[] { "summary", "scope", "searchFinished", "evidenceQuality", "countExact" },
+                data.EnumerateObject().Take(5).Select(p => p.Name));
+            Assert.False(data.TryGetProperty("timestampCoverage", out _));
+            Assert.False(data.TryGetProperty("statistics", out _));
+            Assert.False(data.TryGetProperty("pageMatchingLineCount", out _));
+            Assert.True(data.GetProperty("isTruncated").GetBoolean());
+            Assert.Equal(tool == "count_disk_logs", data.GetProperty("countExact").GetBoolean());
+            Assert.Equal(tool == "count_disk_logs" ? 2 : 1, data.GetProperty("matchingLineCount").GetInt64());
+            var schema = McpLogTools.CreateToolCollection(backend)[tool].ProtocolTool.OutputSchema!.Value;
+            Assert.True(McpV2Response.CompileSchema(schema).Evaluate(body).IsValid);
+            var line = tool == "count_disk_logs" ? data.GetProperty("samples")[0]
+                : data.GetProperty("files")[0].GetProperty("excerpts")[0].GetProperty("lines")[0];
+            Assert.InRange(line.GetProperty("text").GetString()!.Length, 500, 512);
+            Assert.Contains("needle", line.GetProperty("text").GetString());
+
+            arguments["maxExcerptCharacters"] = 2048;
+            arguments["includeStatistics"] = true;
+            var expanded = McpLogToolsTests.AssertV2(await client.CallToolAsync(tool, arguments), "success").GetProperty("data");
+            Assert.True(expanded.TryGetProperty("timestampCoverage", out _));
+            Assert.True(expanded.TryGetProperty("statistics", out _));
+            var full = tool == "count_disk_logs" ? expanded.GetProperty("samples")[0]
+                : expanded.GetProperty("files")[0].GetProperty("excerpts")[0].GetProperty("lines")[0];
+            Assert.Equal(1006, full.GetProperty("text").GetString()!.Length);
+        });
+    }
+
     [Fact]
     public async Task V2_QuerySampleCapEndsTheSearchWithLimitedCoverage()
     {
@@ -537,8 +579,9 @@ public sealed partial class HeadlessLogQueryBackendTests
         var body = McpLogToolsTests.AssertV2(McpV2Response.Project(response, false), "success");
         Assert.Empty(body.GetProperty("issues").EnumerateArray());
         var notices = body.GetProperty("notices").EnumerateArray().ToArray();
-        Assert.Equal(65, notices.Length);
-        Assert.Contains("8 additional", notices[^1].GetProperty("message").GetString());
+        var notice = Assert.Single(notices);
+        Assert.Equal(64, notice.GetProperty("fileIds").GetArrayLength());
+        Assert.Equal(8, notice.GetProperty("omittedFileCount").GetInt32());
         Assert.Equal("unverified", body.GetProperty("data").GetProperty("evidenceQuality").GetString());
     }
 

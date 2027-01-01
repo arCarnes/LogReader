@@ -60,7 +60,7 @@ public sealed partial class HeadlessLogQueryBackend
             ? CreateSearchRequestFingerprint(search, fileLimit, hitsPerFile, totalHits)
             : Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
             {
-                count.SampleCount, count.SampleStrategy, count.EnableHandoff, count.Targets, count.Query, count.ExcludeQuery, count.UseRegex, count.CaseSensitive, count.DateOffsetDays,
+                count.SampleCount, count.SampleStrategy, count.MaxExcerptCharacters, count.EnableHandoff, count.Targets, count.Query, count.ExcludeQuery, count.UseRegex, count.CaseSensitive, count.DateOffsetDays,
                 StartTimestamp = NormalizeFingerprintText(count.StartTimestamp), EndTimestamp = NormalizeFingerprintText(count.EndTimestamp),
                 RelativeWindow = NormalizeFingerprintText(count.RelativeWindow)?.ToLowerInvariant(), BucketSize = NormalizeFingerprintText(count.BucketSize)?.ToLowerInvariant()
             })));
@@ -113,12 +113,13 @@ public sealed partial class HeadlessLogQueryBackend
             var timeout = count?.TimeoutMilliseconds ?? search.TimeoutMilliseconds ?? _limits.DefaultTimeoutMilliseconds;
             var budget = new ScanWorkBudget(Math.Max(1, Math.Min(_limits.SearchWorkMilliseconds, timeout * 4 / 5)),
                 _limits.SearchScanBytes, _scanTimestamp);
+            var excerptLimit = count?.MaxExcerptCharacters ?? search.MaxExcerptCharacters ?? _limits.MaximumCharactersPerLine;
             var request = SearchRequest.Create(search.Query, search.UseRegex, search.CaseSensitive, [],
                 SearchRequestSourceMode.DiskSnapshot, SearchRequestUsage.DiskSearch,
                 state.CountTime?.StartTimestamp ?? search.StartTimestamp,
                 state.CountTime?.EndTimestamp ?? search.EndTimestamp,
                 maxHitsPerFile: !textMode && count?.SampleCount == null ? 0 : null,
-                maxRetainedLineTextLength: _limits.MaximumCharactersPerLine,
+                maxRetainedLineTextLength: excerptLimit,
                 timestampAggregation: state.CountTime?.AggregationPlan);
             request.ExcludeQuery = search.ExcludeQuery;
             state.Predicate = request.Clone();
@@ -326,11 +327,10 @@ public sealed partial class HeadlessLogQueryBackend
                                 if (count != null && line.Occurrences > 0 && timestamp == null &&
                                     TimestampParser.TryParseFromLogLine(line.Text, out var parsed))
                                     timestamp = parsed;
-                                var text = line.Hit?.LineText ?? (textMode
-                                    ? line.Text[..Math.Min(line.Text.Length, _limits.MaximumCharactersPerLine)] : string.Empty);
+                                var text = line.Hit?.LineText ?? (textMode ? ClipContext(line.Text, excerptLimit) : string.Empty);
                                 file.Pending.Add(new PendingScanLine(line.Number, LogContentSanitizer.Normalize(text),
                                     line.Hit, line.Occurrences, timestamp, line.Bytes,
-                                    line.Text.Length > _limits.MaximumCharactersPerLine));
+                                    line.Text.Length > excerptLimit));
                                 if (line.Hit != null && textMode)
                                 {
                                     desired = Math.Min(desired, pendingLines +
@@ -458,6 +458,13 @@ public sealed partial class HeadlessLogQueryBackend
     {
         if (state.RetainedBytes > _limits.MaximumContinuationSessionBytes)
             throw new ContinuationException("continuation_capacity_exceeded", "query_too_large");
+    }
+
+    private static string ClipContext(string text, int limit)
+    {
+        if (text.Length <= limit)
+            return text;
+        return text[..(char.IsHighSurrogate(text[limit - 1]) ? limit - 1 : limit)];
     }
 
     private static bool NeedsContext(TraversalFile file, LogSearchQuery search, LogCountQuery? count)

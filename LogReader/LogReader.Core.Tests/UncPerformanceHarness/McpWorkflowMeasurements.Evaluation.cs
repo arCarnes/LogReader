@@ -103,7 +103,8 @@ internal static partial class McpWorkflowMeasurements
                         targets = new[] { new { kind = "logFile", id = file.Label } },
                         query, useRegex = regex, startTimestamp = dated ? LowerBound : null,
                         includeContextBefore = context ? (int?)2 : null, includeContextAfter = context ? (int?)2 : null,
-                        maxTotalHits = context ? (int?)32 : null, includeStatistics = true
+                        maxTotalHits = context ? (int?)32 : null, maxExcerptCharacters = search ? (int?)4096 : null,
+                        includeStatistics = true
                     }, ct)
                     : await client.CallAsync(search ? "continue_disk_search" : "continue_disk_count",
                         new { cursor, includeStatistics = true }, ct);

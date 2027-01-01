@@ -39,6 +39,8 @@ public sealed class LogSearchQuery
 
     public int? MaxQueryHits { get; init; }
 
+    public int? MaxExcerptCharacters { get; init; }
+
     public int IncludeContextBefore { get; init; }
 
     public int IncludeContextAfter { get; init; }
@@ -167,6 +169,8 @@ public sealed class LogCountQuery
     public int? SampleCount { get; init; }
 
     public string? SampleStrategy { get; init; }
+
+    public int? MaxExcerptCharacters { get; init; }
 
     public bool EnableHandoff { get; init; }
 
