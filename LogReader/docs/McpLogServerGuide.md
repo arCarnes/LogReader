@@ -56,6 +56,8 @@ Text matching is ordinal, case-insensitive by default, with optional caseSensiti
 
 relativeWindow accepts today or last <positive integer><m|h|d>, through 365 elapsed days, and is exclusive of absolute bounds. It freezes on query creation. dateOffsetDays selects the configured rolling-file date independently of line timestamp filters. A saved file that follows a daily filename resolves for the selected date, including offset zero. An existing query, continuation, or monitor stays on the date it captured when started.
 
+For counts with examples, add `sampleCount` from 1 to 50. Set `sampleStrategy` to `first`, `last` or `distributed` (default). Counting continues across all matching lines. The final response returns samples in traversal order, each with a configured file ID, line number, bounded text and a timestamp when recognized. Distributed sampling keeps the first and last matches when space permits and selects interior examples at progressively wider intervals. The first and last recognized matching timestamps follow traversal order across files. They are omitted when no timestamp is recognized.
+
 Count bucketSize is none, minute, hour or day. Bucketing requires relativeWindow or both bounds; day buckets require dated bounds. Sparse bucketCounts are ordered [bucketIndex, matchingLineCount, matchOccurrenceCount] tuples; omitted tuples are observed zeros. bucketGrid supplies kind, count, stepSeconds and anchors. Reconstruct boundary i from the latest preceding anchor plus the nominal step. Anchors preserve actual offset/step transitions, including daylight-saving changes. Trust successful complete captured-scope counts; distinguish text/metadata truncation from evaluation completion.
 
 ## Read physical lines

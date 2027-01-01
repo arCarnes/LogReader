@@ -162,6 +162,12 @@ public sealed record LogSearchExcerptLine(
 
 public sealed class LogCountQuery
 {
+    public const int MaximumSamples = 50;
+
+    public int? SampleCount { get; init; }
+
+    public string? SampleStrategy { get; init; }
+
     public bool EnableHandoff { get; init; }
 
     public string? Cursor { get; init; }
@@ -191,6 +197,15 @@ public sealed class LogCountQuery
 
 public sealed class LogCountResult
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FirstMatchingTimestamp { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastMatchingTimestamp { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<LogCountSample> Samples { get; init; }
+
     public string? HandoffCursor { get; init; }
 
     public LogTimestampCoverage TimestampCoverage { get; init; } = new(0, 0, 0);
@@ -247,6 +262,13 @@ public sealed class LogCountResult
 
     public LogQueryEffectiveLimits EffectiveLimits { get; init; } = LogQueryEffectiveLimits.Default;
 }
+
+public sealed record LogCountSample(
+    string FileId,
+    long LineNumber,
+    string Text,
+    bool IsTruncated,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Timestamp);
 
 public sealed record LogCountResolvedTimeRange(
     string Kind,

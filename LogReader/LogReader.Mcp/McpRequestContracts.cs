@@ -27,6 +27,8 @@ internal sealed class McpSnapshotRequest
     public string? EndTimestamp { get; init; }
     public string? RelativeWindow { get; init; }
     public string BucketSize { get; init; } = "none";
+    public int? SampleCount { get; init; }
+    public string? SampleStrategy { get; init; }
     public int? MaxFiles { get; init; }
     public int? MaxHitsPerFile { get; init; }
     public int? MaxTotalHits { get; init; }
@@ -53,7 +55,8 @@ internal sealed class McpSnapshotRequest
         Targets = Targets.Select(t => t.ToCore()).ToArray(), Query = Query, ExcludeQuery = ExcludeQuery,
         UseRegex = UseRegex, CaseSensitive = CaseSensitive, DateOffsetDays = DateOffsetDays,
         StartTimestamp = StartTimestamp, EndTimestamp = EndTimestamp, RelativeWindow = RelativeWindow,
-        BucketSize = BucketSize, TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff
+        BucketSize = BucketSize, SampleCount = SampleCount, SampleStrategy = SampleStrategy,
+        TimeoutMilliseconds = TimeoutMilliseconds, EnableHandoff = EnableHandoff
     };
 
     public LogMonitorQuery Monitor() => new()
@@ -101,7 +104,12 @@ internal static class McpInputSchemas
                 p["includeStatistics"] = Flag(); p["enableHandoff"] = Flag();
             }
             if (name == "count_disk_logs")
+            {
                 p["bucketSize"] = Choice("none", "minute", "hour", "day");
+                p["sampleCount"] = Number(1, LogCountQuery.MaximumSamples, "Maximum matching lines to return with the final count. Counting continues after the sample fills.");
+                p["sampleStrategy"] = Choice("first", "last", "distributed");
+                p["sampleStrategy"]!["description"] = "Requires sampleCount. Default distributed. Order follows the captured file traversal.";
+            }
             if (name == "search_disk_logs")
             {
                 p["maxFiles"] = Number(1, 200);

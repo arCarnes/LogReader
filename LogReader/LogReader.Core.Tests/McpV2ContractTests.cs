@@ -47,6 +47,9 @@ public sealed partial class McpLogToolsTests
 
     [Theory]
     [InlineData("count_disk_logs", "{\"query\":\"needle\"}", "/targets", "required_argument")]
+    [InlineData("count_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleCount\":51}", "/sampleCount", "invalid_argument")]
+    [InlineData("count_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleStrategy\":\"random\"}", "/sampleStrategy", "invalid_argument")]
+    [InlineData("search_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\"}],\"sampleCount\":3}", "/sampleCount", "unexpected_argument")]
     [InlineData("search_disk_logs", "{\"targets\":null}", "/targets", "invalid_argument")]
     [InlineData("start_log_monitor", "{\"targets\":[]}", "/targets", "invalid_argument")]
     [InlineData("count_disk_logs", "{\"targets\":[null]}", "/targets/0", "invalid_argument")]
@@ -385,6 +388,81 @@ public sealed partial class HeadlessLogQueryBackendTests
     }
 
     [Fact]
+    public async Task V2_CountSampleTextIsBoundedWithoutChangingExactTotals()
+    {
+        var path = await CreateFileAsync("sample-text.log", new string('x', 10_000) + "needle\nneedle\n");
+        using var backend = CreateBackend(CreateSnapshot(("file", path)));
+        await McpLogToolsTests.WithV2ClientAsync(backend, async client =>
+        {
+            var args = new Dictionary<string, object?>
+            {
+                ["targets"] = new[] { new { kind = "logFile", id = "file" } }, ["query"] = "needle", ["sampleCount"] = 1
+            };
+            var body = McpLogToolsTests.AssertV2(await client.CallToolAsync("count_disk_logs", args), "success");
+            var data = body.GetProperty("data");
+            Assert.True(data.GetProperty("countExact").GetBoolean());
+            Assert.Equal(2, data.GetProperty("matchingLineCount").GetInt64());
+            var sample = Assert.Single(data.GetProperty("samples").EnumerateArray());
+            Assert.True(sample.GetProperty("isTruncated").GetBoolean());
+            Assert.Contains("needle", sample.GetProperty("text").GetString());
+            Assert.True(data.GetProperty("isTruncated").GetBoolean());
+            Assert.False(data.TryGetProperty("firstMatchingTimestamp", out _));
+
+            args["query"] = "absent";
+            var zero = McpLogToolsTests.AssertV2(await client.CallToolAsync("count_disk_logs", args), "success");
+            Assert.Empty(zero.GetProperty("data").GetProperty("samples").EnumerateArray());
+        });
+    }
+
+    [Theory]
+    [InlineData("first", 1, 2, 3)]
+    [InlineData("last", 7, 8, 9)]
+    [InlineData("distributed", 1, 5, 9)]
+    public async Task V2_CountSamplesAreBoundedAcrossContinuations(string strategy, int first, int middle, int last)
+    {
+        var text = string.Concat(Enumerable.Range(1, 9).Select(i => $"2026-01-01 12:0{i}:00 needle needle\n"));
+        var path = await CreateFileAsync("samples.log", text);
+        using var backend = CreateBackend(CreateSnapshot(("file", path)), limits: LogQueryEffectiveLimits.Default with { SearchScanBytes = 65 });
+        await McpLogToolsTests.WithV2ClientAsync(backend, async client =>
+        {
+            var response = await client.CallToolAsync("count_disk_logs", new Dictionary<string, object?>
+            {
+                ["targets"] = new[] { new { kind = "logFile", id = "file" } }, ["query"] = "needle",
+                ["sampleCount"] = 3, ["sampleStrategy"] = strategy, ["includeStatistics"] = true
+            });
+            var schema = McpV2Response.CompileSchema(McpLogTools.CreateToolCollection(backend)["count_disk_logs"].ProtocolTool.OutputSchema!.Value);
+            long bytes = 0;
+            for (var page = 0; page < 10; page++)
+            {
+                var body = McpLogToolsTests.AssertV2(response, "success");
+                Assert.True(schema.Evaluate(body).IsValid);
+                var data = body.GetProperty("data");
+                bytes += data.GetProperty("statistics").GetProperty("bytesEvaluated").GetInt64();
+                var next = body.GetProperty("continuation");
+                if (next.ValueKind == JsonValueKind.Null)
+                {
+                    Assert.Equal(text.Length, bytes);
+                    Assert.True(data.GetProperty("countExact").GetBoolean());
+                    Assert.Equal(9, data.GetProperty("matchingLineCount").GetInt64());
+                    Assert.Equal(18, data.GetProperty("matchOccurrenceCount").GetInt64());
+                    Assert.Equal("2026-01-01 12:01:00", data.GetProperty("firstMatchingTimestamp").GetString());
+                    Assert.Equal("2026-01-01 12:09:00", data.GetProperty("lastMatchingTimestamp").GetString());
+                    var samples = data.GetProperty("samples").EnumerateArray().ToArray();
+                    Assert.Equal(new[] { first, middle, last }, samples.Select(s => s.GetProperty("lineNumber").GetInt32()));
+                    Assert.All(samples, s => Assert.Equal("file", s.GetProperty("fileId").GetString()));
+                    return;
+                }
+                Assert.False(data.TryGetProperty("samples", out _));
+                response = await client.CallToolAsync(next.GetProperty("tool").GetString()!, new Dictionary<string, object?>
+                {
+                    ["cursor"] = next.GetProperty("cursor").GetString(), ["includeStatistics"] = true
+                });
+            }
+            Assert.Fail("Count did not complete.");
+        });
+    }
+
+    [Fact]
     public async Task V2_CountProgressDefersFileAndBucketDetailsUntilTerminalPage()
     {
         var path = await CreateFileAsync("progress.log", "2026-01-01 12:00:00 needle\n2026-01-01 12:01:00 needle\n");
@@ -394,7 +472,7 @@ public sealed partial class HeadlessLogQueryBackendTests
             var first = await client.CallToolAsync("count_disk_logs", new Dictionary<string, object?>
             {
                 ["targets"] = new[] { new { kind = "logFile", id = "file" } }, ["query"] = "needle",
-                ["startTimestamp"] = "2026-01-01 12:00", ["endTimestamp"] = "2026-01-01 12:02", ["bucketSize"] = "minute"
+                ["startTimestamp"] = "2026-01-01 12:00", ["endTimestamp"] = "2026-01-01 12:02", ["bucketSize"] = "minute", ["sampleCount"] = 1
             });
             var body = McpLogToolsTests.AssertV2(first, "success");
             var progress = body.GetProperty("data");
@@ -412,6 +490,7 @@ public sealed partial class HeadlessLogQueryBackendTests
             Assert.Equal(2, data.GetProperty("matchingLineCount").GetInt64());
             Assert.Single(data.GetProperty("files").EnumerateArray());
             Assert.Equal(2, data.GetProperty("bucketCounts").GetArrayLength());
+            Assert.Single(data.GetProperty("samples").EnumerateArray());
         });
     }
 

@@ -176,6 +176,8 @@ internal static class McpV2Response
             "invalid_hit_limit" => "/maxHitsPerFile",
             "invalid_total_hit_limit" => "/maxTotalHits",
             "invalid_query_hit_limit" => "/maxQueryHits",
+            "invalid_sample_count" => "/sampleCount",
+            "invalid_sample_strategy" => "/sampleStrategy",
             "invalid_observation_period" => "/observeForMilliseconds",
             _ => (string?)null
         });
@@ -236,7 +238,7 @@ internal static class McpV2Response
                 properties["progressOnly"] = new JsonObject
                 {
                     ["type"] = "boolean",
-                    ["description"] = "Cumulative totals so far. File and bucket details follow when the count ends."
+                    ["description"] = "Cumulative totals so far. File details, buckets and requested samples follow when the count ends."
                 };
             properties["searchFinished"] = new JsonObject
             {

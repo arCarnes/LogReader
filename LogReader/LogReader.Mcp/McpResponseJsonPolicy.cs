@@ -315,6 +315,9 @@ internal static class McpResponseJsonPolicy
             Describe("matchOccurrenceCount", "Cumulative observed occurrences; a line can contain multiple. Replace prior totals; exact only when isComplete is true.");
             Describe("isComplete", "Whole selected frozen scope successfully evaluated with exact aggregate/bucket counts. Metadata/provenance compaction alone does not make these counts inexact. Check incompleteReasons even without a cursor. False may reflect file growth; it does not instruct a recount.");
             Describe("files", "Cumulative matched/error/incomplete file evidence; replace earlier records. Clean zero-count files are omitted; metadata may be compacted as disclosed by isFileRecordTruncated.");
+            Describe("samples", "Requested bounded examples in traversal order, returned with the final totals.");
+            Describe("firstMatchingTimestamp", "First recognized timestamp on a matching line in traversal order.");
+            Describe("lastMatchingTimestamp", "Last recognized timestamp on a matching line in traversal order.");
             Describe("isFileRecordTruncated", "Per-file metadata was compacted; files is not a full inventory. Aggregate/bucket count exactness is independent of this flag.");
             Describe("resolvedTimeRange", "Inclusive bounds captured on the first call and frozen across continuations; independent of rolling-file selection by dateOffsetDays.");
         }

@@ -32,7 +32,7 @@ internal static class McpV2Tools
                 "Continue the existing search using only its returned cursor and execution controls. Append new hits, replace cumulative totals, and avoid duplicates on replay. Lost continuity is reported; never silently restart.",
                 (r, _, ct) => backend.ContinueLogSearchAsync(r.Cursor, r.TimeoutMilliseconds, ct), r => r.IncludeStatistics),
             Create<LogCountResult, McpSnapshotRequest>("count_disk_logs",
-                "Count matching lines and occurrences. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Optional minute/hour/day buckets require relativeWindow or both absolute bounds; day buckets require dated bounds. " + Snapshot,
+                "Count matching lines and occurrences. Request sampleCount for examples from the same scan. Required targets: [{kind: folder|dashboard|logFile, id: discovered ID}]. Supply query text or time criteria. Optional minute/hour/day buckets require relativeWindow or both absolute bounds; day buckets require dated bounds. " + Snapshot,
                 (r, _, ct) => backend.CountLogsAsync(r.Count(), ct), r => r.IncludeStatistics),
             Create<LogCountResult, McpContinueRequest>("continue_disk_count",
                 "Continue the existing count using only its returned cursor and execution controls. Replace cumulative totals, buckets and files. Lost continuity is reported; never silently restart.",
