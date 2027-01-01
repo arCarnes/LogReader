@@ -69,6 +69,7 @@ internal sealed class McpSnapshotRequest
 }
 
 internal sealed record McpContinueRequest(string Cursor, int? TimeoutMilliseconds = null, bool IncludeStatistics = false);
+internal sealed record McpRecentReadRequest(string FileId, int Count = 50, int DateOffsetDays = 0, int? TimeoutMilliseconds = null);
 internal sealed record McpReadRequest(string FileId, string Anchor = "start", int Offset = 0, int? Count = null,
     int DateOffsetDays = 0, int? TimeoutMilliseconds = null);
 internal sealed record McpPollRequest(string Cursor, int MaxFiles = 10, int? MaxLines = null, int? TimeoutMilliseconds = null);
@@ -136,12 +137,17 @@ internal static class McpInputSchemas
         }
         if (name is "start_log_monitor" or "start_log_monitor_from_snapshot")
             p["observeForMilliseconds"] = Number(1, 86_400_000);
-        if (name == "read_log_lines")
+        if (name is "read_log_lines" or "read_recent_logs")
         {
             p["fileId"] = Text(256, "Required configured logFile ID from list_log_tree."); required.Add("fileId");
-            p["anchor"] = Choice("start", "end");
-            p["offset"] = Number(0, description: "Physical lines to skip from the anchor; default 0. End offsets skip newest lines first.");
-            p["count"] = Number(description: "Physical lines; omitted uses the server default. Lines are returned chronologically.");
+            if (name == "read_log_lines")
+            {
+                p["anchor"] = Choice("start", "end");
+                p["offset"] = Number(0, description: "Physical lines to skip from the anchor; default 0. End offsets skip newest lines first.");
+                p["count"] = Number(description: "Physical lines; omitted uses the server default. Lines are returned chronologically.");
+            }
+            else
+                p["count"] = Number(1, 1000, "Newest physical lines, default 50. The bounded window may return fewer.");
             p["dateOffsetDays"] = Number(0);
         }
         if (name == "list_log_tree")

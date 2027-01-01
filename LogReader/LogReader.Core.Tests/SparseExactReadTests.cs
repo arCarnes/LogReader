@@ -137,6 +137,9 @@ public sealed partial class HeadlessLogQueryBackendTests
             };
             await CallAsync("server_status");
             await CallAsync("list_log_tree");
+            var recent = await CallAsync("read_recent_logs", new() { ["fileId"] = "small" });
+            Assert.Equal(3, recent.GetProperty("data").GetProperty("file").GetProperty("lines").GetArrayLength());
+            Assert.Equal(0, cache.GetSnapshot().RetainedSessions);
 
             smallQuery["enableHandoff"] = true;
             var search = await CallAsync("search_disk_logs", smallQuery);

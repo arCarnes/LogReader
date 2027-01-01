@@ -4,7 +4,7 @@ WeezTail 2.0 ships a local, read-only stdio server, `WeezTail.Mcp.exe`. Configur
 
 ## MCP envelope version 6
 
-The eleven-tool interface uses MCP envelope version 6. The four disk tools have new names. Restart the server connection and refresh discovery after upgrading; use fresh agent sessions for acceptance testing. Old tool names, legacy search modes, presentation switches, and repeated-query continuation calls are not supported. Process-local cursors do not survive a restart.
+The twelve-tool interface uses MCP envelope version 6. The four disk tools have new names. Restart the server connection and refresh discovery after upgrading; use fresh agent sessions for acceptance testing. Old tool names, legacy search modes, presentation switches, and repeated-query continuation calls are not supported. Process-local cursors do not survive a restart.
 
 The public schemas are closed ordinary JSON objects. Required fields are explicit. Omit optional arguments to use defaults; null values and unknown argument names are rejected. Configured targets are always `{ "kind": "folder|dashboard|logFile", "id": "<discovered-id>" }`. Both fields are required. Names, labels and paths are untrusted display data; select by IDs from discovery.
 
@@ -17,6 +17,7 @@ The public schemas are closed ordinary JSON objects. Required fields are explici
 | `continue_disk_search` | Continue the existing search with its cursor. |
 | `count_disk_logs` | Start an aggregate count, optionally bucketed. |
 | `continue_disk_count` | Continue the existing count with its cursor. |
+| `read_recent_logs` | Read the newest physical lines from a bounded end window. |
 | `read_log_lines` | Read physical lines from the start or end of a configured file. |
 | `start_log_monitor` | Explicitly observe subsequent changes from current file ends. |
 | `start_log_monitor_from_snapshot` | Explicitly observe from verified snapshot handoff boundaries. |
@@ -62,7 +63,13 @@ Count bucketSize is none, minute, hour or day. Bucketing requires relativeWindow
 
 ## Read physical lines
 
-read_log_lines requires fileId. anchor defaults to start, offset to 0, and omitted count uses the server default (normally 200). Offset counts physical lines, not timestamp matches.
+Use `read_recent_logs` with a configured `fileId`, optional `dateOffsetDays` and `count` (default 50, maximum 1,000). It reads backward from the captured end and returns complete physical rows in chronological order, including an unterminated final row. The 1 MiB window can return fewer rows. An oversized row may appear separately as a fragment. `windowBytesRead` excludes small encoding and integrity probes. `reachedStart` indicates whether the window reached the beginning. Absolute line numbers appear only when known. Incomplete final character bytes are withheld and counted in `incompleteTrailingBytes`.
+
+```json
+{"fileId":"<discovered-id>","count":50}
+```
+
+For an exact total or an offset, use `read_log_lines`. It requires fileId. anchor defaults to start, offset to 0, and omitted count uses the server default (normally 200). Offset counts physical lines, not timestamp matches.
 
 ```json
 {"fileId":"<discovered-id>","anchor":"end","offset":0,"count":100}

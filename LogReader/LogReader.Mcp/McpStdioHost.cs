@@ -146,6 +146,10 @@ internal sealed class OwnedHeadlessLogQueryBackend : ILogQueryBackend
     public Task<LogOperationEnvelope<LogCountResult>> ContinueLogCountAsync(string cursor, int? timeoutMilliseconds = null, CancellationToken ct = default)
         => _backend.ContinueLogCountAsync(cursor, timeoutMilliseconds, ct);
 
+    public Task<LogOperationEnvelope<LogRecentReadResult>> ReadRecentLogsAsync(
+        LogRecentReadQuery request, CancellationToken ct = default)
+        => _backend.ReadRecentLogsAsync(request, ct);
+
     public Task<LogOperationEnvelope<LogReadLinesResult>> ReadLogLinesAsync(
         LogReadLinesQuery request,
         CancellationToken ct = default)

@@ -32,6 +32,28 @@ The first comparison used one run per profile. Each entry gives elapsed millisec
 
 The 20-second profile reduced the 4.95 GB count to five calls in both environments on the first pass and six on UNC in the repeat. The 15-second profile required eight calls on UNC and seven locally. The selected window leaves time for response assembly within the 30-second deadline. The shorter monitor polling limit stays at five seconds.
 
+## Recent window checks (1 January 2027)
+
+The same mixed-length fixtures were read through a fresh Release stdio process per file. Each test requested the newest 50 rows three times, then requested the exact end range once. The driver verified that all successful exact reads returned the same text. The first recent read includes first-call initialization. Window bytes exclude encoding and integrity probes. The exact path counts the whole file on a cold session. The UNC 4.95 GB exact read reached its 30-second deadline, so its completion time and evaluated bytes are unknown.
+
+### UNC share
+
+| File bytes | Window bytes | First recent | Repeat recent, two calls | Exact end | First recent vs exact |
+|---:|---:|---:|---:|---:|---:|
+| 512,000 | 53,248 | 210.0 ms | 14.4 / 14.8 ms | 52.2 ms | +302.0% |
+| 80,000,000 | 46,080 | 207.1 ms | 15.8 / 14.5 ms | 864.7 ms | -76.1% |
+| 1,200,000,000 | 35,840 | 210.1 ms | 14.8 / 14.6 ms | 12,039.3 ms | -98.3% |
+| 4,950,000,000 | 65,920 | 259.5 ms | 15.1 / 16.3 ms | Deadline | Unavailable |
+
+### Local disk
+
+| File bytes | Window bytes | First recent | Repeat recent, two calls | Exact end | First recent vs exact |
+|---:|---:|---:|---:|---:|---:|
+| 512,000 | 53,248 | 179.5 ms | 4.6 / 10.0 ms | 33.6 ms | +434.6% |
+| 80,000,000 | 46,080 | 175.5 ms | 5.4 / 3.6 ms | 74.5 ms | +135.4% |
+| 1,200,000,000 | 35,840 | 184.8 ms | 4.8 / 4.2 ms | 358.4 ms | -48.4% |
+| 4,950,000,000 | 65,920 | 171.6 ms | 4.5 / 4.2 ms | 1,031.9 ms | -83.4% |
+
 ## MCP tool consistency acceptance — 2026-11-02
 
 The final seven-tool surface, 1/10/100-file observation fixtures, checked/backlog evidence, hot-file fairness, explicit handoff, cancellation limitations and separate UNC/desktop results are recorded in [MCP tool consistency measurements](McpToolConsistencyMeasurements.md) and its [machine-readable summary](McpToolConsistencyMeasurements.json). These local results supersede tool-count guidance in historical sections below; historical values remain labeled by their original date.

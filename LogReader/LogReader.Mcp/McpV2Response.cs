@@ -116,6 +116,9 @@ internal static class McpV2Response
                     data.Remove("isFileRecordTruncated");
                 }
             }
+            if (response.Result is LogRecentReadResult { IntegrityUnverified: true } recent)
+                notices.Add(new("snapshot_integrity_unverified",
+                    "The captured file contents could not be verified during this read.", recent.File.FileId));
             NormalizeData(data);
             data["isTruncated"] = response.IsTruncated;
             data["truncationReasons"] = JsonSerializer.SerializeToNode(response.TruncationReasons, McpV2Tools.JsonOptions);

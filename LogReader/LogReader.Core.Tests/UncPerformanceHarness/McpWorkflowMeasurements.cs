@@ -192,7 +192,7 @@ internal static partial class McpWorkflowMeasurements
         var startupMilliseconds = await client.InitializeAsync(ct);
         var tools = await client.ListToolsAsync(ct);
         var toolNames = tools.GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()).Order().ToArray();
-        if (!toolNames.SequenceEqual(new[] { "continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor" }))
+        if (!toolNames.SequenceEqual(new[] { "continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "read_recent_logs", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor" }))
             throw new InvalidOperationException("MCP tool surface changed.");
         var status = await client.CallAsync("server_status", new { }, ct);
         var limits = status.Result.GetProperty("queryBackend").GetProperty("limits").Clone();

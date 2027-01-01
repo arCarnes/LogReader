@@ -58,7 +58,7 @@ Verify the configuration:
 codex mcp list
 ```
 
-Start or restart Codex, then enter `/mcp` in a Codex session to confirm that `weeztail` is connected and exposes eleven tools.
+Start or restart Codex, then enter `/mcp` in a Codex session to confirm that `weeztail` is connected and exposes twelve tools.
 
 #### ChatGPT desktop app or Codex IDE extension
 
@@ -89,7 +89,7 @@ claude mcp get weeztail
 claude mcp list
 ```
 
-Start or restart Claude Code, then enter `/mcp` in a session to confirm that `weeztail` is connected and exposes eleven tools.
+Start or restart Claude Code, then enter `/mcp` in a session to confirm that `weeztail` is connected and exposes twelve tools.
 
 ## How agent log access works
 
@@ -97,11 +97,11 @@ Ask the agent to use the saved hierarchy, for example: "Using WeezTail, search e
 
 The agent discovers IDs with list_log_tree, explores relevant branches, and supplies nonempty typed targets to search_disk_logs or count_disk_logs. Search supplies examples; count supplies totals. Both capture each file's extent when opened and exclude later bytes. If a file grows during the scan, the agent finishes the existing continuation and reports the evidence with the integrity caveat. Growth alone does not call for another search or an observation.
 
-Read the latest physical lines with read_log_lines using anchor=end and count. This also works for untimestamped stack traces. Time-window search instead selects events with recognizable timestamps. There is no separate tail tool.
+Use read_recent_logs with fileId and count for the newest lines. Use read_log_lines with anchor=end when you also need the exact total. This also works for untimestamped stack traces. Time-window search instead selects events with recognizable timestamps.
 
 Observation requires an explicit request such as "Observe new ERROR lines for one minute, then stop and summarize." The agent uses start_log_monitor, poll_log_monitor and stop_log_monitor. Initial observation captures ends without historical scanning. An explicitly requested snapshot handoff uses enableHandoff followed by start_log_monitor_from_snapshot.
 
-Restart the server connection and refresh discovery after upgrading to envelope version 6. The eleven-tool interface rejects unknown fields and explicit nulls. Search/count continuation tools accept only cursor, timeoutMilliseconds and includeStatistics. Check nextAction first. For disk queries, searchFinished marks the end of the query and countExact indicates verified totals. Notices explain growth and sample limits.
+Restart the server connection and refresh discovery after upgrading to envelope version 6. The twelve-tool interface rejects unknown fields and explicit nulls. Search/count continuation tools accept only cursor, timeoutMilliseconds and includeStatistics. Check nextAction first. For disk queries, searchFinished marks the end of the query and countExact indicates verified totals. Notices explain growth and sample limits.
 
 See the [server guide](McpLogServerGuide.md) for exact operations, recovery semantics, examples and limits.
 

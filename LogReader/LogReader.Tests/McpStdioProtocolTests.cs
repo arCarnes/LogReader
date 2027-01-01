@@ -63,7 +63,7 @@ public sealed class McpStdioProtocolTests
             Assert.Null(client.ServerCapabilities.Resources);
             Assert.Null(client.ServerCapabilities.Prompts);
             Assert.Equal(
-                ["continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"],
+                ["continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor", "read_log_lines", "read_recent_logs", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"],
                 tools.Select(tool => tool.Name).Order(StringComparer.Ordinal));
             AssertStructuredSuccess(status);
             AssertStructuredSuccess(list);
@@ -86,6 +86,14 @@ public sealed class McpStdioProtocolTests
             });
             if (populatedCatalog)
             {
+                var recent = await client.CallToolAsync("read_recent_logs", new Dictionary<string, object?>
+                    { ["fileId"] = "fixture-file" }, cancellationToken: cancellation.Token);
+                AssertStructuredSuccess(recent);
+                var window = recent.StructuredContent!.Value.GetProperty("data");
+                Assert.Equal(50, window.GetProperty("requestedCount").GetInt32());
+                Assert.True(window.GetProperty("reachedStart").GetBoolean());
+                Assert.False(window.TryGetProperty("totalLineCount", out _));
+                Assert.Single(window.GetProperty("file").GetProperty("lines").EnumerateArray());
                 foreach (var anchor in new[] { "start", "end" })
                 {
                     var lines = await client.CallToolAsync("read_log_lines", new Dictionary<string, object?>

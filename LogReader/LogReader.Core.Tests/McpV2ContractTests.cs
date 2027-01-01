@@ -13,12 +13,12 @@ using ModelContextProtocol.Server;
 public sealed partial class McpLogToolsTests
 {
     [Fact]
-    public void PublishedContracts_ExposeElevenClosedObjectToolsWithExplicitSelectors()
+    public void PublishedContracts_ExposeTwelveClosedObjectToolsWithExplicitSelectors()
     {
         using var backend = new RecordingBackend();
         var tools = McpLogTools.CreateToolCollection(backend);
         Assert.Equal(new[] { "continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor",
-            "read_log_lines", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor" },
+            "read_log_lines", "read_recent_logs", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor" },
             tools.Select(t => t.ProtocolTool.Name).Order(StringComparer.Ordinal));
         foreach (var tool in tools)
         {
@@ -60,6 +60,9 @@ public sealed partial class McpLogToolsTests
     [InlineData("count_disk_logs", "{\"targets\":[{\"kind\":\"logFile\",\"id\":\"file\",\"path\":\"private\"}]}", "/targets/0/path", "unexpected_argument")]
     [InlineData("server_status", "{\"unexpected\":true}", "/unexpected", "unexpected_argument")]
     [InlineData("read_log_lines", "{}", "/fileId", "required_argument")]
+    [InlineData("read_recent_logs", "{}", "/fileId", "required_argument")]
+    [InlineData("read_recent_logs", "{\"fileId\":\"file\",\"count\":0}", "/count", "invalid_argument")]
+    [InlineData("read_recent_logs", "{\"fileId\":\"file\",\"anchor\":\"end\"}", "/anchor", "unexpected_argument")]
     [InlineData("read_log_lines", "{\"fileId\":\"file\",\"count\":\"ten\"}", "/count", "invalid_argument")]
     [InlineData("read_log_lines", "{\"fileId\":\"file\",\"offset\":2147483648}", "/offset", "invalid_argument")]
     [InlineData("read_log_lines", "{\"fileId\":\"file\",\"anchor\":\"middle\"}", "/anchor", "invalid_argument")]
@@ -85,6 +88,7 @@ public sealed partial class McpLogToolsTests
             Assert.DoesNotContain("private", body.GetRawText(), StringComparison.Ordinal);
             Assert.Null(backend.LastSearchRequest); Assert.Null(backend.LastCountRequest);
             Assert.Null(backend.LastMonitorRequest); Assert.Null(backend.LastReadRequest); Assert.Null(backend.LastTreeRequest);
+            Assert.Null(backend.LastRecentReadRequest);
             Assert.Equal(0, backend.StatusCallCount);
             Assert.True(McpV2Response.CompileSchema(McpLogTools.CreateToolCollection(backend)[name].ProtocolTool.OutputSchema!.Value).Evaluate(body).IsValid);
         });

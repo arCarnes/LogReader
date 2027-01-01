@@ -54,7 +54,7 @@ internal static class McpContractBaseline
         var schema = (await client.ListToolsAsync(ct)).GetProperty("tools").EnumerateArray()
             .OrderBy(ToolName, StringComparer.Ordinal).ToArray();
         string[] toolNames = ["continue_disk_count", "continue_disk_search", "count_disk_logs", "list_log_tree", "poll_log_monitor",
-            "read_log_lines", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"];
+            "read_log_lines", "read_recent_logs", "search_disk_logs", "server_status", "start_log_monitor", "start_log_monitor_from_snapshot", "stop_log_monitor"];
         if (!schema.Select(ToolName).SequenceEqual(toolNames) || schema.Any(tool => !tool.TryGetProperty("outputSchema", out _)))
             throw new IOException("The public tools or advertised schemas differ from the baseline scope.");
 
@@ -63,6 +63,10 @@ internal static class McpContractBaseline
         var continuationTargets = new[] { new { kind = "logFile", id = "large" } };
         await ObserveAsync("status-cold", "server_status", new { });
         await ObserveAsync("catalog", "list_log_tree", new { maxDepth = 2 });
+        var recent = await ObserveAsync("recent-end", "read_recent_logs", new { fileId = "small", count = 2 });
+        if (recent.Result.GetProperty("file").GetProperty("lines").GetArrayLength() != 2 ||
+            recent.Result.TryGetProperty("totalLineCount", out _))
+            throw new IOException("The recent window did not return the expected rows.");
         var cold = await ObserveAsync("physical-start-cold", "read_log_lines", new { fileId = "small", anchor = "start", count = 3 });
         var warm = await ObserveAsync("physical-start-warm", "read_log_lines", new { fileId = "small", anchor = "start", count = 3 });
         if (cold.Result.GetProperty("totalLineCount").GetInt32() != 4 ||

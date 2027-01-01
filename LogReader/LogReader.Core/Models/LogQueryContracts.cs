@@ -305,6 +305,29 @@ public sealed record LogCountFileResult(
     public ImmutableArray<string> IncompleteReasons { get; init; } = [];
 }
 
+public sealed record LogRecentReadQuery(string FileId, int Count = 50, int DateOffsetDays = 0, int? TimeoutMilliseconds = null);
+
+public sealed record LogRecentReadResult(
+    LogRecentFileResult File,
+    int RequestedCount,
+    long CapturedBytes,
+    long WindowBytesRead,
+    bool ReachedStart,
+    int IncompleteTrailingBytes,
+    bool IntegrityUnverified,
+    LogRecentFragment? Fragment);
+
+public sealed record LogRecentFileResult(
+    string FileId,
+    string DisplayName,
+    string Encoding,
+    ImmutableArray<ConfiguredLogProvenance> Provenance,
+    ImmutableArray<LogRecentLine> Lines);
+
+public sealed record LogRecentLine(long ByteOffset, long? LineNumber, string Text, bool IsTruncated, bool IsUnterminated);
+
+public sealed record LogRecentFragment(long ByteOffset, string Text, bool ContinuesBefore, bool ContinuesAfter);
+
 public sealed class LogReadLinesQuery
 {
     public string Anchor { get; init; } = "start";

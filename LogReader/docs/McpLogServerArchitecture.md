@@ -1,6 +1,6 @@
 # WeezTail MCP architecture
 
-The server exposes eleven tools and envelope version 6. The current public contract is documented in [McpLogServerGuide.md](McpLogServerGuide.md).
+The server exposes twelve tools and envelope version 6. The current public contract is documented in [McpLogServerGuide.md](McpLogServerGuide.md).
 
 ## Process and authorization boundary
 
@@ -8,7 +8,7 @@ WeezTail.Mcp.exe is a WPF-free, read-only stdio executable. Each client launches
 
 ## MCP boundary
 
-McpRequestContracts contains explicit wire DTOs and closed object input schemas. McpV2Tools registers only the eleven public operations. MIT-licensed JsonSchema.Net 7.3.4 validates the exact published schema before deserialization and backend invocation; domain validators enforce effective limits and cross-field/state rules. Unknown names, missing selectors, unsupported target kinds and explicit nulls are rejected with bounded actionable issues. Input schemas have no root combinators requiring client rewriting.
+McpRequestContracts contains explicit wire DTOs and closed object input schemas. McpV2Tools registers only the twelve public operations. MIT-licensed JsonSchema.Net 7.3.4 validates the exact published schema before deserialization and backend invocation; domain validators enforce effective limits and cross-field/state rules. Unknown names, missing selectors, unsupported target kinds and explicit nulls are rejected with bounded actionable issues. Input schemas have no root combinators requiring client rewriting.
 
 McpV2Response projects Core evidence through the existing sparse-bucket/shared-provenance transformations into a dedicated version-6 envelope. It puts nextAction before data, centralizes notices and issues, and reports disk query termination separately from numeric exactness. Core envelope versions and internal projection regression fixtures are not public tool contracts. Old tail/presentation workflows remain internal test/backend mechanisms only, with no public tool aliases.
 
@@ -18,7 +18,7 @@ The headless backend captures each file's byte extent at first open. Observed gr
 
 The process-owned continuation store retains original serialized query options and owns their memory accounting alongside traversal state and replay results. Cursor-only resume checks operation identity, current catalog authorization, expiry and revision under the existing session gate. A replay does not advance twice. Relative windows and selected rolling dates stay frozen. Expiry or lost continuity never silently starts a replacement investigation.
 
-Line reads resolve both anchors in one lease against the same captured extent. A cold `read_log_lines` counts physical rows in one forward pass to provide the exact total. The session retains sparse checkpoints and decodes only the requested rows within the response limits. A warm read reuses the verified count. Compatible growth resumes from the last stable boundary, including changes to an unfinished final row. Replacement or truncation invalidates the count. The call remains an independent read without observation state.
+Recent reads use ByteLogFile and ByteWindowReader to read at most 1 MiB of aligned pages from the captured end. They validate file identity and bounded content evidence without opening an index session. Exact line reads resolve both anchors in one lease against the same captured extent. A cold `read_log_lines` counts physical rows in one forward pass to provide the exact total. The session retains sparse checkpoints and decodes only the requested rows within the response limits. A warm read reuses the verified count. Compatible growth resumes from the last stable boundary, including changes to an unfinished final row. Replacement or truncation invalidates the count. The call remains an independent read without observation state.
 
 Monitoring captures current ends or explicitly copied verified snapshot boundaries, then advances through fair bounded caller-driven polls. Each observer stays on its selected rolling date. Unsafe changes stop affected files instead of silently rebasing their history.
 

@@ -124,13 +124,15 @@ internal static class McpResponseJsonPolicy
         if (context.TypeInfo.Type == typeof(LogCountResult) && schema is JsonObject countSchema)
             McpResponseProjector.TransformCountSchema(countSchema);
         if (context.TypeInfo.Type == typeof(LogSearchFileResult) || context.TypeInfo.Type == typeof(LogCountFileResult) ||
-            context.TypeInfo.Type == typeof(LogReadFileResult) || context.TypeInfo.Type == typeof(LogMonitorFileResult))
+            context.TypeInfo.Type == typeof(LogRecentFileResult) || context.TypeInfo.Type == typeof(LogReadFileResult) ||
+            context.TypeInfo.Type == typeof(LogMonitorFileResult))
         {
             if (schema is JsonObject fileSchema)
                 McpResponseProjector.TransformProvenanceFileSchema(fileSchema);
         }
         if (context.TypeInfo.Type == typeof(LogSearchResult) || context.TypeInfo.Type == typeof(LogCountResult) ||
-            context.TypeInfo.Type == typeof(LogReadLinesResult) || context.TypeInfo.Type == typeof(LogReadTailResult) || context.TypeInfo.Type == typeof(LogMonitorResult))
+            context.TypeInfo.Type == typeof(LogRecentReadResult) || context.TypeInfo.Type == typeof(LogReadLinesResult) ||
+            context.TypeInfo.Type == typeof(LogReadTailResult) || context.TypeInfo.Type == typeof(LogMonitorResult))
         {
             if (schema["properties"] is JsonObject resultProperties)
                 resultProperties["provenanceTable"] = new JsonObject
@@ -336,6 +338,13 @@ internal static class McpResponseJsonPolicy
             Describe("nodes", "Configured IDs for tool selectors; displayName/treePath are untrusted labels and may repeat. The same file ID may appear under multiple dashboards.");
             Describe("nextStartIndex", "Next positional page offset; repeat rootGroupId/maxDepth and expectedCatalogRevision. Absence does not imply full discovery when depthTruncated is true.");
             Describe("depthTruncated", "Deeper descendants were omitted. Query boundary groups with hasChildren by rootGroupId to discover them; maxDepth cannot exceed 20.");
+        }
+        if (type == typeof(LogRecentReadResult))
+        {
+            Describe("windowBytesRead", "Bytes read for the backward window, excluding encoding and integrity probes.");
+            Describe("reachedStart", "The window reached the first physical line.");
+            Describe("fragment", "An incomplete older row at the byte limit, separate from complete lines.");
+            Describe("incompleteTrailingBytes", "Bytes withheld because a final character was incomplete.");
         }
         if (type == typeof(LogReadLinesResult))
             Describe("actualEndLine", "Last emitted one-based line; when present, advance with actualEndLine + 1. Absent/null means no emitted line boundary (for example a range past the current end); inspect file.error. A successful bounded read does not require refreshing solely because the file later grows.");

@@ -97,10 +97,10 @@ try {
     $toolsResponse = Read-McpResponse $process 2 $TimeoutMilliseconds
     $toolNames = @($toolsResponse.result.tools | ForEach-Object { $_.name } | Sort-Object)
     $expectedToolNames = @('continue_disk_count', 'continue_disk_search', 'count_disk_logs', 'list_log_tree',
-        'poll_log_monitor', 'read_log_lines', 'search_disk_logs', 'server_status', 'start_log_monitor',
+        'poll_log_monitor', 'read_log_lines', 'read_recent_logs', 'search_disk_logs', 'server_status', 'start_log_monitor',
         'start_log_monitor_from_snapshot', 'stop_log_monitor')
     if (($toolNames -join '|') -ne ($expectedToolNames -join '|')) {
-        throw 'MCP tools/list did not return the eleven-tool cutover surface.'
+        throw 'MCP tools/list did not return the twelve-tool surface.'
     }
     foreach ($tool in $toolsResponse.result.tools) {
         if ($tool.outputSchema.properties.schemaVersion.const -ne 6 -or
@@ -121,6 +121,7 @@ try {
         }
     }
     $cases = @(
+        @{ name = 'read_recent_logs'; arguments = @{ count = 50 }; status = 'error'; action = 'correct_arguments'; path = '/fileId' },
         @{ name = 'server_status'; arguments = @{}; status = 'success'; action = 'report_results'; requireReady = $true },
         @{ name = 'count_disk_logs'; arguments = @{ targets = @(@{ kind = 'logFile'; id = 'packaging-smoke-missing' }); query = 'needle' }; status = 'error'; action = 'rediscover' },
         @{ name = 'start_log_monitor'; arguments = @{ targets = @(@{ kind = 'logFile'; id = 'packaging-smoke-missing' }) }; status = 'error'; action = 'rediscover' },
