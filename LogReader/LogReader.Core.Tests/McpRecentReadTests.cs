@@ -103,4 +103,16 @@ public sealed partial class HeadlessLogQueryBackendTests
             Assert.Equal("log_read_failed", Assert.Single(result.Errors).Code);
         }
     }
+
+    [Fact]
+    public async Task RecentRead_ReportsClippedFragmentContinuation()
+    {
+        var path = await CreateFileAsync("recent-long-tail.log", new string('x', 2 * ByteWindowReader.MaximumWindowBytes));
+        using var backend = CreateBackend(CreateSnapshot(("file", path)));
+        var result = await backend.ReadRecentLogsAsync(new("file"));
+        var fragment = Assert.IsType<LogRecentFragment>(result.Result!.Fragment);
+        Assert.True(fragment.ContinuesBefore);
+        Assert.True(fragment.ContinuesAfter);
+        Assert.Equal(4096, fragment.Text.Length);
+    }
 }

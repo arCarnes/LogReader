@@ -420,6 +420,33 @@ public sealed partial class HeadlessLogQueryBackendTests
     }
 
     [Theory]
+    [InlineData("search_disk_logs")]
+    [InlineData("count_disk_logs")]
+    public async Task V2_ExcerptLimitDoesNotSplitSurrogatePairs(string tool)
+    {
+        var path = await CreateFileAsync("unicode-excerpt.log", "😀x\n");
+        using var backend = CreateBackend(CreateSnapshot(("file", path)));
+        await McpLogToolsTests.WithV2ClientAsync(backend, async client =>
+        {
+            var body = McpLogToolsTests.AssertV2(await client.CallToolAsync(tool, new Dictionary<string, object?>
+            {
+                ["targets"] = new[] { new { kind = "logFile", id = "file" } },
+                ["query"] = "😀", ["sampleCount"] = 1, ["maxExcerptCharacters"] = 1
+            }), "success");
+            var data = body.GetProperty("data");
+            var text = tool == "count_disk_logs" ? data.GetProperty("samples")[0].GetProperty("text").GetString()
+                : data.GetProperty("files")[0].GetProperty("excerpts")[0].GetProperty("lines")[0].GetProperty("text").GetString();
+            Assert.Equal(string.Empty, text);
+            if (tool == "search_disk_logs")
+            {
+                var hit = data.GetProperty("files")[0].GetProperty("hits")[0];
+                Assert.Equal(0, hit.GetProperty("matchStart").GetInt32());
+                Assert.Equal(0, hit.GetProperty("matchLength").GetInt32());
+            }
+        });
+    }
+
+    [Theory]
     [InlineData("first", 1, 2, 3)]
     [InlineData("last", 7, 8, 9)]
     [InlineData("distributed", 1, 5, 9)]

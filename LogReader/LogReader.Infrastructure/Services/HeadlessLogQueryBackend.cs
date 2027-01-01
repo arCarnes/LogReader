@@ -340,8 +340,10 @@ public sealed partial class HeadlessLogQueryBackend : ILogQueryBackend
                 {
                     reasons.Add("window_byte_limit");
                     if (!budget.IsExhausted)
-                        fragment = new(partial.Start, RecentText(partial.Text, budget, out _),
-                            partial.ContinuesBefore, partial.ContinuesAfter);
+                    {
+                        var text = RecentText(partial.Text, budget, out var clipped);
+                        fragment = new(partial.Start, text, partial.ContinuesBefore, partial.ContinuesAfter || clipped);
+                    }
                 }
                 var trailing = checked((int)(snapshot.RawLength - snapshot.DecodableEnd));
                 if (trailing > 0)
