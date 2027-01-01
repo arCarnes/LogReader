@@ -6,6 +6,32 @@ Measured: 2026-10-13 (agent-facing discovery); 2026-10-04 and earlier profile/ac
 
 Historical artifact (2026-10-04): validation-only Release, self-contained, single-file `win-x64` `WeezTail.Mcp.exe`, 69,321,333 bytes.
 
+## MCP disk count work windows (1 January 2027)
+
+Each run used a fresh Release stdio process on synthetic UTF-8 logs, with a sparse marker every 33.5 MB. The mix included short, medium, long and 10,000-character lines. The driver checked the match and occurrence totals, exact completion and bytes evaluated. Each run scanned the entire file. Times include all client calls and JSON processing, excluding process startup and model latency. The client followed each supplied cursor immediately.
+
+The first comparison used one run per profile. Each entry gives elapsed milliseconds, calls and elapsed change from 5 seconds. The windows were 5 seconds / 256 MiB, 15 seconds / 768 MiB and 20 seconds / 1 GiB. A second comparison reversed the order and included compact count progress in the final build. Filesystem caches and share load were uncontrolled. These timings show the observed variation and do not establish a throughput improvement.
+
+### UNC share
+
+| File and bytes evaluated | 5 s | 15 s | 20 s | Repeat 5 s | Final 20 s |
+|---:|---:|---:|---:|---:|---:|
+| 512,000 | 208 ms / 1 | 149 ms / 1 (-28.5%) | 87 ms / 1 (-58.0%) | 80 ms / 1 | 97 ms / 1 (+21.5%) |
+| 80,000,000 | 6,704 ms / 2 | 2,745 ms / 1 (-59.1%) | 937 ms / 1 (-86.0%) | 904 ms / 1 | 1,927 ms / 1 (+113.2%) |
+| 1,200,000,000 | 45,405 ms / 10 | 25,681 ms / 2 (-43.4%) | 10,684 ms / 2 (-76.5%) | 10,859 ms / 5 | 26,282 ms / 2 (+142.0%) |
+| 4,950,000,000 | 102,269 ms / 21 | 105,830 ms / 8 (+3.5%) | 43,934 ms / 5 (-57.0%) | 43,274 ms / 19 | 103,060 ms / 6 (+138.2%) |
+
+### Local disk
+
+| File and bytes evaluated | 5 s | 15 s | 20 s | Repeat 5 s | Final 20 s |
+|---:|---:|---:|---:|---:|---:|
+| 512,000 | 90 ms / 1 | 78 ms / 1 (-12.6%) | 74 ms / 1 (-17.2%) | 70 ms / 1 | 76 ms / 1 (+8.1%) |
+| 80,000,000 | 255 ms / 1 | 254 ms / 1 (-0.6%) | 277 ms / 1 (+8.6%) | 231 ms / 1 | 240 ms / 1 (+4.1%) |
+| 1,200,000,000 | 2,431 ms / 5 | 2,047 ms / 2 (-15.8%) | 2,059 ms / 2 (-15.3%) | 2,008 ms / 5 | 2,045 ms / 2 (+1.9%) |
+| 4,950,000,000 | 6,499 ms / 19 | 6,450 ms / 7 (-0.8%) | 6,206 ms / 5 (-4.5%) | 6,431 ms / 19 | 5,962 ms / 5 (-7.3%) |
+
+The 20-second profile reduced the 4.95 GB count to five calls in both environments on the first pass and six on UNC in the repeat. The 15-second profile required eight calls on UNC and seven locally. The selected window leaves time for response assembly within the 30-second deadline. The shorter monitor polling limit stays at five seconds.
+
 ## MCP tool consistency acceptance — 2026-11-02
 
 The final seven-tool surface, 1/10/100-file observation fixtures, checked/backlog evidence, hot-file fairness, explicit handoff, cancellation limitations and separate UNC/desktop results are recorded in [MCP tool consistency measurements](McpToolConsistencyMeasurements.md) and its [machine-readable summary](McpToolConsistencyMeasurements.json). These local results supersede tool-count guidance in historical sections below; historical values remain labeled by their original date.

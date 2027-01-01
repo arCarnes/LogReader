@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using LogReader.Core.Models;
 
 internal static class McpContractBaseline
 {
@@ -29,8 +30,8 @@ internal static class McpContractBaseline
         var chunk = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(new string('x', 1023) + "\n", 1024)));
         await using (var stream = new FileStream(large, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
-            // Cross the baseline's 256 MiB scan limit, even if the time slice does not expire.
-            for (var i = 0; i < 257; i++)
+            // Cross the default scan limit even if the time slice does not expire.
+            for (var i = 0; i <= LogQueryEffectiveLimits.Default.SearchScanBytes / chunkBytes; i++)
                 await stream.WriteAsync(chunk.AsMemory(0, chunkBytes), ct);
         }
         var fixtures = new[] { await DescribeFixtureAsync("small", small, ct), await DescribeFixtureAsync("large", large, ct) };

@@ -102,6 +102,19 @@ internal static class McpV2Response
                 data["evidenceQuality"] = quality;
                 if (quality != "verified")
                     data.Remove("handoffCursor");
+
+                // Intermediate counts replace earlier totals. Send the full breakdown only at the end.
+                if (typeof(T) == typeof(LogCountResult) && next != null)
+                {
+                    data["progressOnly"] = true;
+                    data.Remove("files");
+                    data.Remove("provenanceTable");
+                    data.Remove("bucketCounts");
+                    data.Remove("bucketGrid");
+                    data.Remove("fileRecordTotalCount");
+                    data.Remove("returnedFileRecordCount");
+                    data.Remove("isFileRecordTruncated");
+                }
             }
             NormalizeData(data);
             data["isTruncated"] = response.IsTruncated;
@@ -219,6 +232,12 @@ internal static class McpV2Response
         {
             var properties = data["properties"]!;
             properties["scope"] = new JsonObject { ["const"] = "disk_snapshot" };
+            if (typeof(T) == typeof(LogCountResult))
+                properties["progressOnly"] = new JsonObject
+                {
+                    ["type"] = "boolean",
+                    ["description"] = "Cumulative totals so far. File and bucket details follow when the count ends."
+                };
             properties["searchFinished"] = new JsonObject
             {
                 ["type"] = "boolean",
@@ -291,7 +310,15 @@ internal static class McpV2Response
                 if (properties.ContainsKey("bucketCounts"))
                 {
                     properties.Remove("buckets"); obj.Remove("oneOf");
-                    obj["if"] = new JsonObject { ["properties"] = new JsonObject { ["bucketSize"] = new JsonObject { ["enum"] = new JsonArray("minute", "hour", "day") } }, ["required"] = new JsonArray("bucketSize") };
+                    obj["if"] = new JsonObject
+                    {
+                        ["properties"] = new JsonObject
+                        {
+                            ["bucketSize"] = new JsonObject { ["enum"] = new JsonArray("minute", "hour", "day") },
+                            ["searchFinished"] = new JsonObject { ["const"] = true }
+                        },
+                        ["required"] = new JsonArray("bucketSize", "searchFinished")
+                    };
                 }
             }
             if (obj["required"] is JsonArray required)

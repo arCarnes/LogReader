@@ -385,6 +385,37 @@ public sealed partial class HeadlessLogQueryBackendTests
     }
 
     [Fact]
+    public async Task V2_CountProgressDefersFileAndBucketDetailsUntilTerminalPage()
+    {
+        var path = await CreateFileAsync("progress.log", "2026-01-01 12:00:00 needle\n2026-01-01 12:01:00 needle\n");
+        using var backend = CreateBackend(CreateSnapshot(("file", path)), limits: LogQueryEffectiveLimits.Default with { SearchScanBytes = 28 });
+        await McpLogToolsTests.WithV2ClientAsync(backend, async client =>
+        {
+            var first = await client.CallToolAsync("count_disk_logs", new Dictionary<string, object?>
+            {
+                ["targets"] = new[] { new { kind = "logFile", id = "file" } }, ["query"] = "needle",
+                ["startTimestamp"] = "2026-01-01 12:00", ["endTimestamp"] = "2026-01-01 12:02", ["bucketSize"] = "minute"
+            });
+            var body = McpLogToolsTests.AssertV2(first, "success");
+            var progress = body.GetProperty("data");
+            Assert.True(progress.GetProperty("progressOnly").GetBoolean());
+            Assert.Equal(1, progress.GetProperty("matchingLineCount").GetInt64());
+            Assert.False(progress.TryGetProperty("files", out _));
+            Assert.False(progress.TryGetProperty("bucketCounts", out _));
+            var schema = McpLogTools.CreateToolCollection(backend)["count_disk_logs"].ProtocolTool.OutputSchema!.Value;
+            Assert.True(McpV2Response.CompileSchema(schema).Evaluate(body).IsValid);
+            var next = body.GetProperty("continuation");
+            var final = await client.CallToolAsync(next.GetProperty("tool").GetString()!,
+                new Dictionary<string, object?> { ["cursor"] = next.GetProperty("cursor").GetString() });
+            var data = McpLogToolsTests.AssertV2(final, "success").GetProperty("data");
+            Assert.True(data.GetProperty("countExact").GetBoolean());
+            Assert.Equal(2, data.GetProperty("matchingLineCount").GetInt64());
+            Assert.Single(data.GetProperty("files").EnumerateArray());
+            Assert.Equal(2, data.GetProperty("bucketCounts").GetArrayLength());
+        });
+    }
+
+    [Fact]
     public async Task V2_QuerySampleCapEndsTheSearchWithLimitedCoverage()
     {
         var path = await CreateFileAsync("sample-cap.log", "needle\nneedle\nneedle\n");

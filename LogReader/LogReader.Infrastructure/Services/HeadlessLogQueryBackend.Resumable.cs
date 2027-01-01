@@ -177,12 +177,6 @@ public sealed partial class HeadlessLogQueryBackend
                         continue;
                     }
 
-                    if (textMode && state.ReturnedHits >= queryHitLimit)
-                    {
-                        stopReason = "hit_limit";
-                        break;
-                    }
-
                     var followingIndex = state.NextFileIndex + 1;
                     while (followingIndex < state.Files.Count && state.Files[followingIndex].Done)
                         followingIndex++;
@@ -223,11 +217,6 @@ public sealed partial class HeadlessLogQueryBackend
                     var segment = page.Observe(current);
                     if (line.Hit != null && textMode)
                     {
-                        if (segment.Result.Hits.Count >= hitsPerFile || page.Hits >= totalHits)
-                        {
-                            stopReason = "hit_limit";
-                            break;
-                        }
                         if (page.HitBudget.IsExhausted || page.Hits > 0 &&
                             line.Hit.LineText.Length > page.HitBudget.Remaining)
                         {
@@ -272,6 +261,13 @@ public sealed partial class HeadlessLogQueryBackend
                     {
                         FinishFile(current);
                         await CloseAsync(current).ConfigureAwait(false);
+                    }
+                    // A full page can return immediately, even if the rest of the file contains no matches.
+                    if (textMode && (state.ReturnedHits >= queryHitLimit || page.Hits >= totalHits ||
+                        !current.Done && segment.Result.Hits.Count >= hitsPerFile))
+                    {
+                        stopReason = "hit_limit";
+                        break;
                     }
                 }
                 if (budget.IsStopped && stopReason == "scope_exhausted")

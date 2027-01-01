@@ -153,7 +153,9 @@ public sealed partial class HeadlessLogQueryBackend
                     state.SweepRemaining = state.Files.Count;
                     state.SweepActive = false;
                 }
-                var budget = new ScanWorkBudget(Math.Max(1, (_limits.SearchWorkMilliseconds)),
+                // Keep polls responsive when disk snapshot requests use a longer work window.
+                var pollMilliseconds = Math.Min(5_000, _limits.SearchWorkMilliseconds);
+                var budget = new ScanWorkBudget(pollMilliseconds,
                     Math.Min(_limits.SearchScanBytes, MonitorPollBytes), _scanTimestamp);
                 var regex = _scanner.PrepareRegex(state.Request);
                 var maximumLines = query.MaxLines ?? _limits.DefaultReadLineCount;
@@ -204,7 +206,7 @@ public sealed partial class HeadlessLogQueryBackend
                                     checkpoint.AwaitingUtf8Continuation = false;
                                     checkpoint.Extent = nextExtent;
                                 }
-                                var fileBudget = new ScanWorkBudget(_limits.SearchWorkMilliseconds,
+                                var fileBudget = new ScanWorkBudget(pollMilliseconds,
                                     Math.Min(MonitorFileBytes, budget.RemainingBytes), _scanTimestamp);
                                 try
                                 {

@@ -802,9 +802,9 @@ public sealed partial class HeadlessLogQueryBackendTests : IAsyncLifetime
 
         Assert.True(response.IsPartial);
         Assert.NotNull(response.Result!.NextCursor);
-        Assert.Single(response.Result!.Files[0].Hits);
-        Assert.Empty(response.Result.Files[1].Hits);
-        Assert.Null(response.Result.Files[1].Error);
+        Assert.Single(Assert.Single(response.Result.Files).Hits);
+        var next = await backend.ContinueLogSearchAsync(response.Result.NextCursor!);
+        Assert.Equal("missing", Assert.Single(next.Result!.Files).FileId);
     }
 
     [Fact]
@@ -1115,9 +1115,10 @@ public sealed partial class HeadlessLogQueryBackendTests : IAsyncLifetime
             MaxTotalHits = 3
         });
 
-        Assert.Equal(3, response.Result!.Files[0].Hits.Length);
-        Assert.Empty(response.Result.Files[1].Hits);
+        Assert.Equal(3, Assert.Single(response.Result!.Files).Hits.Length);
         Assert.False(response.IsTruncated);
+        var next = await backend.ContinueLogSearchAsync(response.Result.NextCursor!);
+        Assert.Equal(2, Assert.Single(next.Result!.Files).Hits.Length);
         Assert.Equal("hit_limit", response.Result.StopReason);
         Assert.NotNull(response.Result.NextCursor);
     }

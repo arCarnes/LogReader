@@ -48,6 +48,8 @@ When continuation is present, call its tool with only:
 {"cursor":"<returned-cursor>"}
 ```
 
+The normal disk work window is 20 seconds or 1 GiB, capped at 80% of the request timeout. Counts can process several 200-file work units per call. A full search page returns promptly after collecting the requested examples and context. Intermediate counts marked `progressOnly` replace earlier totals. The terminal response supplies per-file totals and time buckets.
+
 Only timeoutMilliseconds and includeStatistics may also be supplied to search/count continuation tools. Selection, predicates, limits and frozen relative windows are retained by the server. Append new search hits; replace cumulative totals and count buckets/files. Immediately previous-cursor replay returns the committed batch; do not apply it twice. Every advance reauthorizes the saved scope against the current catalog. Expiry, stale authorization or process restart requires reporting the continuity gap; it never authorizes an automatic new investigation.
 
 Text matching is ordinal, case-insensitive by default, with optional caseSensitive and culture-invariant .NET regex using a 250 ms match timeout. excludeQuery uses the same options. Supply query text or time criteria for a time-only search/count. Absolute bounds accept ISO-8601, yyyy-MM-dd HH:mm[:ss[.fffffff]], or HH:mm[:ss[.fffffff]]. Missing/unrecognized timestamps are excluded by active time filters; dated bounds exclude time-only log timestamps. Mixed dated/time-only and overnight clock ranges are rejected.
